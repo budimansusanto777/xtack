@@ -11,7 +11,7 @@
 4. **Implement**: write scoped code and behavior tests via `developer`.
 5. **`/xtack-review`**: audit your own `git diff` in a fresh context and run real tests/lint/build via `verifier`.
 6. **`/xtack-ship`**: pass the `verifier` gate, draft `Summary` and `Test Plan`, and run `arc diff` after explicit confirmation.
-7. **`/xtack-review-pr D12345`**: review a teammate's Differential via `reviewer` and generate ready-to-paste Phabricator comments.
+7. **`/xtack-review-pr D12345`**: review a teammate's Differential via `reviewer` (all levels by default, or filter with `--level=high,medium`) and save structured findings for inline Phabricator posting via the Workbench UI.
 
 Runtime rules in `rules/AGENTS.md` enforce engineering writing and comment hygiene across all roles and deliverables.
 
@@ -41,7 +41,7 @@ Each role in `agents/<role>.md` has a strict, non-overlapping scope. Its communi
 | `/xtack-plan [ticket_<id>.md]` | Scoped design and verifiable implementation steps |
 | `/xtack-review-tdd <path\|Txxxx>` | Technical Design Document review (risks, boundaries, simpler options) |
 | `/xtack-review` | Fresh-context verification of your own `git diff` |
-| `/xtack-review-pr <Dxxxx>` | Ready-to-paste peer review comments (`Blocking`, `Design`, `Nit`) |
+| `/xtack-review-pr <Dxxxx>` | Peer review comments (`High`, `Medium`, `Low`; optional `--level=...`) saved for UI inline posting |
 | `/xtack-deslop [path]` | Strip AI-slop code comments (without changing logic) and clean engineering prose |
 | `/xtack-ship` | Final verification gate + drafted description + confirmed `arc diff` |
 
@@ -163,7 +163,7 @@ claude --plugin-dir /absolute/path/to/xtack
 
 ### 3. Local Workbench UI
 
-Launch the local web workbench (zero extra dependencies, runs on `http://127.0.0.1:4317`) to inspect Grafana cert expiry, configure local `mcp_config.json`, edit `personas.local/<role>.md` overrides, and browse local `ticket_*.md` files and Grafana orgs:
+Launch the local web workbench (zero extra dependencies, runs on `http://127.0.0.1:4317`) to inspect Grafana cert expiry, configure local `mcp_config.json`, edit `personas.local/<role>.md` overrides, browse local `ticket_*.md` files and Grafana orgs, and select/post PR review inline comments directly to Phabricator:
 
 ```bash
 ./scripts/ui.sh

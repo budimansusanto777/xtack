@@ -414,6 +414,7 @@ export function createConduitClient(
       objectIdentifier: revision.phid,
     });
 
+    let diffId: number | null = null;
     let rawDiff: string | null = null;
     const diffPHID = revision.fields?.diffPHID;
     if (includeRawDiff && diffPHID) {
@@ -422,15 +423,16 @@ export function createConduitClient(
         "differential.diff.search",
         { constraints: { phids: [diffPHID] } }
       );
-      const diffId = diffs.data[0]?.id;
-      if (typeof diffId === "number") {
+      const foundId = diffs.data[0]?.id;
+      if (typeof foundId === "number") {
+        diffId = foundId;
         rawDiff = await call<string>("differential.getrawdiff", {
           diffID: diffId,
         });
       }
     }
 
-    return { revision, comments: transactions.data, rawDiff };
+    return { revision, diffId, comments: transactions.data, rawDiff };
   }
 
   function close() {

@@ -277,6 +277,12 @@ export function createAppHandler(options = {}) {
   const defaultWorkspaceDir = path.resolve(
     options.defaultWorkspaceDir || repoDir
   );
+  const primaryReviewsDir = path.resolve(
+    options.reviewsDir || path.join(installDir, "reviews")
+  );
+  const reviewDirs = options.reviewsDir
+    ? [primaryReviewsDir]
+    : [primaryReviewsDir, path.join(repoDir, "reviews.local")];
 
   let phabModPromise;
   let grafanaModPromise;
@@ -431,6 +437,110 @@ export function createAppHandler(options = {}) {
       });
     }
     return target;
+  }
+
+  function normalizeLevel(raw) {
+    const val = String(raw || "").trim().toLowerCase();
+    if (val === "high" || val === "blocking") return "high";
+    if (val === "low" || val === "nit") return "low";
+    return "medium";
+  }
+
+  function validateReviewId(rawId) {
+    const match = String(rawId || "").trim().match(/^D?(\d+)$/i);
+    if (!match) {
+      throw Object.assign(new Error(`Invalid Differential ID: "${rawId}"`), {
+        status: 400,
+      });
+    }
+    return { revisionId: `D${match[1]}`, numId: Number(match[1]) };
+  }
+
+  function normalizeFinding(item, idx) {
+    const lineNum =
+      item.lineNumber !== null &&
+      item.lineNumber !== undefined &&
+      item.lineNumber !== ""
+        ? Number(item.lineNumber)
+        : null;
+    const filePath =
+      typeof item.filePath === "string" && item.filePath.trim()
+        ? item.filePath.trim()
+        : null;
+    return {
+      id: String(item.id || `f${idx + 1}`),
+      level: normalizeLevel(item.level),
+      title: String(item.title || "").trim(),
+      filePath,
+      lineNumber: Number.isInteger(lineNum) && lineNum > 0 ? lineNum : null,
+      lineLength:
+        Number.isInteger(Number(item.lineLength)) && Number(item.lineLength) > 1
+          ? Number(item.lineLength)
+          : 1,
+      isNewFile: item.isNewFile !== false,
+      content: String(item.content || "").trim(),
+      selected: item.selected !== false,
+    };
+  }
+
+  function findReviewPath(revisionId) {
+    for (const dir of reviewDirs) {
+      const candidate = path.join(dir, `${revisionId}.json`);
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  function readReviewFile(filePath, fallbackId) {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const findings = Array.isArray(raw.findings)
+      ? raw.findings.map(normalizeFinding)
+      : [];
+    return {
+      revisionId: raw.revisionId || fallbackId,
+      diffId: Number.isInteger(Number(raw.diffId)) ? Number(raw.diffId) : null,
+      title: String(raw.title || ""),
+      uri: String(raw.uri || ""),
+      levels: Array.isArray(raw.levels) ? raw.levels.map(normalizeLevel) : ["high", "medium", "low"],
+      createdAt: String(raw.createdAt || fs.statSync(filePath).mtime.toISOString()),
+      overview: String(raw.overview || ""),
+      findings,
+      lastPosted: raw.lastPosted || null,
+    };
+  }
+
+  function listReviews() {
+    const seen = new Set();
+    const out = [];
+    for (const dir of reviewDirs) {
+      if (!fs.existsSync(dir)) continue;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile() || !/^D\d+\.json$/.test(entry.name)) continue;
+        const revId = entry.name.replace(/\.json$/, "");
+        if (seen.has(revId)) continue;
+        seen.add(revId);
+        try {
+          const r = readReviewFile(path.join(dir, entry.name), revId);
+          const counts = { high: 0, medium: 0, low: 0 };
+          for (const f of r.findings) counts[f.level] += 1;
+          out.push({
+            revisionId: r.revisionId,
+            diffId: r.diffId,
+            title: r.title,
+            uri: r.uri,
+            createdAt: r.createdAt,
+            counts,
+            findingCount: r.findings.length,
+            lastPosted: r.lastPosted,
+          });
+        } catch {
+          // Skip malformed review JSON files without breaking the list.
+        }
+      }
+    }
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   return async function handleRequest(req, res) {
@@ -635,6 +745,205 @@ export function createAppHandler(options = {}) {
           content: fs.readFileSync(resolved, "utf8"),
           mtimeIso: st.mtime.toISOString(),
         });
+      }
+
+      if (method === "GET" && pathname === "/api/reviews") {
+        return sendJson(res, 200, { reviews: listReviews() });
+      }
+
+      const reviewMatch = pathname.match(/^\/api\/reviews\/([^/]+)$/);
+      if (
+        reviewMatch &&
+        (method === "GET" || method === "PUT" || method === "DELETE")
+      ) {
+        const { revisionId } = validateReviewId(decodeURIComponent(reviewMatch[1]));
+        const filePath = findReviewPath(revisionId);
+        if (!filePath) {
+          throw Object.assign(new Error(`Review ${revisionId} not found.`), {
+            status: 404,
+          });
+        }
+        if (method === "DELETE") {
+          fs.rmSync(filePath, { force: true });
+          return sendJson(res, 200, { deleted: true, revisionId });
+        }
+        const existing = readReviewFile(filePath, revisionId);
+        if (method === "GET") {
+          return sendJson(res, 200, existing);
+        }
+
+        const body = await readJsonBody(req);
+        const updated = {
+          ...existing,
+          overview:
+            typeof body.overview === "string" ? body.overview : existing.overview,
+          findings: Array.isArray(body.findings)
+            ? body.findings.map(normalizeFinding)
+            : existing.findings,
+        };
+        fs.writeFileSync(filePath, JSON.stringify(updated, null, 2) + "\n");
+        return sendJson(res, 200, updated);
+      }
+
+      const reviewPostMatch = pathname.match(/^\/api\/reviews\/([^/]+)\/post$/);
+      if (reviewPostMatch && method === "POST") {
+        const { revisionId, numId } = validateReviewId(
+          decodeURIComponent(reviewPostMatch[1])
+        );
+        const filePath = findReviewPath(revisionId);
+        if (!filePath) {
+          throw Object.assign(new Error(`Review ${revisionId} not found.`), {
+            status: 404,
+          });
+        }
+        const existing = readReviewFile(filePath, revisionId);
+        const body = await readJsonBody(req);
+        const mode = body.mode === "publish" ? "publish" : body.mode === "draft" ? "draft" : null;
+        if (!mode) {
+          throw Object.assign(
+            new Error('Post mode must be "draft" or "publish".'),
+            { status: 400 }
+          );
+        }
+
+        const findings = Array.isArray(body.findings)
+          ? body.findings.map(normalizeFinding)
+          : existing.findings;
+        const overview =
+          typeof body.overview === "string"
+            ? body.overview.trim()
+            : existing.overview.trim();
+        const includeOverview = body.includeOverview !== false;
+        const selected = findings.filter((f) => f.selected && f.content);
+        const inlineFindings = selected.filter((f) => f.filePath && f.lineNumber);
+        const generalFindings = selected.filter(
+          (f) => !f.filePath || !f.lineNumber
+        );
+
+        const hasGeneralMessage =
+          mode === "publish" &&
+          ((includeOverview && overview.length > 0) || generalFindings.length > 0);
+        if (inlineFindings.length === 0 && !hasGeneralMessage) {
+          throw Object.assign(
+            new Error(
+              mode === "draft"
+                ? "Select at least one inline finding (with file path and line number) for draft inline comments."
+                : "Select at least one finding or include an overview to publish."
+            ),
+            { status: 400 }
+          );
+        }
+
+        let client;
+        const inlinePosted = [];
+        const inlineFailed = [];
+        try {
+          const created = await createPhabClient();
+          client = created.client;
+
+          for (const item of inlineFindings) {
+            const payload = {
+              revisionID: numId,
+              filePath: item.filePath,
+              isNewFile: item.isNewFile,
+              lineNumber: item.lineNumber,
+              content: item.content,
+            };
+            if (existing.diffId) {
+              payload.diffID = existing.diffId;
+            }
+            if (item.lineLength > 1) {
+              payload.lineLength = item.lineLength;
+            }
+            try {
+              await client.call("differential.createinline", payload);
+              inlinePosted.push({
+                id: item.id,
+                filePath: item.filePath,
+                lineNumber: item.lineNumber,
+              });
+            } catch (err) {
+              inlineFailed.push({
+                id: item.id,
+                filePath: item.filePath,
+                lineNumber: item.lineNumber,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+
+          const generalParts = [];
+          if (includeOverview && overview) {
+            generalParts.push(overview);
+          }
+          if (generalFindings.length > 0) {
+            const lines = generalFindings.map(
+              (f) =>
+                `- **[${f.level.toUpperCase()}]** ${f.title ? `${f.title}: ` : ""}${f.content}`
+            );
+            generalParts.push(`**General Notes**\n${lines.join("\n")}`);
+          }
+          const generalText = generalParts.join("\n\n");
+
+          let published = false;
+          if (mode === "publish") {
+            if (inlineFailed.length > 0) {
+              return sendJson(res, 200, {
+                ok: false,
+                mode,
+                published: false,
+                inlinePosted,
+                inlineFailed,
+                generalText,
+                error: `${inlineFailed.length} inline comment(s) failed; review was not published.`,
+              });
+            }
+            await client.call("differential.createcomment", {
+              revision_id: numId,
+              message: generalText,
+              attach_inlines: true,
+            });
+            published = true;
+          }
+
+          if (published) {
+            fs.rmSync(filePath, { force: true });
+            return sendJson(res, 200, {
+              ok: true,
+              mode,
+              published: true,
+              deleted: true,
+              inlinePosted,
+              inlineFailed,
+              generalCount: generalFindings.length,
+              generalText: "",
+              review: null,
+            });
+          }
+
+          const lastPosted = {
+            mode,
+            at: new Date(nowFn()).toISOString(),
+            inlineCount: inlinePosted.length,
+            published,
+          };
+          const saved = { ...existing, overview, findings, lastPosted };
+          fs.writeFileSync(filePath, JSON.stringify(saved, null, 2) + "\n");
+
+          return sendJson(res, 200, {
+            ok: inlineFailed.length === 0,
+            mode,
+            published,
+            deleted: false,
+            inlinePosted,
+            inlineFailed,
+            generalCount: generalFindings.length,
+            generalText: mode === "draft" ? generalText : "",
+            review: saved,
+          });
+        } finally {
+          client?.close?.();
+        }
       }
 
       if (method === "GET" && pathname === "/api/grafana/inspect") {

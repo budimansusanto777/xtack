@@ -214,6 +214,7 @@ test("getDiff resolves numeric diffID before calling differential.getrawdiff", a
     ]
   );
   assert.equal(calls[3].params.diffID, 777);
+  assert.equal(result.diffId, 777);
   assert.equal(result.rawDiff, "diff --git a/foo.ts b/foo.ts");
   assert.equal(result.comments.length, 1);
 });

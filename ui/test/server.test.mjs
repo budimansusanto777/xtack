@@ -315,3 +315,148 @@ test("tickets endpoints list ticket_*.md and block path traversal", async () => 
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
 });
+
+test("PR reviews endpoints manage saved reviews and post inline drafts or publish", async () => {
+  const fx = setupFixture();
+  const reviewsDir = path.join(fx.installDir, "reviews");
+  fs.mkdirSync(reviewsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(reviewsDir, "D182340.json"),
+    JSON.stringify({
+      revisionId: "D182340",
+      diffId: 9901,
+      title: "Add trust level check",
+      uri: "https://phab.internal/D182340",
+      createdAt: "2026-12-02T08:00:00Z",
+      overview: "Adds trust-level lookup behind feature flag.",
+      findings: [
+        {
+          id: "f1",
+          level: "blocking",
+          title: "Global flag vs incremental rollout",
+          filePath: "src/Service.java",
+          lineNumber: 168,
+          isNewFile: true,
+          content: "Gate read per actor.",
+          selected: true,
+        },
+        {
+          id: "f2",
+          level: "nit",
+          title: "Unused import",
+          filePath: "src/Service.java",
+          lineNumber: 11,
+          isNewFile: true,
+          content: "Remove unused import.",
+          selected: false,
+        },
+        {
+          id: "f3",
+          level: "design",
+          title: "Missing test plan",
+          filePath: null,
+          lineNumber: null,
+          isNewFile: true,
+          content: "List executed test cases.",
+          selected: true,
+        },
+      ],
+    })
+  );
+
+  const conduitCalls = [];
+  let closedCount = 0;
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      reviewsDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+      phabClientFactory: () => ({
+        async call(method, params) {
+          conduitCalls.push({ method, params });
+          return {};
+        },
+        close() {
+          closedCount += 1;
+        },
+      }),
+    });
+
+    const listRes = await invoke(handler, "GET", "/api/reviews");
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json().reviews.length, 1);
+    assert.deepEqual(listRes.json().reviews[0].counts, {
+      high: 1,
+      medium: 1,
+      low: 1,
+    });
+
+    const badRev = await invoke(handler, "GET", "/api/reviews/..%2Fsecret");
+    assert.equal(badRev.status, 400);
+
+    const getRes = await invoke(handler, "GET", "/api/reviews/D182340");
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.json().findings[0].level, "high");
+
+    const draftRes = await invoke(handler, "POST", "/api/reviews/D182340/post", {
+      mode: "draft",
+      includeOverview: true,
+    });
+    assert.equal(draftRes.status, 200);
+    assert.equal(draftRes.json().ok, true);
+    assert.equal(draftRes.json().published, false);
+    assert.equal(draftRes.json().deleted, false);
+    assert.equal(fs.existsSync(path.join(reviewsDir, "D182340.json")), true);
+    assert.equal(conduitCalls.length, 1);
+    assert.equal(conduitCalls[0].method, "differential.createinline");
+    assert.deepEqual(conduitCalls[0].params, {
+      revisionID: 182340,
+      diffID: 9901,
+      filePath: "src/Service.java",
+      isNewFile: true,
+      lineNumber: 168,
+      content: "Gate read per actor.",
+    });
+    assert.match(draftRes.json().generalText, /List executed test cases/);
+
+    conduitCalls.length = 0;
+    const pubRes = await invoke(handler, "POST", "/api/reviews/D182340/post", {
+      mode: "publish",
+      includeOverview: true,
+    });
+    assert.equal(pubRes.status, 200);
+    assert.equal(pubRes.json().published, true);
+    assert.equal(pubRes.json().deleted, true);
+    assert.equal(pubRes.json().review, null);
+    assert.equal(fs.existsSync(path.join(reviewsDir, "D182340.json")), false);
+    assert.deepEqual(
+      conduitCalls.map((c) => c.method),
+      ["differential.createinline", "differential.createcomment"]
+    );
+    assert.equal(conduitCalls[1].params.attach_inlines, true);
+    assert.equal(conduitCalls[1].params.revision_id, 182340);
+    assert.match(conduitCalls[1].params.message, /Adds trust-level lookup/);
+    assert.match(conduitCalls[1].params.message, /\[MEDIUM\]/);
+    assert.equal(closedCount, 2);
+
+    const afterPubGet = await invoke(handler, "GET", "/api/reviews/D182340");
+    assert.equal(afterPubGet.status, 404);
+
+    fs.writeFileSync(
+      path.join(reviewsDir, "D182341.json"),
+      JSON.stringify({ revisionId: "D182341", diffId: 9902, findings: [] })
+    );
+    const delRes = await invoke(handler, "DELETE", "/api/reviews/D182341");
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(delRes.json(), { deleted: true, revisionId: "D182341" });
+    assert.equal(fs.existsSync(path.join(reviewsDir, "D182341.json")), false);
+
+    const delAgain = await invoke(handler, "DELETE", "/api/reviews/D182341");
+    assert.equal(delAgain.status, 404);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});

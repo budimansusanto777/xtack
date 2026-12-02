@@ -51,6 +51,18 @@
           >
             Workspace
           </button>
+          <button
+            type="button"
+            class="tab-btn"
+            id="tab-reviews"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-reviews"
+            tabindex="-1"
+            data-tab="reviews"
+          >
+            PR Reviews
+          </button>
         </nav>
 
         <div class="topbar-actions">
@@ -369,6 +381,153 @@
               </div>
             </div>
           </article>
+        </div>
+      </section>
+
+      <section
+        id="panel-reviews"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-reviews"
+        hidden
+      >
+        <div class="roles-layout">
+          <aside class="card roles-rail" aria-label="Saved PR reviews">
+            <div class="card-head">
+              <h2>PR Reviews</h2>
+              <button type="button" class="btn btn-secondary" id="btn-refresh-reviews">
+                Refresh
+              </button>
+            </div>
+            <div id="reviews-list" class="roles-list" role="listbox" aria-label="Select a PR review">
+              <p class="state-msg">Loading saved reviews...</p>
+            </div>
+          </aside>
+
+          <div class="stack-col roles-detail">
+            <div id="reviews-banner" class="result-box" aria-live="polite" hidden></div>
+            <article id="review-empty-card" class="card">
+              <h2>Select a PR Review</h2>
+              <p class="state-msg">
+                Run <code>/xtack-review-pr Dxxxx</code> in a repository to generate findings here, then pick comments to post as Phabricator inline drafts or publish directly.
+              </p>
+            </article>
+
+            <div id="review-detail" class="stack-col" hidden>
+              <article class="card">
+                <div class="card-head">
+                  <div>
+                    <h2 id="review-title">D0</h2>
+                    <p id="review-meta" class="helper-text"></p>
+                  </div>
+                  <div class="badge-group">
+                    <span id="review-diff-badge" class="badge badge-neutral">Diff -</span>
+                    <a id="review-uri-link" class="btn btn-secondary" href="#" target="_blank" rel="noreferrer" hidden>
+                      Open in Phabricator
+                    </a>
+                    <button type="button" class="btn btn-secondary" id="btn-delete-review">
+                      Delete
+                    </button>
+                  </div>
+                </div>
+
+                <div id="review-delete-confirm" class="confirm-bar" hidden>
+                  <span id="review-delete-summary">Delete this local review file?</span>
+                  <div class="card-actions no-top-margin">
+                    <button type="button" class="btn btn-primary" id="btn-confirm-delete-review">
+                      Confirm Delete
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-cancel-delete-review">
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+
+                <div class="level-toolbar">
+                  <div class="level-checks" role="group" aria-label="Filter findings by severity level">
+                    <label class="check-label">
+                      <input type="checkbox" class="level-filter" value="high" checked />
+                      <span>High (Blocking)</span>
+                    </label>
+                    <label class="check-label">
+                      <input type="checkbox" class="level-filter" value="medium" checked />
+                      <span>Medium (Design)</span>
+                    </label>
+                    <label class="check-label">
+                      <input type="checkbox" class="level-filter" value="low" checked />
+                      <span>Low (Nit)</span>
+                    </label>
+                  </div>
+                  <div class="card-actions no-top-margin">
+                    <button type="button" class="btn btn-secondary" id="btn-select-visible">
+                      Select Visible
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-clear-visible">
+                      Clear Visible
+                    </button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <div class="overview-head">
+                    <label for="review-overview">Overview</label>
+                    <label class="check-label">
+                      <input type="checkbox" id="review-include-overview" checked />
+                      <span>Include Overview when publishing</span>
+                    </label>
+                  </div>
+                  <textarea id="review-overview" rows="4"></textarea>
+                </div>
+              </article>
+
+              <div id="review-findings" class="stack-col"></div>
+
+              <article class="card">
+                <div class="card-head">
+                  <h2>Post to Phabricator</h2>
+                  <span id="review-selected-count" class="badge badge-neutral">0 selected</span>
+                </div>
+                <p class="helper-text">
+                  Inline Drafts attach comments to code lines privately on Phabricator so you can verify placement before submitting. Publish sends inline comments and attaches them publicly.
+                </p>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-secondary" id="btn-save-review">
+                    Save Local Edits
+                  </button>
+                  <button type="button" class="btn btn-primary" id="btn-post-drafts">
+                    Save as Phabricator Inline Drafts
+                  </button>
+                  <button type="button" class="btn btn-secondary" id="btn-post-publish">
+                    Post &amp; Publish to Phabricator
+                  </button>
+                </div>
+
+                <div id="review-publish-confirm" class="confirm-bar" hidden>
+                  <span id="review-publish-summary"></span>
+                  <div class="card-actions no-top-margin">
+                    <button type="button" class="btn btn-primary" id="btn-confirm-publish">
+                      Confirm Publish
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-cancel-publish">
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+
+                <div id="review-post-result" class="result-box" aria-live="polite" hidden></div>
+
+                <div id="review-general-wrap" class="preview-wrap" hidden>
+                  <div class="card-head">
+                    <h3>General Comments (not anchored to a single line)</h3>
+                    <button type="button" class="btn btn-secondary" id="btn-copy-general">
+                      Copy General Text
+                    </button>
+                  </div>
+                  <pre id="review-general-text" class="code-block"></pre>
+                </div>
+              </article>
+            </div>
+          </div>
         </div>
       </section>
     </main>

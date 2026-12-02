@@ -4,6 +4,7 @@ mcp/grafana/dist/
 .env
 .env.*
 personas.local/
+reviews.local/
 ticket_*.md
 ticket-*.md
 .DS_Store

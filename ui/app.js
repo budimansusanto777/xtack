@@ -12,6 +12,9 @@ const state = {
   dirtyPersona: false,
   tickets: [],
   selectedTicket: null,
+  reviews: [],
+  currentReview: null,
+  visibleLevels: new Set(["high", "medium", "low"]),
 };
 
 const $ = (id) => document.getElementById(id);
@@ -599,6 +602,389 @@ function wireEvents() {
     event.preventDefault();
     loadGrafanaInspect();
   });
+
+  $("btn-refresh-reviews").addEventListener("click", () => {
+    loadReviews();
+  });
+
+  for (const cb of document.querySelectorAll(".level-filter")) {
+    cb.addEventListener("change", () => {
+      if (cb.checked) {
+        state.visibleLevels.add(cb.value);
+      } else {
+        state.visibleLevels.delete(cb.value);
+      }
+      renderFindings();
+    });
+  }
+
+  $("btn-select-visible").addEventListener("click", () => {
+    setVisibleFindingsSelected(true);
+  });
+
+  $("btn-clear-visible").addEventListener("click", () => {
+    setVisibleFindingsSelected(false);
+  });
+
+  $("review-overview").addEventListener("input", () => {
+    if (state.currentReview) {
+      state.currentReview.overview = $("review-overview").value;
+    }
+  });
+
+  $("btn-save-review").addEventListener("click", saveCurrentReview);
+  $("btn-delete-review").addEventListener("click", () => {
+    if (!state.currentReview) return;
+    $("review-delete-summary").textContent =
+      `Delete local review file for ${state.currentReview.revisionId}?`;
+    $("review-delete-confirm").hidden = false;
+  });
+  $("btn-cancel-delete-review").addEventListener("click", () => {
+    $("review-delete-confirm").hidden = true;
+  });
+  $("btn-confirm-delete-review").addEventListener("click", () => {
+    $("review-delete-confirm").hidden = true;
+    deleteCurrentReview();
+  });
+  $("btn-post-drafts").addEventListener("click", () => postReview("draft"));
+  $("btn-post-publish").addEventListener("click", openPublishConfirm);
+  $("btn-cancel-publish").addEventListener("click", () => {
+    $("review-publish-confirm").hidden = true;
+  });
+  $("btn-confirm-publish").addEventListener("click", () => {
+    $("review-publish-confirm").hidden = true;
+    postReview("publish");
+  });
+  $("btn-copy-general").addEventListener("click", async () => {
+    const text = $("review-general-text").textContent || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      $("btn-copy-general").textContent = "Copied";
+      setTimeout(() => {
+        $("btn-copy-general").textContent = "Copy General Text";
+      }, 1500);
+    } catch {
+      $("btn-copy-general").textContent = "Copy manually";
+    }
+  });
+}
+
+function levelBadgeClass(level) {
+  if (level === "high") return "badge-err";
+  if (level === "medium") return "badge-warn";
+  return "badge-neutral";
+}
+
+function levelLabel(level) {
+  if (level === "high") return "HIGH (BLOCKING)";
+  if (level === "medium") return "MEDIUM (DESIGN)";
+  return "LOW (NIT)";
+}
+
+function renderReviewsList() {
+  const list = $("reviews-list");
+  if (state.reviews.length === 0) {
+    list.innerHTML = `<p class="state-msg">No saved reviews yet.</p>`;
+    return;
+  }
+  list.innerHTML = "";
+  for (const item of state.reviews) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "role-item";
+    btn.setAttribute("role", "option");
+    btn.setAttribute(
+      "aria-selected",
+      String(state.currentReview?.revisionId === item.revisionId)
+    );
+    const counts = item.counts || { high: 0, medium: 0, low: 0 };
+    btn.innerHTML = `<div class="list-row-main"><div class="list-row-title mono">${escapeHtml(
+      item.revisionId
+    )}</div><div class="list-row-sub">${escapeHtml(
+      item.title || "Untitled revision"
+    )}</div></div><span class="badge badge-neutral mono">H:${counts.high} M:${counts.medium} L:${counts.low}</span>`;
+    btn.addEventListener("click", () => selectReview(item.revisionId));
+    list.appendChild(btn);
+  }
+}
+
+function updateSelectedCount() {
+  const findings = state.currentReview?.findings || [];
+  const count = findings.filter((f) => f.selected).length;
+  $("review-selected-count").textContent = `${count} of ${findings.length} selected`;
+}
+
+function setVisibleFindingsSelected(selected) {
+  if (!state.currentReview) return;
+  for (const f of state.currentReview.findings) {
+    if (state.visibleLevels.has(f.level)) {
+      f.selected = selected;
+    }
+  }
+  renderFindings();
+}
+
+function renderFindings() {
+  const container = $("review-findings");
+  const rev = state.currentReview;
+  if (!rev) {
+    container.innerHTML = "";
+    return;
+  }
+  const visible = rev.findings.filter((f) => state.visibleLevels.has(f.level));
+  if (visible.length === 0) {
+    container.innerHTML = `<article class="card"><p class="state-msg">No findings match the checked severity levels.</p></article>`;
+    updateSelectedCount();
+    return;
+  }
+
+  container.innerHTML = "";
+  for (const f of visible) {
+    const card = document.createElement("article");
+    card.className = "card finding-card";
+    const isInline = Boolean(f.filePath && f.lineNumber);
+    const chkId = `chk-${f.id}`;
+    const fileId = `file-${f.id}`;
+    const lineId = `line-${f.id}`;
+    const sideId = `side-${f.id}`;
+    const bodyId = `body-${f.id}`;
+
+    card.innerHTML = `
+      <div class="finding-head">
+        <label class="check-label" for="${escapeHtml(chkId)}">
+          <input type="checkbox" id="${escapeHtml(chkId)}" ${f.selected ? "checked" : ""} />
+          <span>${escapeHtml(f.title || f.id)}</span>
+        </label>
+        <div class="badge-group">
+          <span class="badge ${levelBadgeClass(f.level)}">${levelLabel(f.level)}</span>
+          <span class="badge badge-neutral">${isInline ? "INLINE" : "GENERAL"}</span>
+        </div>
+      </div>
+      <div class="finding-coords">
+        <div class="field">
+          <label for="${escapeHtml(fileId)}">File Path (blank for general comment)</label>
+          <input id="${escapeHtml(fileId)}" type="text" class="mono" value="${escapeHtml(f.filePath || "")}" />
+        </div>
+        <div class="field">
+          <label for="${escapeHtml(lineId)}">Line</label>
+          <input id="${escapeHtml(lineId)}" type="number" min="1" class="mono" value="${f.lineNumber ?? ""}" />
+        </div>
+        <div class="field">
+          <label for="${escapeHtml(sideId)}">Diff Side</label>
+          <select id="${escapeHtml(sideId)}">
+            <option value="new" ${f.isNewFile ? "selected" : ""}>New file</option>
+            <option value="old" ${!f.isNewFile ? "selected" : ""}>Old file</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label for="${escapeHtml(bodyId)}">Comment Text</label>
+        <textarea id="${escapeHtml(bodyId)}" rows="3">${escapeHtml(f.content)}</textarea>
+      </div>
+    `;
+
+    card.querySelector(`#${CSS.escape(chkId)}`).addEventListener("change", (e) => {
+      f.selected = e.target.checked;
+      updateSelectedCount();
+    });
+    card.querySelector(`#${CSS.escape(fileId)}`).addEventListener("input", (e) => {
+      f.filePath = e.target.value.trim() || null;
+    });
+    card.querySelector(`#${CSS.escape(lineId)}`).addEventListener("input", (e) => {
+      const n = Number(e.target.value);
+      f.lineNumber = Number.isInteger(n) && n > 0 ? n : null;
+    });
+    card.querySelector(`#${CSS.escape(sideId)}`).addEventListener("change", (e) => {
+      f.isNewFile = e.target.value !== "old";
+    });
+    card.querySelector(`#${CSS.escape(bodyId)}`).addEventListener("input", (e) => {
+      f.content = e.target.value;
+    });
+
+    container.appendChild(card);
+  }
+  updateSelectedCount();
+}
+
+function renderReviewDetail() {
+  const rev = state.currentReview;
+  if (!rev) {
+    $("review-empty-card").hidden = false;
+    $("review-detail").hidden = true;
+    return;
+  }
+  $("review-empty-card").hidden = true;
+  $("review-detail").hidden = false;
+
+  $("review-title").textContent = `${rev.revisionId}${rev.title ? `: ${rev.title}` : ""}`;
+  const last = rev.lastPosted
+    ? ` | Last ${rev.lastPosted.mode} at ${rev.lastPosted.at} (${rev.lastPosted.inlineCount} inline)`
+    : "";
+  $("review-meta").textContent = `Created ${rev.createdAt}${last}`;
+  $("review-diff-badge").textContent = rev.diffId ? `Diff ${rev.diffId}` : "Diff unknown";
+  const link = $("review-uri-link");
+  if (rev.uri) {
+    link.href = rev.uri;
+    link.hidden = false;
+  } else {
+    link.hidden = true;
+  }
+  $("review-overview").value = rev.overview || "";
+  $("review-delete-confirm").hidden = true;
+  $("review-publish-confirm").hidden = true;
+  $("review-post-result").hidden = true;
+  $("review-general-wrap").hidden = true;
+
+  renderFindings();
+}
+
+async function loadReviews() {
+  const data = await apiJson("/api/reviews");
+  state.reviews = data.reviews || [];
+  renderReviewsList();
+  if (state.reviews.length > 0 && !state.currentReview) {
+    await selectReview(state.reviews[0].revisionId, { keepBanner: true });
+  } else if (state.reviews.length === 0) {
+    state.currentReview = null;
+    renderReviewDetail();
+  }
+}
+
+async function selectReview(revisionId, opts = {}) {
+  if (!opts.keepBanner) {
+    $("reviews-banner").hidden = true;
+  }
+  const data = await apiJson(`/api/reviews/${encodeURIComponent(revisionId)}`);
+  state.currentReview = data;
+  renderReviewsList();
+  renderReviewDetail();
+}
+
+async function deleteCurrentReview() {
+  if (!state.currentReview) return;
+  const revId = state.currentReview.revisionId;
+  const banner = $("reviews-banner");
+  try {
+    await apiJson(`/api/reviews/${encodeURIComponent(revId)}`, {
+      method: "DELETE",
+    });
+    state.currentReview = null;
+    await loadReviews();
+    setResultBox(banner, "ok", `Deleted local review file for ${revId}.`);
+  } catch (err) {
+    setResultBox($("review-post-result"), "err", err.message);
+  }
+}
+
+async function saveCurrentReview() {
+  if (!state.currentReview) return;
+  $("reviews-banner").hidden = true;
+  const box = $("review-post-result");
+  try {
+    const updated = await apiJson(
+      `/api/reviews/${encodeURIComponent(state.currentReview.revisionId)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          overview: $("review-overview").value,
+          findings: state.currentReview.findings,
+        }),
+      }
+    );
+    state.currentReview = updated;
+    await loadReviews();
+    renderReviewDetail();
+    setResultBox(box, "ok", `Saved edits for ${updated.revisionId}.`);
+  } catch (err) {
+    setResultBox(box, "err", err.message);
+  }
+}
+
+function openPublishConfirm() {
+  if (!state.currentReview) return;
+  const selected = state.currentReview.findings.filter((f) => f.selected);
+  const inlineCount = selected.filter((f) => f.filePath && f.lineNumber).length;
+  const generalCount = selected.length - inlineCount;
+  const withOv = $("review-include-overview").checked ? " + Overview" : "";
+  $("review-publish-summary").textContent =
+    `Publish ${inlineCount} inline comment(s) and ${generalCount} general note(s)${withOv} to ${state.currentReview.revisionId}? Local file will be removed once published.`;
+  $("review-publish-confirm").hidden = false;
+}
+
+async function postReview(mode) {
+  if (!state.currentReview) return;
+  const revId = state.currentReview.revisionId;
+  const banner = $("reviews-banner");
+  banner.hidden = true;
+  const box = $("review-post-result");
+  const generalWrap = $("review-general-wrap");
+  generalWrap.hidden = true;
+  setResultBox(
+    box,
+    "info",
+    mode === "draft"
+      ? "Saving inline drafts to Phabricator..."
+      : "Publishing inline and general comments to Phabricator..."
+  );
+
+  try {
+    const res = await apiJson(
+      `/api/reviews/${encodeURIComponent(revId)}/post`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          mode,
+          overview: $("review-overview").value,
+          includeOverview: $("review-include-overview").checked,
+          findings: state.currentReview.findings,
+        }),
+      }
+    );
+
+    if (!res.ok) {
+      if (res.review) {
+        state.currentReview = res.review;
+        await loadReviews();
+      }
+      const failedDesc = (res.inlineFailed || [])
+        .map((x) => `${x.filePath}:${x.lineNumber} (${x.error})`)
+        .join("; ");
+      setResultBox(
+        box,
+        "err",
+        `${res.error || "Failed to post some comments."} ${failedDesc}`
+      );
+      return;
+    }
+
+    if (res.deleted) {
+      state.currentReview = null;
+      await loadReviews();
+      setResultBox(
+        banner,
+        "ok",
+        `Published ${res.inlinePosted.length} inline comment(s) and general review to ${revId}, and removed the local review file.`
+      );
+      return;
+    }
+
+    if (res.review) {
+      state.currentReview = res.review;
+      await loadReviews();
+    }
+
+    setResultBox(
+      box,
+      "ok",
+      `Saved ${res.inlinePosted.length} inline draft(s) to ${revId}. Open Phabricator to review line placement and submit.`
+    );
+    if (res.generalText) {
+      $("review-general-text").textContent = res.generalText;
+      generalWrap.hidden = false;
+    }
+  } catch (err) {
+    setResultBox(box, "err", err.message);
+  }
 }
 
 async function boot() {
@@ -609,6 +995,7 @@ async function boot() {
     await loadStatus();
     await loadRoles();
     await loadTickets();
+    await loadReviews();
   } catch (err) {
     setResultBox($("grafana-test-result"), "err", err.message);
   }
