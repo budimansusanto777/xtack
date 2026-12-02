@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "xtack",
-      "description": "Phabricator and Grafana MCP servers, 8 non-redundant roles, swappable personas, and 10 /xtack-* workflow skills.",
+      "description": "Phabricator and Grafana MCP servers, 8 non-redundant roles, swappable personas, and 11 /xtack-* workflow skills.",
       "source": "./",
       "category": "productivity"
     }

@@ -14,4 +14,6 @@ Design a clear, scoped solution before touching production files.
    - Keep this phase strictly **read-only**.
    - Define **Goal & Non-Goals**, **Design & Boundaries** (data shapes, interfaces, ownership), **Blast Radius & Compatibility**, and **Ordered Verifiable Steps** with exact verification commands.
    - Reject speculative abstractions, unused config flags, or duplicated helpers.
-3. **Surface Decisions**: highlight any open questions or trade-offs that require user input before delegating implementation to `developer`.
+3. **Save Plan to Ticket File & Surface Decisions**:
+   - If a matching `ticket_<id>.md` (or `ticket-<id>.md`) exists in the workspace root, append or update a `## Implementation Plan` section inside it while keeping the file untracked.
+   - Highlight any open questions or trade-offs that require user input before moving to `/xtack-develop <Txxxx>` (or delegating directly to `developer`).

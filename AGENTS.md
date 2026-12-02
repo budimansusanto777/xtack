@@ -20,7 +20,7 @@ Each role has a strict, non-overlapping boundary defined in `agents/<role>.md`:
 | `explorer` | Map ticket context, affected files, callers, and test entrypoints | Read-only (codebase + Phabricator MCP) | `/xtack-ticket` |
 | `investigator` | Diagnose bugs/incidents from Grafana signals and code traces | Read-only (codebase + Grafana MCP + Phabricator MCP) | `/xtack-investigate` |
 | `architect` | Design scoped implementation plans and review Technical Design Documents (TDDs) | Read-only (codebase + docs + Phabricator MCP) | `/xtack-plan`, `/xtack-review-tdd` |
-| `developer` | Implement scoped changes and behavior-focused tests | Read + Write + Run commands | Implementation phase |
+| `developer` | Implement scoped changes and behavior-focused tests | Read + Write + Run commands | `/xtack-develop` |
 | `verifier` | Fresh-context audit of own `git diff` vs ticket; run real checks (*Prove It Works*) | Read + Run test/lint/build (never edits prod code) | `/xtack-review`, `/xtack-ship` |
 | `reviewer` | Review others' Phabricator Differentials (`Dxxxx`) and draft ready-to-paste comments | Read-only (Phabricator MCP + codebase) | `/xtack-review-pr` |
 
@@ -47,7 +47,7 @@ xtack/
 ├── rules/AGENTS.md           # Always-on runtime plugin rules
 ├── agents/                   # 8 shared role contracts
 ├── personas/                 # 8 swappable default personas
-├── skills/                   # 10 shared /xtack-* workflow skills (including /xtack-deslop)
+├── skills/                   # 11 shared /xtack-* workflow skills (including /xtack-develop and /xtack-deslop)
 ├── scripts/
 │   ├── install-antigravity.sh # Symlink + local mcp_config.json installer for Antigravity
 │   ├── run-mcp.sh            # Auto-building MCP stdio launcher for Claude Code

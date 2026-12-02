@@ -8,7 +8,7 @@
 1. **`/xtack-ticket T12345`**: fetch the Phabricator task, scan affected files/callers via `explorer`, and generate `ticket_T12345.md`.
 2. **`/xtack-investigate`** *(for bugs/incidents)*: diagnose root cause from Grafana signals and code traces via `investigator`.
 3. **`/xtack-plan`** *(for non-trivial changes)*: design a scoped implementation plan via `architect` (or review a design doc with `/xtack-review-tdd`).
-4. **Implement**: write scoped code and behavior tests via `developer`.
+4. **`/xtack-develop T12345`**: verify `ticket_T12345.md` exists, fetch base branch (`master`/`main`), create `<TASK_ID>-<feature-name>` branch, and implement code + behavior tests via `developer`.
 5. **`/xtack-review`**: audit your own `git diff` in a fresh context and run real tests/lint/build via `verifier`.
 6. **`/xtack-ship`**: pass the `verifier` gate, draft `Summary` and `Test Plan`, and run `arc diff` after explicit confirmation.
 7. **`/xtack-review-pr D12345`**: review a teammate's Differential via `reviewer` (all levels by default, or filter with `--level=high,medium`) and save structured findings for inline Phabricator posting via the Workbench UI.
@@ -38,7 +38,8 @@ Each role in `agents/<role>.md` has a strict, non-overlapping scope. Its communi
 | `/xtack-brainstorm <idea>` | Stress-test an idea or problem framing with `challenger` |
 | `/xtack-ticket <Txxxx>` | Fetch Phabricator task + explore codebase → `ticket_<id>.md` |
 | `/xtack-investigate <symptom\|Txxxx>` | Root-cause analysis separating observed evidence from hypotheses |
-| `/xtack-plan [ticket_<id>.md]` | Scoped design and verifiable implementation steps |
+| `/xtack-plan [ticket_<id>.md]` | Scoped design and verifiable implementation steps (saved into `ticket_<id>.md` if present) |
+| `/xtack-develop <Txxxx>` | Prepare `<TASK_ID>-<feature-name>` branch from base branch + implement & test via `developer` |
 | `/xtack-review-tdd <path\|Txxxx>` | Technical Design Document review (risks, boundaries, simpler options) |
 | `/xtack-review` | Fresh-context verification of your own `git diff` |
 | `/xtack-review-pr <Dxxxx>` | Peer review comments (`High`, `Medium`, `Low`; optional `--level=...`) saved for UI inline posting |
