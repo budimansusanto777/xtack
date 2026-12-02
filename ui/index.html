@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>xtack Workbench</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <h1 class="brand-title">xtack</h1>
+          <span class="brand-sub">Phabricator and Grafana workbench</span>
+        </div>
+
+        <nav class="tabs" role="tablist" aria-label="Workbench sections">
+          <button
+            type="button"
+            class="tab-btn"
+            id="tab-health"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-health"
+            tabindex="0"
+            data-tab="health"
+          >
+            Setup &amp; Health
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            id="tab-roles"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-roles"
+            tabindex="-1"
+            data-tab="roles"
+          >
+            Roles &amp; Personas
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            id="tab-workspace"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-workspace"
+            tabindex="-1"
+            data-tab="workspace"
+          >
+            Workspace
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            id="theme-toggle"
+            aria-pressed="false"
+          >
+            Dark mode
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-wrap">
+      <section
+        id="panel-health"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-health"
+      >
+        <div class="panel-grid two-col">
+          <div class="stack-col">
+            <article class="card">
+              <div class="card-head">
+                <h2>Grafana mTLS &amp; Certificate Health</h2>
+                <span id="cert-badge" class="badge badge-neutral">Loading</span>
+              </div>
+              <dl class="kv-list" id="cert-details">
+                <div class="kv-row">
+                  <dt>Status</dt>
+                  <dd>Checking certificate status...</dd>
+                </div>
+              </dl>
+              <div class="card-actions">
+                <button type="button" class="btn btn-secondary" id="btn-refresh-status">
+                  Refresh Status
+                </button>
+                <button type="button" class="btn btn-primary" id="btn-test-grafana">
+                  Test Grafana
+                </button>
+              </div>
+              <div id="grafana-test-result" class="result-box" aria-live="polite" hidden></div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>Phabricator Conduit (~/.arcrc)</h2>
+                <span id="phab-badge" class="badge badge-neutral">Loading</span>
+              </div>
+              <dl class="kv-list" id="phab-details">
+                <div class="kv-row">
+                  <dt>Status</dt>
+                  <dd>Checking credentials...</dd>
+                </div>
+              </dl>
+              <div class="card-actions">
+                <button type="button" class="btn btn-primary" id="btn-test-phab">
+                  Test Phabricator
+                </button>
+              </div>
+              <div id="phab-test-result" class="result-box" aria-live="polite" hidden></div>
+            </article>
+          </div>
+
+          <div class="stack-col">
+            <article class="card">
+              <div class="card-head">
+                <h2>Grafana Local Configuration</h2>
+                <span id="config-file-badge" class="badge badge-neutral">Local only</span>
+              </div>
+              <p class="helper-text">
+                Writes only to your local Antigravity plugin config
+                (<code id="mcp-config-path" class="mono">...</code>). Tracked repo files stay untouched.
+              </p>
+
+              <form id="grafana-config-form" class="form-stack">
+                <div class="field">
+                  <label for="cfg-url">Grafana URL</label>
+                  <input
+                    id="cfg-url"
+                    name="GRAFANA_URL"
+                    type="url"
+                    required
+                    placeholder="https://grafana.internal.example.com"
+                  />
+                </div>
+                <div class="field">
+                  <label for="cfg-cert">Client Certificate Path (PEM)</label>
+                  <input
+                    id="cfg-cert"
+                    name="GRAFANA_CERT_PATH"
+                    type="text"
+                    placeholder="/path/to/client.cert-ca-chain.pem"
+                  />
+                </div>
+                <div class="field">
+                  <label for="cfg-key">Client Private Key Path</label>
+                  <input
+                    id="cfg-key"
+                    name="GRAFANA_KEY_PATH"
+                    type="text"
+                    placeholder="/path/to/client.key"
+                  />
+                </div>
+                <div class="field">
+                  <label for="cfg-ca">Custom CA Path (optional)</label>
+                  <input
+                    id="cfg-ca"
+                    name="GRAFANA_CA_PATH"
+                    type="text"
+                    placeholder="/path/to/ca.pem"
+                  />
+                </div>
+                <div class="field">
+                  <label for="cfg-token">Service Account / Bearer Token (optional)</label>
+                  <input
+                    id="cfg-token"
+                    name="GRAFANA_TOKEN"
+                    type="password"
+                    autocomplete="off"
+                    placeholder="Leave blank to keep existing or use mTLS only"
+                  />
+                </div>
+                <div class="field">
+                  <label for="cfg-org">Default Organization Name or ID (optional)</label>
+                  <input
+                    id="cfg-org"
+                    name="GRAFANA_ORG"
+                    type="text"
+                    placeholder="e.g. my-org or 26"
+                  />
+                </div>
+                <div class="card-actions">
+                  <button type="submit" class="btn btn-primary" id="btn-save-grafana">
+                    Save to Antigravity Config
+                  </button>
+                </div>
+                <div id="grafana-save-result" class="result-box" aria-live="polite" hidden></div>
+              </form>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>Claude Code Shell Exports</h2>
+                <button type="button" class="btn btn-secondary" id="btn-copy-exports">
+                  Copy Exports
+                </button>
+              </div>
+              <p class="helper-text">
+                Add these lines to <code>~/.zshrc</code> or <code>~/.bashrc</code> before launching
+                <code>claude --plugin-dir</code>.
+              </p>
+              <pre id="exports-preview" class="code-block">Loading...</pre>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="panel-roles"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-roles"
+        hidden
+      >
+        <div class="roles-layout">
+          <aside class="card roles-rail" aria-label="xtack roles">
+            <div class="card-head">
+              <h2>Roles</h2>
+              <span id="roles-count-badge" class="badge badge-neutral">0</span>
+            </div>
+            <div id="roles-list" class="roles-list" role="listbox" aria-label="Select a role">
+              <p class="state-msg">Loading roles...</p>
+            </div>
+          </aside>
+
+          <div class="stack-col roles-detail">
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2 id="role-title">Select a role</h2>
+                  <p id="role-desc" class="helper-text"></p>
+                </div>
+                <span id="role-source-badge" class="badge badge-neutral">Default</span>
+              </div>
+
+              <h3>Role Contract (read-only)</h3>
+              <pre id="role-contract" class="code-block">Select a role to view its contract.</pre>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <h2>Persona Override</h2>
+                <span id="persona-dirty-badge" class="badge badge-warn" hidden>Unsaved changes</span>
+              </div>
+              <p class="helper-text">
+                Saved to <code>personas.local/&lt;role&gt;.md</code> (gitignored). Delete the override to fall back to the tracked default.
+              </p>
+
+              <div class="field">
+                <label for="persona-editor">Persona Markdown</label>
+                <textarea
+                  id="persona-editor"
+                  rows="10"
+                  spellcheck="false"
+                ></textarea>
+              </div>
+
+              <div class="card-actions">
+                <button type="button" class="btn btn-primary" id="btn-save-persona">
+                  Save Local Override
+                </button>
+                <button type="button" class="btn btn-secondary" id="btn-reset-persona">
+                  Reset to Default
+                </button>
+                <button type="button" class="btn btn-secondary" id="btn-em-preset" hidden>
+                  Load Engineering Manager Preset
+                </button>
+              </div>
+              <div id="persona-save-result" class="result-box" aria-live="polite" hidden></div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section
+        id="panel-workspace"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-workspace"
+        hidden
+      >
+        <article class="card skills-card">
+          <div class="card-head">
+            <h2>Skill Commands</h2>
+            <span id="skills-copy-status" class="helper-text" aria-live="polite"></span>
+          </div>
+          <div id="skills-bar" class="skills-bar">
+            <p class="state-msg">Loading skills...</p>
+          </div>
+        </article>
+
+        <div class="panel-grid two-col">
+          <article class="card">
+            <div class="card-head">
+              <h2>Local Tickets (ticket_*.md)</h2>
+            </div>
+
+            <form id="tickets-scan-form" class="inline-form">
+              <div class="field grow">
+                <label for="workspace-dir">Workspace Directory</label>
+                <input
+                  id="workspace-dir"
+                  type="text"
+                  placeholder="/path/to/your/repo"
+                />
+              </div>
+              <button type="submit" class="btn btn-primary align-end">
+                Scan Tickets
+              </button>
+            </form>
+
+            <div id="tickets-list" class="item-list">
+              <p class="state-msg">Loading tickets...</p>
+            </div>
+
+            <div id="ticket-preview-wrap" class="preview-wrap" hidden>
+              <div class="preview-head">
+                <h3 id="ticket-preview-title" class="mono"></h3>
+                <span id="ticket-preview-meta" class="helper-text"></span>
+              </div>
+              <div id="ticket-preview-body" class="markdown-view"></div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h2>Grafana Multi-Org Inspector</h2>
+            </div>
+
+            <form id="grafana-inspect-form" class="inline-form">
+              <div class="field">
+                <label for="inspect-org">Organization</label>
+                <select id="inspect-org">
+                  <option value="">Default org</option>
+                </select>
+              </div>
+              <div class="field grow">
+                <label for="inspect-query">Dashboard Filter</label>
+                <input
+                  id="inspect-query"
+                  type="text"
+                  placeholder="Optional title filter"
+                />
+              </div>
+              <button type="submit" class="btn btn-primary align-end" id="btn-load-grafana">
+                Load Grafana Data
+              </button>
+            </form>
+
+            <div id="grafana-inspect-status" class="result-box" aria-live="polite" hidden></div>
+
+            <div class="inspect-section">
+              <h3>Alerts</h3>
+              <div id="grafana-alerts-list" class="item-list">
+                <p class="state-msg">Click "Load Grafana Data" to fetch alerts.</p>
+              </div>
+            </div>
+
+            <div class="inspect-section">
+              <h3>Dashboards</h3>
+              <div id="grafana-dashboards-list" class="item-list">
+                <p class="state-msg">Click "Load Grafana Data" to search dashboards.</p>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

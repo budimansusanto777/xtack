@@ -1,0 +1,5 @@
+{
+  "name": "xtack",
+  "version": "0.1.0",
+  "description": "Minimal, verification-driven engineering workflow plugin for Phabricator (arc diff), Grafana, and six non-redundant roles."
+}

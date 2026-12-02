@@ -1,0 +1,9 @@
+node_modules/
+mcp/phabricator/dist/
+mcp/grafana/dist/
+.env
+.env.*
+personas.local/
+ticket_*.md
+ticket-*.md
+.DS_Store

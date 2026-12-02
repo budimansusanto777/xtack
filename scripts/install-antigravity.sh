@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+INSTALL_DIR="${XTACK_INSTALL_DIR:-${HOME}/.gemini/config/plugins/xtack}"
+
+SKIP_BUILD=0
+NON_INTERACTIVE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --skip-build) SKIP_BUILD=1 ;;
+    --non-interactive) NON_INTERACTIVE=1 ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: ./scripts/install-antigravity.sh [--skip-build] [--non-interactive]
+
+Installs xtack into Antigravity (~/.gemini/config/plugins/xtack by default)
+by symlinking plugin files and generating a local mcp_config.json.
+
+Environment overrides:
+  XTACK_INSTALL_DIR   Target plugin directory
+  GRAFANA_URL         Grafana base URL (e.g. https://grafana.internal.example.com)
+  GRAFANA_CERT_PATH   Client certificate PEM path for mTLS
+  GRAFANA_KEY_PATH    Client private key path for mTLS
+  GRAFANA_CA_PATH     Optional custom CA PEM path
+  GRAFANA_TOKEN       Optional bearer token
+  GRAFANA_ORG         Optional default Grafana org name or numeric ID
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+
+NODE_BIN="$(command -v node || true)"
+if [[ -z "$NODE_BIN" ]]; then
+  echo "Error: node was not found in PATH. Install Node.js 24+ first." >&2
+  exit 1
+fi
+
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  for pkg in phabricator grafana; do
+    pkg_dir="${REPO_DIR}/mcp/${pkg}"
+    if [[ ! -d "${pkg_dir}/node_modules" ]]; then
+      npm --prefix "$pkg_dir" install
+    fi
+    npm --prefix "$pkg_dir" run build
+  done
+fi
+
+mkdir -p "$INSTALL_DIR"
+for item in plugin.json agents personas rules skills mcp README.md; do
+  ln -sfn "${REPO_DIR}/${item}" "${INSTALL_DIR}/${item}"
+done
+
+if [[ "$NON_INTERACTIVE" -eq 0 && -t 0 && -z "${GRAFANA_URL:-}" ]]; then
+  echo "Optional Grafana MCP setup (press Enter at GRAFANA_URL to skip):"
+  read -r -p "GRAFANA_URL: " GRAFANA_URL
+  if [[ -n "$GRAFANA_URL" ]]; then
+    read -r -p "GRAFANA_CERT_PATH (leave empty if using token only): " GRAFANA_CERT_PATH
+    if [[ -n "$GRAFANA_CERT_PATH" ]]; then
+      read -r -p "GRAFANA_KEY_PATH: " GRAFANA_KEY_PATH
+      read -r -p "GRAFANA_CA_PATH (optional): " GRAFANA_CA_PATH
+    fi
+    read -r -p "GRAFANA_TOKEN (optional): " GRAFANA_TOKEN
+    read -r -p "GRAFANA_ORG (optional default org name or ID): " GRAFANA_ORG
+  fi
+fi
+
+export REPO_DIR NODE_BIN INSTALL_DIR
+"$NODE_BIN" -e '
+const fs = require("node:fs");
+const path = require("node:path");
+
+const repoDir = process.env.REPO_DIR;
+const nodeBin = process.env.NODE_BIN;
+const installDir = process.env.INSTALL_DIR;
+
+const grafanaEnv = {};
+for (const key of [
+  "GRAFANA_URL",
+  "GRAFANA_CERT_PATH",
+  "GRAFANA_KEY_PATH",
+  "GRAFANA_CA_PATH",
+  "GRAFANA_TOKEN",
+  "GRAFANA_ORG",
+]) {
+  const val = (process.env[key] || "").trim();
+  if (val) grafanaEnv[key] = val;
+}
+
+const grafanaServer = {
+  command: nodeBin,
+  args: [path.join(repoDir, "mcp/grafana/dist/index.js")],
+};
+if (Object.keys(grafanaEnv).length > 0) {
+  grafanaServer.env = grafanaEnv;
+}
+
+const config = {
+  mcpServers: {
+    "xtack-phabricator": {
+      command: nodeBin,
+      args: [path.join(repoDir, "mcp/phabricator/dist/index.js")],
+    },
+    "xtack-grafana": grafanaServer,
+  },
+};
+
+fs.writeFileSync(
+  path.join(installDir, "mcp_config.json"),
+  JSON.stringify(config, null, 2) + "\n"
+);
+'
+
+echo "Installed xtack to: ${INSTALL_DIR}"
+echo "Generated MCP config: ${INSTALL_DIR}/mcp_config.json"
+echo "Antigravity loads the plugin automatically on the next turn."

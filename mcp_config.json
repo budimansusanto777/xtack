@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "xtack-phabricator": {
+      "command": "node",
+      "args": ["mcp/phabricator/dist/index.js"]
+    },
+    "xtack-grafana": {
+      "command": "node",
+      "args": ["mcp/grafana/dist/index.js"]
+    }
+  }
+}
