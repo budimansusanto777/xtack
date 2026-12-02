@@ -40,7 +40,9 @@ xtack/
 ├── README.md                 # Setup and usage documentation
 ├── plugin.json               # Antigravity plugin manifest
 ├── mcp_config.json           # Antigravity MCP config
-├── .claude-plugin/plugin.json # Claude Code plugin manifest
+├── .claude-plugin/
+│   ├── marketplace.json      # Claude Code marketplace catalog
+│   └── plugin.json           # Claude Code plugin manifest
 ├── .mcp.json                 # Claude Code MCP config
 ├── rules/AGENTS.md           # Always-on runtime plugin rules
 ├── agents/                   # 8 shared role contracts
@@ -48,6 +50,7 @@ xtack/
 ├── skills/                   # 10 shared /xtack-* workflow skills (including /xtack-deslop)
 ├── scripts/
 │   ├── install-antigravity.sh # Symlink + local mcp_config.json installer for Antigravity
+│   ├── run-mcp.sh            # Auto-building MCP stdio launcher for Claude Code
 │   └── ui.sh                 # Launcher for the local workbench Web UI
 ├── ui/                       # Local Node 24 Web UI (Setup & Health, Roles/Personas, Workspace)
 └── mcp/

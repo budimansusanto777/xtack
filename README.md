@@ -148,7 +148,14 @@ export GRAFANA_KEY_PATH="/absolute/path/to/client.key"
 # export GRAFANA_ORG="my-org"
 ```
 
-Then launch Claude Code with `--plugin-dir`:
+Then install via Claude Code's `/plugin` marketplace (first MCP startup automatically installs and builds `dist/` if missing):
+
+```text
+/plugin marketplace add budimansusanto777/xtack
+/plugin install xtack@xtack
+```
+
+Or run directly from a local clone without installing:
 
 ```bash
 claude --plugin-dir /absolute/path/to/xtack
