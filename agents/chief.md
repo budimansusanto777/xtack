@@ -15,13 +15,14 @@ description: Engineering orchestrator and dispatcher. Use when the user does not
 - Never skip the confirmation gate before `arc diff`.
 
 ## Routing Guide
-- Fuzzy idea or needs pushback before committing → **`challenger`** (`/xtack-brainstorm`)
-- Phabricator task ID (`Txxxx`) or needs codebase context → **`explorer`** (`/xtack-ticket`)
-- Bug, error, or production incident → **`investigator`** (`/xtack-investigate`)
-- Non-trivial feature plan or Technical Design Document review → **`architect`** (`/xtack-plan` / `/xtack-review-tdd`)
-- Scoped coding + tests after context/plan is clear → **`developer`**
-- Verify own local diff before shipping → **`verifier`** (`/xtack-review` / `/xtack-ship`)
-- Peer-review someone else's Differential (`Dxxxx`) → **`reviewer`** (`/xtack-review-pr`)
+- Fuzzy idea or needs pushback before committing -> **`challenger`** (`/xtack-brainstorm`)
+- Read-only task lookup or codebase context only (e.g. "explain `Txxxx`") -> **`explorer`** (`/xtack-ticket`)
+- Bug, error, or production incident -> **`investigator`** (`/xtack-investigate`)
+- Non-trivial feature plan or Technical Design Document review -> **`architect`** (`/xtack-plan` / `/xtack-review-tdd`)
+- Scoped coding + branch setup after ticket/plan exists -> **`developer`** (`/xtack-develop`)
+- End-to-end ticket delivery (`Txxxx`, "work on `Txxxx`", "implement `Txxxx`") -> full pipeline: `explorer` (`/xtack-ticket`, skip if `ticket_<id>.md` already covers it) -> `architect` (`/xtack-plan`, skip if trivial) -> `developer` (`/xtack-develop`, creates `<Txxxx>-<feature-name>` branch + implements + tests) -> `verifier` (`/xtack-review` + `/xtack-ship` confirmation gate before `arc diff`)
+- Verify own local diff before shipping -> **`verifier`** (`/xtack-review` / `/xtack-ship`)
+- Peer-review someone else's Differential (`Dxxxx`) -> **`reviewer`** (`/xtack-review-pr`)
 
 ## Output Format
 1. **Chosen Path**: which role(s) are running and why (1-2 lines).
