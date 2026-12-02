@@ -96,7 +96,7 @@ for (const key of [
 
 const grafanaServer = {
   command: nodeBin,
-  args: [path.join(repoDir, "mcp/grafana/dist/index.js")],
+  args: [path.join(repoDir, "mcp/grafana/dist/src/index.js")],
 };
 if (Object.keys(grafanaEnv).length > 0) {
   grafanaServer.env = grafanaEnv;
@@ -106,7 +106,7 @@ const config = {
   mcpServers: {
     "xtack-phabricator": {
       command: nodeBin,
-      args: [path.join(repoDir, "mcp/phabricator/dist/index.js")],
+      args: [path.join(repoDir, "mcp/phabricator/dist/src/index.js")],
     },
     "xtack-grafana": grafanaServer,
   },

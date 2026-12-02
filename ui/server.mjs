@@ -488,14 +488,14 @@ export function createAppHandler(options = {}) {
         if (!servers["xtack-phabricator"]) {
           servers["xtack-phabricator"] = {
             command: process.execPath,
-            args: [path.join(repoDir, "mcp/phabricator/dist/index.js")],
+            args: [path.join(repoDir, "mcp/phabricator/dist/src/index.js")],
           };
         }
         const existingGrafana = servers["xtack-grafana"] || {};
         servers["xtack-grafana"] = {
           command: existingGrafana.command || process.execPath,
           args: existingGrafana.args || [
-            path.join(repoDir, "mcp/grafana/dist/index.js"),
+            path.join(repoDir, "mcp/grafana/dist/src/index.js"),
           ],
           env: validatedEnv,
         };

@@ -2,11 +2,11 @@
   "mcpServers": {
     "xtack-phabricator": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/phabricator/dist/index.js"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/phabricator/dist/src/index.js"]
     },
     "xtack-grafana": {
       "command": "node",
-      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/grafana/dist/index.js"]
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/grafana/dist/src/index.js"]
     }
   }
 }

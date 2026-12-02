@@ -121,11 +121,11 @@ done
   "mcpServers": {
     "xtack-phabricator": {
       "command": "/absolute/path/to/node",
-      "args": ["/absolute/path/to/xtack/mcp/phabricator/dist/index.js"]
+      "args": ["/absolute/path/to/xtack/mcp/phabricator/dist/src/index.js"]
     },
     "xtack-grafana": {
       "command": "/absolute/path/to/node",
-      "args": ["/absolute/path/to/xtack/mcp/grafana/dist/index.js"],
+      "args": ["/absolute/path/to/xtack/mcp/grafana/dist/src/index.js"],
       "env": {
         "GRAFANA_URL": "https://grafana.internal.example.com",
         "GRAFANA_CERT_PATH": "/absolute/path/to/client.pem",
