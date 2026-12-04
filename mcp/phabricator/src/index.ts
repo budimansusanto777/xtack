@@ -93,5 +93,62 @@ server.tool(
   }
 );
 
+server.tool(
+  "phab_create_task",
+  "Create a new Phabricator Maniphest task via maniphest.edit. Only call after explicit user confirmation of the drafted title and description.",
+  {
+    title: z.string().min(1).describe("Concise task title"),
+    description: z
+      .string()
+      .min(1)
+      .describe("Structured task description"),
+    priority: z
+      .string()
+      .optional()
+      .describe("Optional priority keyword (e.g. unbreak, triage, high, normal, low, wish)"),
+    project_phids: z
+      .array(z.string())
+      .optional()
+      .describe("Optional project PHIDs to attach"),
+    owner_phid: z
+      .string()
+      .optional()
+      .describe("Optional owner user PHID"),
+    parent_phid: z
+      .string()
+      .optional()
+      .describe("Optional parent task PHID"),
+    allow_duplicate: z
+      .boolean()
+      .default(false)
+      .describe("Set true only when explicitly creating despite an open exact-title match"),
+  },
+  async ({
+    title,
+    description,
+    priority,
+    project_phids,
+    owner_phid,
+    parent_phid,
+    allow_duplicate,
+  }) => {
+    try {
+      return toTextResult(
+        await getClient().createTask({
+          title,
+          description,
+          priority,
+          projectPhids: project_phids,
+          ownerPhid: owner_phid,
+          parentPhid: parent_phid,
+          allowDuplicate: allow_duplicate,
+        })
+      );
+    } catch (err) {
+      return toErrorResult(err);
+    }
+  }
+);
+
 const transport = new StdioServerTransport();
 await server.connect(transport);

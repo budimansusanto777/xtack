@@ -15,6 +15,8 @@ const state = {
   reviews: [],
   currentReview: null,
   visibleLevels: new Set(["high", "medium", "low"]),
+  expandedFindings: new Set(),
+  drawerInitialized: false,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -131,10 +133,10 @@ function initTabs() {
     tab.addEventListener("click", () => activate(tab, false));
     tab.addEventListener("keydown", (event) => {
       const idx = tabs.indexOf(tab);
-      if (event.key === "ArrowRight") {
+      if (event.key === "ArrowRight" || event.key === "ArrowDown") {
         event.preventDefault();
         activate(tabs[(idx + 1) % tabs.length], true);
-      } else if (event.key === "ArrowLeft") {
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
         event.preventDefault();
         activate(tabs[(idx - 1 + tabs.length) % tabs.length], true);
       }
@@ -148,6 +150,19 @@ function formatDuration(minutes) {
   const hrs = Math.floor(minutes / 60);
   const mins = minutes % 60;
   return hrs > 0 ? `${hrs}h ${mins}m remaining` : `${mins}m remaining`;
+}
+
+function renderKvRows(el, rows) {
+  el.innerHTML = rows
+    .map(([k, v]) => {
+      const valStr = String(v ?? "");
+      const wide =
+        k === "Detail" || k === "Credential File" || valStr.length > 52;
+      return `<div class="${wide ? "kv-cell kv-cell-wide" : "kv-cell"}"><dt>${escapeHtml(
+        k
+      )}</dt><dd class="mono">${escapeHtml(valStr)}</dd></div>`;
+    })
+    .join("");
 }
 
 function renderStatus(data) {
@@ -172,17 +187,12 @@ function renderStatus(data) {
 
   const certRows = [
     ["URL", g.url || "Not configured"],
-    ["Certificate", cert.certPath || "Not set"],
-    ["Private Key", g.keyPath ? `${g.keyPath} (${g.keyExists ? "present" : "missing"})` : "Not set"],
     ["Valid Until", cert.validTo ? `${cert.validTo} (${formatDuration(cert.remainingMinutes)})` : cert.error || "-"],
     ["Subject", cert.subject || "-"],
+    ["Certificate", cert.certPath || "Not set"],
+    ["Private Key", g.keyPath ? `${g.keyPath} (${g.keyExists ? "present" : "missing"})` : "Not set"],
   ];
-  $("cert-details").innerHTML = certRows
-    .map(
-      ([k, v]) =>
-        `<div class="kv-row"><dt>${escapeHtml(k)}</dt><dd class="mono">${escapeHtml(v)}</dd></div>`
-    )
-    .join("");
+  renderKvRows($("cert-details"), certRows);
 
   const phab = data.phabricator;
   const phabBadge = $("phab-badge");
@@ -200,12 +210,106 @@ function renderStatus(data) {
         : `${c ? c.state.toUpperCase() : "UNKNOWN"}: ${c?.error || phab.certPath}`;
     phabRows.push(["Client Cert", certSummary]);
   }
-  $("phab-details").innerHTML = phabRows
-    .map(
-      ([k, v]) =>
-        `<div class="kv-row"><dt>${escapeHtml(k)}</dt><dd class="mono">${escapeHtml(v)}</dd></div>`
-    )
-    .join("");
+  renderKvRows($("phab-details"), phabRows);
+
+  const gh = data.github || {
+    installed: false,
+    authenticated: false,
+    host: null,
+    account: null,
+    protocol: null,
+    scopes: [],
+    error: "Status unavailable.",
+  };
+  const ghBadge = $("gh-badge");
+  ghBadge.className = `badge ${gh.authenticated ? "badge-ok" : "badge-err"}`;
+  ghBadge.textContent = !gh.installed
+    ? "MISSING CLI"
+    : gh.authenticated
+    ? "AUTHENTICATED"
+    : "NOT LOGGED IN";
+  const ghRows = [
+    ["CLI", gh.installed ? "gh available in PATH" : "Not found in PATH"],
+    [
+      "Account",
+      gh.authenticated
+        ? gh.account || "Active"
+        : "Not logged in (run gh auth login)",
+    ],
+  ];
+  if (gh.authenticated) {
+    ghRows.push(["Host", gh.host || "github.com"]);
+    ghRows.push(["Protocol", gh.protocol || "-"]);
+    ghRows.push([
+      "Scopes",
+      Array.isArray(gh.scopes) && gh.scopes.length > 0
+        ? gh.scopes.join(", ")
+        : "-",
+    ]);
+  } else if (gh.error) {
+    ghRows.push(["Detail", gh.error]);
+  }
+  renderKvRows($("gh-details"), ghRows);
+
+  const gcp = data.gcp || {
+    configured: false,
+    source: null,
+    credentialPath: null,
+    account: null,
+    projectId: null,
+    error: "Status unavailable.",
+  };
+  const gcpBadge = $("gcp-badge");
+  gcpBadge.className = `badge ${gcp.configured ? "badge-ok" : "badge-err"}`;
+  gcpBadge.textContent = gcp.configured ? "CONFIGURED" : "NOT CONFIGURED";
+  const gcpRows = [
+    ["Source", gcp.source || "Missing ADC / Service Account"],
+    ["Account", gcp.account || "-"],
+    ["Default Project", gcp.projectId || "-"],
+  ];
+  if (gcp.credentialPath) {
+    gcpRows.push(["Credential File", gcp.credentialPath]);
+  }
+  if (!gcp.configured && gcp.error) {
+    gcpRows.push(["Detail", gcp.error]);
+  }
+  renderKvRows($("gcp-details"), gcpRows);
+
+  const plugin = data.plugin || {
+    ready: false,
+    installDir: "-",
+    linked: [],
+    missingLinks: [],
+    builtPackages: [],
+    missingBuilds: [],
+    registeredServers: [],
+    missingServers: [],
+  };
+  const pluginBadge = $("plugin-badge");
+  pluginBadge.className = `badge ${plugin.ready ? "badge-ok" : "badge-warn"}`;
+  pluginBadge.textContent = plugin.ready ? "SYNCED" : "NEEDS SYNC";
+  const pluginRows = [
+    ["Install Dir", plugin.installDir || "-"],
+    [
+      "Symlinks",
+      plugin.missingLinks?.length
+        ? `Missing: ${plugin.missingLinks.join(", ")}`
+        : `All ${plugin.linked?.length || 0} linked`,
+    ],
+    [
+      "MCP Builds",
+      plugin.missingBuilds?.length
+        ? `Missing dist: ${plugin.missingBuilds.join(", ")}`
+        : `${(plugin.builtPackages || []).join(", ")} ready`,
+    ],
+    [
+      "Registered MCPs",
+      plugin.missingServers?.length
+        ? `Missing: ${plugin.missingServers.join(", ")}`
+        : `${(plugin.registeredServers || []).join(", ")}`,
+    ],
+  ];
+  renderKvRows($("plugin-details"), pluginRows);
 
   $("mcp-config-path").textContent = g.mcpConfigPath;
   $("config-file-badge").textContent = g.mcpConfigExists ? "Local file found" : "Will create on save";
@@ -221,21 +325,141 @@ function renderStatus(data) {
     $("workspace-dir").value = data.defaultWorkspaceDir || data.repoDir;
   }
 
+  const readiness = [
+    {
+      name: "Grafana",
+      ok: cert.state === "valid" || cert.state === "expiring",
+      dot:
+        cert.state === "valid"
+          ? "dot-ok"
+          : cert.state === "expiring"
+          ? "dot-warn"
+          : "dot-err",
+    },
+    {
+      name: "Phabricator",
+      ok: Boolean(phab.configured),
+      dot: phab.configured ? "dot-ok" : "dot-err",
+    },
+    {
+      name: "GitHub",
+      ok: Boolean(gh.authenticated),
+      dot: gh.authenticated ? "dot-ok" : "dot-err",
+    },
+    {
+      name: "GCP",
+      ok: Boolean(gcp.configured),
+      dot: gcp.configured ? "dot-ok" : "dot-err",
+    },
+    {
+      name: "Plugin",
+      ok: Boolean(plugin.ready),
+      dot: plugin.ready ? "dot-ok" : "dot-warn",
+    },
+  ];
+  const readyCount = readiness.filter((item) => item.ok).length;
+  $("readiness-pills").innerHTML = readiness
+    .map(
+      (item) =>
+        `<span class="service-pill"><span class="dot ${item.dot}" aria-hidden="true"></span><span>${escapeHtml(
+          item.name
+        )}</span></span>`
+    )
+    .join("");
+
+  const healthBadge = $("nav-health-badge");
+  healthBadge.textContent = `${readyCount}/5`;
+  healthBadge.className = `badge ${
+    readyCount === 5 ? "badge-ok" : readyCount >= 3 ? "badge-warn" : "badge-err"
+  } num`;
+
+  const overallBadge = $("setup-overall-badge");
+  overallBadge.textContent = `${readyCount} OF 5 READY`;
+  overallBadge.className = `badge ${
+    readyCount === 5 ? "badge-ok" : readyCount >= 3 ? "badge-warn" : "badge-err"
+  }`;
+
+  const missingNames = readiness
+    .filter((item) => !item.ok)
+    .map((item) => item.name);
+  $("sidebar-summary-title").textContent =
+    readyCount === 5 ? "All integrations ready" : `${readyCount}/5 checks ready`;
+  $("sidebar-summary-sub").textContent =
+    missingNames.length === 0
+      ? "Local config and plugin synced"
+      : `Needs attention: ${missingNames.join(", ")}`;
+
+  if (!state.drawerInitialized) {
+    $("grafana-config-drawer").open = !g.configured;
+    state.drawerInitialized = true;
+  }
+
   renderSkillsBar(data.skills || []);
 }
+
+const SKILL_USAGE_HINTS = {
+  "xtack-god-mode": {
+    usage: "/xtack-god-mode <request | Txxxx | #N>",
+    example: "/xtack-god-mode T12345 or /xtack-god-mode fix webhook timeout org=payments",
+  },
+  "xtack-investigate": {
+    usage: "/xtack-investigate <symptom | Txxxx | ticket.md> [org=] [since=]",
+    example: "/xtack-investigate checkout 500 org=payments since=2h",
+  },
+  "xtack-explain": {
+    usage: "/xtack-explain <file, symbol, or question>",
+    example: "/xtack-explain how Grafana mTLS reload works",
+  },
+  "xtack-review-pr": {
+    usage: "/xtack-review-pr <Dxxxx | owner/repo#N | URL> [--level=high,medium,low]",
+    example: "/xtack-review-pr D182539 or /xtack-review-pr owner/repo#123",
+  },
+  "xtack-review-tdd": {
+    usage: "/xtack-review-tdd <path/to/doc.md | Txxxx>",
+    example: "/xtack-review-tdd docs/rfc-billing.md",
+  },
+  "xtack-verify": {
+    usage: "/xtack-verify [--deep]",
+    example: "/xtack-verify or /xtack-verify --deep",
+  },
+  "xtack-ship": {
+    usage: "/xtack-ship",
+    example: "/xtack-ship (runs verify, drafts PR/Diff, asks confirmation)",
+  },
+  "xtack-create-ticket": {
+    usage: "/xtack-create-ticket <context | ticket-*.md>",
+    example: "/xtack-create-ticket ticket-webhook-timeout.md",
+  },
+  "xtack-deslop": {
+    usage: "/xtack-deslop [path]",
+    example: "/xtack-deslop ui/app.js or /xtack-deslop",
+  },
+};
 
 function renderSkillsBar(skills) {
   const bar = $("skills-bar");
   if (skills.length === 0) {
-    bar.innerHTML = `<p class="state-msg">No skills found.</p>`;
+    bar.innerHTML = `<p class="state-msg pad-msg">No skills found.</p>`;
     return;
   }
   bar.innerHTML = "";
   for (const skill of skills) {
+    const hint = SKILL_USAGE_HINTS[skill.name] || {
+      usage: skill.command,
+      example: skill.command,
+    };
+    const cleanDesc = String(skill.description || "")
+      .replace(/\s*\(e\.g\.,[^)]+\)/g, "")
+      .trim();
+
+    const row = document.createElement("div");
+    row.className = "skill-row";
+
+    const cmdWrap = document.createElement("div");
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "skill-chip";
-    btn.title = skill.description || skill.command;
+    btn.className = "skill-cmd-btn";
+    btn.title = `Click to copy ${skill.command}`;
     btn.textContent = skill.command;
     btn.addEventListener("click", async () => {
       try {
@@ -245,7 +469,22 @@ function renderSkillsBar(skills) {
         $("skills-copy-status").textContent = `Command: ${skill.command}`;
       }
     });
-    bar.appendChild(btn);
+    cmdWrap.appendChild(btn);
+
+    const descEl = document.createElement("p");
+    descEl.className = "skill-desc";
+    descEl.textContent = cleanDesc || "Run this command in agent chat.";
+
+    const usageCol = document.createElement("div");
+    usageCol.className = "skill-usage-col";
+    usageCol.innerHTML = `<code class="skill-usage">${escapeHtml(
+      hint.usage
+    )}</code><p class="skill-example">Example: <span class="mono">${escapeHtml(
+      hint.example
+    )}</span></p>`;
+
+    row.append(cmdWrap, descEl, usageCol);
+    bar.appendChild(row);
   }
 }
 
@@ -325,10 +564,11 @@ async function loadTickets() {
       `/api/tickets?dir=${encodeURIComponent(dir)}`
     );
     state.tickets = data.tickets || [];
+    $("nav-tickets-badge").textContent = String(state.tickets.length);
     if (state.tickets.length === 0) {
-      list.innerHTML = `<p class="state-msg">No ticket_*.md files in ${escapeHtml(
+      list.innerHTML = `<p class="state-msg">No ticket-*.md or ticket_*.md files in ${escapeHtml(
         data.dir
-      )}. Run /xtack-ticket &lt;Txxxx&gt; in your repo to create one.</p>`;
+      )}. Run /xtack-god-mode or /xtack-create-ticket in your repo to create one.</p>`;
       $("ticket-preview-wrap").hidden = true;
       return;
     }
@@ -502,6 +742,109 @@ function wireEvents() {
       setResultBox(box, "err", err.message);
     }
   });
+
+  $("btn-test-gh").addEventListener("click", async () => {
+    const box = $("gh-test-result");
+    setResultBox(box, "info", "Testing GitHub CLI connection...");
+    try {
+      const res = await apiJson("/api/test/github", {
+        method: "POST",
+        body: "{}",
+      });
+      if (!res.ok) {
+        setResultBox(box, "err", res.error || "GitHub connection failed.");
+        return;
+      }
+      const login = res.user?.login || "user";
+      const displayName = res.user?.name ? ` (${res.user.name})` : "";
+      setResultBox(box, "ok", `Connected as @${login}${displayName}`);
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  $("btn-test-gcp").addEventListener("click", async () => {
+    const box = $("gcp-test-result");
+    setResultBox(box, "info", "Testing Google Cloud ADC connection...");
+    try {
+      const res = await apiJson("/api/test/gcp", {
+        method: "POST",
+        body: "{}",
+      });
+      if (!res.ok) {
+        setResultBox(box, "err", res.error || "GCP connection failed.");
+        return;
+      }
+      const names = (res.projects || []).map((p) => p.projectId).filter(Boolean);
+      setResultBox(
+        box,
+        "ok",
+        `Connected. Projects (${names.length}): ${names.join(", ") || "none returned"}`
+      );
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  async function copyCommand(command, box) {
+    try {
+      await navigator.clipboard.writeText(command);
+      setResultBox(box, "ok", `Copied to clipboard: ${command}`);
+    } catch {
+      setResultBox(box, "info", `Run in terminal: ${command}`);
+    }
+  }
+
+  $("btn-copy-gh-login").addEventListener("click", () =>
+    copyCommand("gh auth login", $("gh-test-result"))
+  );
+
+  $("btn-copy-gcp-login").addEventListener("click", () =>
+    copyCommand("gcloud auth application-default login", $("gcp-test-result"))
+  );
+
+  async function runPluginSync(skipBuild) {
+    const box = $("plugin-sync-result");
+    const logEl = $("plugin-sync-log");
+    const btnFull = $("btn-sync-plugin");
+    const btnFast = $("btn-sync-plugin-fast");
+    btnFull.disabled = true;
+    btnFast.disabled = true;
+    logEl.hidden = true;
+    setResultBox(
+      box,
+      "info",
+      skipBuild
+        ? "Running install-antigravity.sh (--skip-build)..."
+        : "Building MCP servers and syncing plugin..."
+    );
+    try {
+      const res = await apiJson("/api/plugin/sync", {
+        method: "POST",
+        body: JSON.stringify({ skipBuild }),
+      });
+      if (res.status) {
+        renderStatus(res.status);
+      }
+      if (res.output) {
+        logEl.textContent = res.output;
+        logEl.hidden = false;
+      }
+      if (!res.ok) {
+        setResultBox(box, "err", res.error || "Plugin sync failed.");
+        return;
+      }
+      setResultBox(box, "ok", "Plugin links and mcp_config.json synced.");
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    } finally {
+      btnFull.disabled = false;
+      btnFast.disabled = false;
+    }
+  }
+
+  $("btn-sync-plugin").addEventListener("click", () => runPluginSync(false));
+  $("btn-sync-plugin-fast").addEventListener("click", () => runPluginSync(true));
 
   $("grafana-config-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -683,6 +1026,7 @@ function levelLabel(level) {
 
 function renderReviewsList() {
   const list = $("reviews-list");
+  $("nav-reviews-badge").textContent = String(state.reviews.length);
   if (state.reviews.length === 0) {
     list.innerHTML = `<p class="state-msg">No saved reviews yet.</p>`;
     return;
@@ -698,10 +1042,15 @@ function renderReviewsList() {
       String(state.currentReview?.revisionId === item.revisionId)
     );
     const counts = item.counts || { high: 0, medium: 0, low: 0 };
+    const sourceTag = item.provider === "github" ? "GH" : "PHAB";
+    const subLabel =
+      item.provider === "github" && item.repo && item.prNumber
+        ? `${item.repo} #${item.prNumber}${item.title ? `: ${item.title}` : ""}`
+        : item.title || "Untitled revision";
     btn.innerHTML = `<div class="list-row-main"><div class="list-row-title mono">${escapeHtml(
-      item.revisionId
+      `[${sourceTag}] ${item.revisionId}`
     )}</div><div class="list-row-sub">${escapeHtml(
-      item.title || "Untitled revision"
+      subLabel
     )}</div></div><span class="badge badge-neutral mono">H:${counts.high} M:${counts.medium} L:${counts.low}</span>`;
     btn.addEventListener("click", () => selectReview(item.revisionId));
     list.appendChild(btn);
@@ -724,6 +1073,17 @@ function setVisibleFindingsSelected(selected) {
   renderFindings();
 }
 
+function findingLocationLabel(f) {
+  if (!f.filePath) return "General comment";
+  return f.lineNumber ? `${f.filePath}:${f.lineNumber}` : f.filePath;
+}
+
+function findingSnippetText(content) {
+  const clean = String(content || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "Empty comment.";
+  return clean.length > 180 ? `${clean.slice(0, 177)}...` : clean;
+}
+
 function renderFindings() {
   const container = $("review-findings");
   const rev = state.currentReview;
@@ -733,75 +1093,115 @@ function renderFindings() {
   }
   const visible = rev.findings.filter((f) => state.visibleLevels.has(f.level));
   if (visible.length === 0) {
-    container.innerHTML = `<article class="card"><p class="state-msg">No findings match the checked severity levels.</p></article>`;
+    container.innerHTML = `<div class="pad-box"><p class="state-msg">No findings match the checked severity levels.</p></div>`;
     updateSelectedCount();
     return;
   }
 
   container.innerHTML = "";
   for (const f of visible) {
-    const card = document.createElement("article");
-    card.className = "card finding-card";
+    const row = document.createElement("article");
+    row.className = "finding-row";
     const isInline = Boolean(f.filePath && f.lineNumber);
+    const isExpanded = state.expandedFindings.has(f.id);
     const chkId = `chk-${f.id}`;
+    const kindId = `kind-${f.id}`;
+    const locId = `loc-${f.id}`;
+    const toggleId = `toggle-${f.id}`;
+    const snippetId = `snippet-${f.id}`;
+    const editorId = `editor-${f.id}`;
     const fileId = `file-${f.id}`;
     const lineId = `line-${f.id}`;
     const sideId = `side-${f.id}`;
     const bodyId = `body-${f.id}`;
 
-    card.innerHTML = `
-      <div class="finding-head">
+    row.innerHTML = `
+      <div class="finding-bar">
         <label class="check-label" for="${escapeHtml(chkId)}">
           <input type="checkbox" id="${escapeHtml(chkId)}" ${f.selected ? "checked" : ""} />
           <span>${escapeHtml(f.title || f.id)}</span>
         </label>
         <div class="badge-group">
           <span class="badge ${levelBadgeClass(f.level)}">${levelLabel(f.level)}</span>
-          <span class="badge badge-neutral">${isInline ? "INLINE" : "GENERAL"}</span>
+          <span class="badge badge-neutral" id="${escapeHtml(kindId)}">${isInline ? "INLINE" : "GENERAL"}</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="${escapeHtml(toggleId)}" aria-expanded="${String(isExpanded)}">${isExpanded ? "Done" : "Edit"}</button>
         </div>
       </div>
-      <div class="finding-coords">
-        <div class="field">
-          <label for="${escapeHtml(fileId)}">File Path (blank for general comment)</label>
-          <input id="${escapeHtml(fileId)}" type="text" class="mono" value="${escapeHtml(f.filePath || "")}" />
+      <div class="finding-loc mono" id="${escapeHtml(locId)}">${escapeHtml(findingLocationLabel(f))}</div>
+      <p class="finding-snippet" id="${escapeHtml(snippetId)}" ${isExpanded ? "hidden" : ""}>${escapeHtml(findingSnippetText(f.content))}</p>
+      <div class="finding-editor" id="${escapeHtml(editorId)}" ${isExpanded ? "" : "hidden"}>
+        <div class="finding-coords">
+          <div class="field">
+            <label for="${escapeHtml(fileId)}">File Path (blank for general comment)</label>
+            <input id="${escapeHtml(fileId)}" type="text" class="mono" value="${escapeHtml(f.filePath || "")}" />
+          </div>
+          <div class="field">
+            <label for="${escapeHtml(lineId)}">Line</label>
+            <input id="${escapeHtml(lineId)}" type="number" min="1" class="mono" value="${f.lineNumber ?? ""}" />
+          </div>
+          <div class="field">
+            <label for="${escapeHtml(sideId)}">Diff Side</label>
+            <select id="${escapeHtml(sideId)}">
+              <option value="new" ${f.side !== "LEFT" ? "selected" : ""}>New file (RIGHT)</option>
+              <option value="old" ${f.side === "LEFT" ? "selected" : ""}>Old file (LEFT)</option>
+            </select>
+          </div>
         </div>
         <div class="field">
-          <label for="${escapeHtml(lineId)}">Line</label>
-          <input id="${escapeHtml(lineId)}" type="number" min="1" class="mono" value="${f.lineNumber ?? ""}" />
+          <label for="${escapeHtml(bodyId)}">Comment Text</label>
+          <textarea id="${escapeHtml(bodyId)}" rows="3">${escapeHtml(f.content)}</textarea>
         </div>
-        <div class="field">
-          <label for="${escapeHtml(sideId)}">Diff Side</label>
-          <select id="${escapeHtml(sideId)}">
-            <option value="new" ${f.isNewFile ? "selected" : ""}>New file</option>
-            <option value="old" ${!f.isNewFile ? "selected" : ""}>Old file</option>
-          </select>
-        </div>
-      </div>
-      <div class="field">
-        <label for="${escapeHtml(bodyId)}">Comment Text</label>
-        <textarea id="${escapeHtml(bodyId)}" rows="3">${escapeHtml(f.content)}</textarea>
       </div>
     `;
 
-    card.querySelector(`#${CSS.escape(chkId)}`).addEventListener("change", (e) => {
+    const kindBadge = row.querySelector(`#${CSS.escape(kindId)}`);
+    const locBadge = row.querySelector(`#${CSS.escape(locId)}`);
+    const snippetEl = row.querySelector(`#${CSS.escape(snippetId)}`);
+    const editorEl = row.querySelector(`#${CSS.escape(editorId)}`);
+    const toggleBtn = row.querySelector(`#${CSS.escape(toggleId)}`);
+
+    const syncLocationBadges = () => {
+      const inlineNow = Boolean(f.filePath && f.lineNumber);
+      kindBadge.textContent = inlineNow ? "INLINE" : "GENERAL";
+      locBadge.textContent = findingLocationLabel(f);
+    };
+
+    toggleBtn.addEventListener("click", () => {
+      const nextExpanded = editorEl.hidden;
+      if (nextExpanded) {
+        state.expandedFindings.add(f.id);
+      } else {
+        state.expandedFindings.delete(f.id);
+      }
+      editorEl.hidden = !nextExpanded;
+      snippetEl.hidden = nextExpanded;
+      toggleBtn.textContent = nextExpanded ? "Done" : "Edit";
+      toggleBtn.setAttribute("aria-expanded", String(nextExpanded));
+    });
+
+    row.querySelector(`#${CSS.escape(chkId)}`).addEventListener("change", (e) => {
       f.selected = e.target.checked;
       updateSelectedCount();
     });
-    card.querySelector(`#${CSS.escape(fileId)}`).addEventListener("input", (e) => {
+    row.querySelector(`#${CSS.escape(fileId)}`).addEventListener("input", (e) => {
       f.filePath = e.target.value.trim() || null;
+      syncLocationBadges();
     });
-    card.querySelector(`#${CSS.escape(lineId)}`).addEventListener("input", (e) => {
+    row.querySelector(`#${CSS.escape(lineId)}`).addEventListener("input", (e) => {
       const n = Number(e.target.value);
       f.lineNumber = Number.isInteger(n) && n > 0 ? n : null;
+      syncLocationBadges();
     });
-    card.querySelector(`#${CSS.escape(sideId)}`).addEventListener("change", (e) => {
+    row.querySelector(`#${CSS.escape(sideId)}`).addEventListener("change", (e) => {
       f.isNewFile = e.target.value !== "old";
+      f.side = f.isNewFile ? "RIGHT" : "LEFT";
     });
-    card.querySelector(`#${CSS.escape(bodyId)}`).addEventListener("input", (e) => {
+    row.querySelector(`#${CSS.escape(bodyId)}`).addEventListener("input", (e) => {
       f.content = e.target.value;
+      snippetEl.textContent = findingSnippetText(f.content);
     });
 
-    container.appendChild(card);
+    container.appendChild(row);
   }
   updateSelectedCount();
 }
@@ -816,19 +1216,44 @@ function renderReviewDetail() {
   $("review-empty-card").hidden = true;
   $("review-detail").hidden = false;
 
-  $("review-title").textContent = `${rev.revisionId}${rev.title ? `: ${rev.title}` : ""}`;
+  const isGithub = rev.provider === "github";
+  const headerPrefix =
+    isGithub && rev.repo && rev.prNumber
+      ? `${rev.repo} #${rev.prNumber}`
+      : rev.revisionId;
+  $("review-title").textContent = `${headerPrefix}${rev.title ? `: ${rev.title}` : ""}`;
   const last = rev.lastPosted
     ? ` | Last ${rev.lastPosted.mode} at ${rev.lastPosted.at} (${rev.lastPosted.inlineCount} inline)`
     : "";
   $("review-meta").textContent = `Created ${rev.createdAt}${last}`;
-  $("review-diff-badge").textContent = rev.diffId ? `Diff ${rev.diffId}` : "Diff unknown";
+  $("review-diff-badge").textContent = isGithub
+    ? rev.commitId
+      ? `SHA ${rev.commitId.slice(0, 7)}`
+      : "GitHub PR"
+    : rev.diffId
+      ? `Diff ${rev.diffId}`
+      : "Diff unknown";
   const link = $("review-uri-link");
   if (rev.uri) {
     link.href = rev.uri;
+    link.textContent = isGithub ? "Open in GitHub" : "Open in Phabricator";
     link.hidden = false;
   } else {
     link.hidden = true;
   }
+  $("review-post-heading").textContent = isGithub
+    ? "Post to GitHub PR"
+    : "Post to Phabricator";
+  $("review-post-help").textContent = isGithub
+    ? "Pending Review saves a private draft review on GitHub (requires no existing pending review on this PR). Publish submits the review publicly via gh CLI."
+    : "Inline Drafts attach comments to code lines privately on Phabricator so you can verify placement before submitting. Publish sends inline comments and attaches them publicly.";
+  $("review-gh-event-wrap").hidden = !isGithub;
+  $("btn-post-drafts").textContent = isGithub
+    ? "Save as GitHub Pending Review"
+    : "Save as Phabricator Inline Drafts";
+  $("btn-post-publish").textContent = isGithub
+    ? "Post & Publish to GitHub"
+    : "Post & Publish to Phabricator";
   $("review-overview").value = rev.overview || "";
   $("review-delete-confirm").hidden = true;
   $("review-publish-confirm").hidden = true;
@@ -853,6 +1278,10 @@ async function loadReviews() {
 async function selectReview(revisionId, opts = {}) {
   if (!opts.keepBanner) {
     $("reviews-banner").hidden = true;
+  }
+  const prevId = state.currentReview?.revisionId;
+  if (prevId !== revisionId) {
+    state.expandedFindings.clear();
   }
   const data = await apiJson(`/api/reviews/${encodeURIComponent(revisionId)}`);
   state.currentReview = data;
@@ -902,18 +1331,26 @@ async function saveCurrentReview() {
 
 function openPublishConfirm() {
   if (!state.currentReview) return;
-  const selected = state.currentReview.findings.filter((f) => f.selected);
+  const rev = state.currentReview;
+  const selected = rev.findings.filter((f) => f.selected);
   const inlineCount = selected.filter((f) => f.filePath && f.lineNumber).length;
   const generalCount = selected.length - inlineCount;
   const withOv = $("review-include-overview").checked ? " + Overview" : "";
+  const targetLabel =
+    rev.provider === "github" && rev.repo && rev.prNumber
+      ? `${rev.repo}#${rev.prNumber} (${$("review-gh-event").value})`
+      : rev.revisionId;
   $("review-publish-summary").textContent =
-    `Publish ${inlineCount} inline comment(s) and ${generalCount} general note(s)${withOv} to ${state.currentReview.revisionId}? Local file will be removed once published.`;
+    `Publish ${inlineCount} inline comment(s) and ${generalCount} general note(s)${withOv} to ${targetLabel}? Local file will be removed once published.`;
   $("review-publish-confirm").hidden = false;
 }
 
 async function postReview(mode) {
   if (!state.currentReview) return;
-  const revId = state.currentReview.revisionId;
+  const rev = state.currentReview;
+  const revId = rev.revisionId;
+  const isGithub = rev.provider === "github";
+  const targetLabel = isGithub ? "GitHub" : "Phabricator";
   const banner = $("reviews-banner");
   banner.hidden = true;
   const box = $("review-post-result");
@@ -923,21 +1360,26 @@ async function postReview(mode) {
     box,
     "info",
     mode === "draft"
-      ? "Saving inline drafts to Phabricator..."
-      : "Publishing inline and general comments to Phabricator..."
+      ? `Saving draft review to ${targetLabel}...`
+      : `Publishing review to ${targetLabel}...`
   );
 
   try {
+    const payload = {
+      mode,
+      overview: $("review-overview").value,
+      includeOverview: $("review-include-overview").checked,
+      findings: rev.findings,
+    };
+    if (isGithub && mode === "publish") {
+      payload.event = $("review-gh-event").value;
+    }
+
     const res = await apiJson(
       `/api/reviews/${encodeURIComponent(revId)}/post`,
       {
         method: "POST",
-        body: JSON.stringify({
-          mode,
-          overview: $("review-overview").value,
-          includeOverview: $("review-include-overview").checked,
-          findings: state.currentReview.findings,
-        }),
+        body: JSON.stringify(payload),
       }
     );
 
@@ -976,7 +1418,9 @@ async function postReview(mode) {
     setResultBox(
       box,
       "ok",
-      `Saved ${res.inlinePosted.length} inline draft(s) to ${revId}. Open Phabricator to review line placement and submit.`
+      isGithub
+        ? `Saved GitHub pending review with ${res.inlinePosted.length} inline comment(s). Open GitHub to verify and submit.`
+        : `Saved ${res.inlinePosted.length} inline draft(s) to ${revId}. Open Phabricator to review line placement and submit.`
     );
     if (res.generalText) {
       $("review-general-text").textContent = res.generalText;

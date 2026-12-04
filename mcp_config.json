@@ -7,6 +7,10 @@
     "xtack-grafana": {
       "command": "node",
       "args": ["mcp/grafana/dist/src/index.js"]
+    },
+    "xtack-gcp": {
+      "command": "node",
+      "args": ["mcp/gcp/dist/src/index.js"]
     }
   }
 }

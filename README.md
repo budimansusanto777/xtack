@@ -1,61 +1,78 @@
 # xtack
 
-`xtack` is a minimal, verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, inspired by `pstack` and tailored for Phabricator (`arc diff`) and self-hosted Grafana.
+`xtack` is a verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, inspired by `pstack` and built around Phabricator (`arc diff`), GitHub PRs (`gh`), self-hosted Grafana, and Google Cloud / BigQuery (`gcloud` ADC).
+
+It combines:
+- **8 non-redundant agent roles** (`agents/*.md`) with swappable personal personas (`personas.local/*.md`, gitignored).
+- **9 `/xtack-*` workflow skills** covering end-to-end delivery (`/xtack-god-mode`), root-cause investigation, peer PR reviews, TDD reviews, isolated fresh-context verification, and confirmation-gated shipping.
+- **3 lean TypeScript MCP servers** built on Node.js built-ins:
+  - `xtack-phabricator`: read Phabricator tasks/diffs and create Maniphest tasks after confirmation.
+  - `xtack-grafana`: strictly read-only Prometheus, Loki, alerts, and dashboards with auto-reloading mTLS certificates.
+  - `xtack-gcp`: strictly read-only Cloud Logging (PII/secret-redacted), Cloud Monitoring/PromQL, Cloud SQL metadata, and BigQuery queries gated by dry-run byte checks.
+- **Local Workbench UI** (`./scripts/ui.sh`): browser dashboard for integration health, 1-click Antigravity install/sync, PR review draft/publish workflows, ticket inspection, and persona editing.
 
 ## Workflow
 
-0. **`/xtack-chief`** *(unsure where to start)*: let `chief` pick and coordinate the right specialist role(s), or **`/xtack-brainstorm`** to stress-test an idea with `challenger` before committing.
-1. **`/xtack-ticket T12345`**: fetch the Phabricator task, scan affected files/callers via `explorer`, and generate `ticket_T12345.md`.
-2. **`/xtack-investigate`** *(for bugs/incidents)*: diagnose root cause from Grafana signals and code traces via `investigator`.
-3. **`/xtack-plan`** *(for non-trivial changes)*: design a scoped implementation plan via `architect` (or review a design doc with `/xtack-review-tdd`).
-4. **`/xtack-develop T12345`**: verify `ticket_T12345.md` exists, fetch base branch (`master`/`main`), create `<TASK_ID>-<feature-name>` branch, and implement code + behavior tests via `developer`.
-5. **`/xtack-review`**: audit your own `git diff` in a fresh context and run real tests/lint/build via `verifier`.
-6. **`/xtack-ship`**: pass the `verifier` gate, draft `Summary` and `Test Plan`, and run `arc diff` after explicit confirmation.
-7. **`/xtack-review-pr D12345`**: review a teammate's Differential via `reviewer` (all levels by default, or filter with `--level=high,medium`) and save structured findings for inline Phabricator posting via the Workbench UI.
+1. **`/xtack-god-mode`** *(primary orchestrator)*: pass a Phabricator ticket (`T12345`), GitHub issue (`#42`), symptom/log (`org=payments since=2h`), TDD path, brainstorm prompt, or ad-hoc task. `chief` selects a modular playbook (`feature`, `bug-fix`, `refactor`, `brainstorm`, `review-tdd`, `interrogate`, `address-review`, `ship`), tracks progress in a local gitignored `ticket-*.md` file, coordinates specialist roles, enforces up to 3 verification rounds, and stops at confirmation gates before external writes.
+2. **`/xtack-investigate`**: diagnose bugs, regressions, or incidents from freeform symptom descriptions, pasted logs, `ticket-*.md`, or `Txxxx` across Grafana, GCP, Phabricator, and source traces.
+3. **`/xtack-explain`**: read-only *how* and *why* codebase + `git log`/Phabricator explanation without creating `ticket-*.md`.
+4. **`/xtack-review-pr`**: peer-review someone else's Phabricator Differential (`Dxxxx`) or GitHub PR (`#123`, `owner/repo#123`, URL), scaled automatically by diff complexity/risk and saved locally for Workbench UI draft or publish posting.
+5. **`/xtack-verify`**: fresh-context audit of your local git diff against `ticket-*.md` (Phabricator or GitHub branch), with automatic adversarial `challenger` pairing on High-Risk diffs or `--deep`.
+6. **`/xtack-ship`**: final `verifier` gate, English PR/Diff description draft, explicit confirmation, and `arc diff` or `gh pr create`.
+7. **`/xtack-create-ticket`**: turn prompt context, `/xtack-investigate` findings, or `ticket-*.md` into a Phabricator Maniphest task (`phab_create_task`) after explicit confirmation.
+8. **Shortcut Utilities**: `/xtack-review-tdd <path|Txxxx>` (`architect` + `challenger` TDD/RFC audit) and `/xtack-deslop [path]` (strip AI-slop comments without changing code, and clean prose).
 
-Runtime rules in `rules/AGENTS.md` enforce engineering writing and comment hygiene across all roles and deliverables.
+Runtime rules in `rules/AGENTS.md` enforce plain English writing, comment hygiene, single-writer state tracking in gitignored `ticket-*.md` / `ticket_*.md`, BigQuery scan cost confirmation, and payload-bound confirmation gates before external writes (`phab_create_task`, `arc diff`, `gh pr create`, `git push`).
 
 ## Roles & Swappable Personas
 
-Each role in `agents/<role>.md` has a strict, non-overlapping scope. Its communication style lives separately in `personas/<role>.md`, and can be overridden locally without modifying tracked files by creating `personas.local/<role>.md` (gitignored).
+Each role in `agents/<role>.md` has a strict, non-overlapping scope. Communication style lives separately in `personas/<role>.md` (`Voice` = perspective/archetype, `Style` = delivery format, `Priority` = decision tiebreaker), and can be customized locally without modifying tracked files by adding `personas.local/<role>.md` (gitignored).
 
 | Role | Scope | Access |
 | :--- | :--- | :--- |
-| `chief` | Classify requests and delegate to the right specialist roles | Orchestrator |
-| `challenger` | Anti-sycophancy brainstorming to challenge assumptions before design | Read-only |
-| `explorer` | Map tickets, affected files, callers, and test commands | Read-only |
-| `investigator` | Trace bugs/incidents across Grafana, tickets, and code | Read-only |
-| `architect` | Plan designs (`/xtack-plan`) and review Technical Design Documents (`/xtack-review-tdd`) | Read-only |
-| `developer` | Implement scoped changes and behavior tests | Read + Write + Run |
-| `verifier` | Fresh-context audit of own diff + run verification gates | Read + Run (no prod edits) |
-| `reviewer` | Peer-review others' Phabricator Differentials (`Dxxxx`) | Read-only |
+| `chief` | Classify requests, track `ticket-*.md` state, and coordinate playbooks/stages | Orchestrator |
+| `challenger` | Anti-sycophancy brainstorming and adversarial interrogation (`interrogate`) | Read-only |
+| `explorer` | Map `ticket-*.md` context (Phabricator, GitHub issue, or prompt) and answer `/xtack-explain` | Read-only on code (writes `ticket-*.md` only) |
+| `investigator` | Trace bugs/incidents across Grafana, GCP, Phabricator, logs, and code (*Explain the Number*) | Read-only |
+| `architect` | Plan scoped implementations (*Subtract Before You Add*) and review Technical Design Documents | Read-only |
+| `developer` | Single-agent scoped implementation, Reproduce-First bug tests, and behavior tests | Read + Write + Run |
+| `verifier` | Fresh-context audit of own diff + real verification gates (*Prove It Works*) | Read + Run (no prod edits) |
+| `reviewer` | Peer-review others' Phabricator Differentials (`Dxxxx`) and GitHub PRs | Read-only |
 
 ## Skills Reference
 
-| Skill | Purpose |
-| :--- | :--- |
-| `/xtack-chief <request>` | Auto-select and coordinate the right specialist role(s) |
-| `/xtack-brainstorm <idea>` | Stress-test an idea or problem framing with `challenger` |
-| `/xtack-ticket <Txxxx>` | Fetch Phabricator task + explore codebase → `ticket_<id>.md` |
-| `/xtack-investigate <symptom\|Txxxx>` | Root-cause analysis separating observed evidence from hypotheses |
-| `/xtack-plan [ticket_<id>.md]` | Scoped design and verifiable implementation steps (saved into `ticket_<id>.md` if present) |
-| `/xtack-develop <Txxxx>` | Prepare `<TASK_ID>-<feature-name>` branch from base branch + implement & test via `developer` |
-| `/xtack-review-tdd <path\|Txxxx>` | Technical Design Document review (risks, boundaries, simpler options) |
-| `/xtack-review` | Fresh-context verification of your own `git diff` |
-| `/xtack-review-pr <Dxxxx>` | Peer review comments (`High`, `Medium`, `Low`; optional `--level=...`) saved for UI inline posting |
-| `/xtack-deslop [path]` | Strip AI-slop code comments (without changing logic) and clean engineering prose |
-| `/xtack-ship` | Final verification gate + drafted description + confirmed `arc diff` |
+| Skill | Purpose | Usage & Example |
+| :--- | :--- | :--- |
+| `/xtack-god-mode` | Front-door orchestrator (`chief`) running modular playbooks in `skills/xtack-god-mode/playbooks/` | `/xtack-god-mode <request \| Txxxx \| #N>` (e.g. `/xtack-god-mode T12345`) |
+| `/xtack-investigate` | Root-cause analysis across Grafana, GCP, Phabricator, logs, `ticket-*.md`, and code | `/xtack-investigate <symptom \| Txxxx \| ticket.md> [org=] [since=]` (e.g. `/xtack-investigate checkout 500 org=payments since=2h`) |
+| `/xtack-explain` | Read-only *how* and *why* codebase + `git log`/Phabricator explanation (no `ticket-*.md` created) | `/xtack-explain <file, symbol, or question>` (e.g. `/xtack-explain how Grafana mTLS reload works`) |
+| `/xtack-review-pr` | Peer review findings (`high`, `medium`, `low`) saved locally for Workbench UI posting | `/xtack-review-pr <Dxxxx \| owner/repo#N \| URL> [--level=high,medium,low]` (e.g. `/xtack-review-pr D182539`) |
+| `/xtack-review-tdd` | Shortcut for TDD/RFC review (`architect` Mode B + adversarial `challenger`) | `/xtack-review-tdd <path/to/doc.md \| Txxxx>` (e.g. `/xtack-review-tdd docs/rfc-billing.md`) |
+| `/xtack-verify` | Fresh-context verification of your own `git diff` (Phabricator or GitHub) with 3-round bounded loop | `/xtack-verify [--deep]` (e.g. `/xtack-verify --deep`) |
+| `/xtack-ship` | Final verification gate + drafted description + confirmed `arc diff` or `gh pr create` | `/xtack-ship` |
+| `/xtack-create-ticket` | Draft and confirm a Phabricator Maniphest task (`phab_create_task`) from prompt, investigation, or `ticket-*.md` | `/xtack-create-ticket <context \| ticket-*.md>` (e.g. `/xtack-create-ticket ticket-webhook-timeout.md`) |
+| `/xtack-deslop` | Strip AI-slop code comments (without changing logic) and clean engineering prose | `/xtack-deslop [path]` (e.g. `/xtack-deslop ui/app.js`) |
 
-## Setup
+## Installation & Setup
+
+### Prerequisites
+
+- **Node.js 24+** (`npm` included)
+- Optional integrations depending on your workflow:
+  - **Phabricator**: `arc` CLI configured (`~/.arcrc`), or `PHABRICATOR_URL` + `PHABRICATOR_TOKEN`
+  - **GitHub**: `gh` CLI installed and authenticated (`gh auth login`)
+  - **Grafana**: Grafana URL + mTLS client cert/key PEM paths (or bearer token)
+  - **GCP & BigQuery**: `gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS` service account JSON
 
 ### 1. Build the MCP Servers
-
-Requires Node.js 24+ (or 20+ with global `fetch`):
 
 ```bash
 cd mcp/phabricator && npm install && npm run build
 cd ../grafana && npm install && npm run build
+cd ../gcp && npm install && npm run build
 ```
+
+*(Note: `./scripts/install-antigravity.sh`, Workbench UI `Run Install & Build`, and Claude Code's `scripts/run-mcp.sh` can also run `npm install && npm run build` automatically.)*
 
 #### Phabricator Authentication
 
@@ -64,9 +81,13 @@ cd ../grafana && npm install && npm run build
 1. `PHABRICATOR_URL` + `PHABRICATOR_TOKEN` environment variables.
 2. `~/.arcrc` (created by `arc install-certificate`). If multiple hosts exist in `~/.arcrc`, set `PHABRICATOR_URL` to select the target instance.
 
-If Phabricator sits behind mTLS, `xtack-phabricator` automatically loads `https.user-cert` and `https.user-key` from `~/.arcrc` (or `PHABRICATOR_CERT_PATH` / `PHABRICATOR_KEY_PATH` / `PHABRICATOR_CA_PATH`) and reloads updated certs on disk rotation.
+If Phabricator sits behind mTLS, `xtack-phabricator` loads `https.user-cert` and `https.user-key` from `~/.arcrc` (or `PHABRICATOR_CERT_PATH` / `PHABRICATOR_KEY_PATH` / `PHABRICATOR_CA_PATH`) and reloads rotated certs on disk automatically.
 
-Tools exposed (strictly read-only): `phab_get_task`, `phab_search_tasks`, `phab_get_diff`.
+Tools exposed: `phab_get_task`, `phab_search_tasks`, `phab_get_diff` (read-only), and `phab_create_task` (confirmation-gated task creation via `maniphest.edit` with duplicate detection).
+
+#### GitHub Integration (Optional, via `gh` CLI)
+
+If you use GitHub PRs or issues, install `gh` and authenticate once (`gh auth login`). `xtack` discovers `gh` from `PATH` automatically.
 
 #### Grafana Authentication (mTLS with Auto-Reload)
 
@@ -83,19 +104,37 @@ When `GRAFANA_CERT_PATH` or `GRAFANA_KEY_PATH` changes on disk (for example afte
 
 Tools exposed (strictly read-only): `grafana_list_orgs`, `grafana_search_dashboards`, `grafana_get_dashboard`, `grafana_list_alerts`, `grafana_list_datasources`, `grafana_query_prometheus`, `grafana_query_loki`.
 
+#### GCP & BigQuery Authentication (ADC)
+
+`xtack-gcp` is strictly read-only and authenticates without embedded OAuth client secrets using Google Application Default Credentials (ADC):
+
+1. User credentials in `~/.config/gcloud/application_default_credentials.json` (created once via `gcloud auth application-default login`).
+2. Service Account JSON via `GOOGLE_APPLICATION_CREDENTIALS` (signed locally with RS256 JWT).
+
+Optional environment variables:
+
+- `GOOGLE_CLOUD_PROJECT`: default GCP project ID for BigQuery datasets and queries
+- `BQ_CONFIRM_BYTES`: scan confirmation threshold in bytes (defaults to 100 GiB; `bq_query` always runs `dryRun` first, blocks DDL/write DML, sends `maximumBytesBilled`, and caps results at 1000 rows)
+
+Tools exposed (strictly read-only): `bq_list_datasets`, `bq_list_tables`, `bq_get_table`, `bq_dry_run`, `bq_query`, `gcp_list_projects`, `gcp_fetch_logs` (PII/secret-redacted), `gcp_fetch_metrics`, `gcp_query_promql`, `gcp_list_cloudsql`.
+
 ### 2. Install in Antigravity or Claude Code
 
 This repository uses a single-source layout valid on both platforms.
 
 #### Antigravity (Recommended: Install Script)
 
-Run the helper script from the repository root:
+Run the installer from the repository root:
 
 ```bash
 ./scripts/install-antigravity.sh
 ```
 
-It builds both MCP servers, symlinks the plugin files into `~/.gemini/config/plugins/xtack/`, and generates your local `mcp_config.json` (outside the git repo) with absolute paths. For non-interactive setup:
+By default this builds all 3 MCP packages (`phabricator`, `grafana`, `gcp`), symlinks `plugin.json`, `agents`, `personas`, `rules`, `skills`, `mcp`, and `README.md` into `~/.gemini/config/plugins/xtack/` (override target with `XTACK_INSTALL_DIR`), and writes `~/.gemini/config/plugins/xtack/mcp_config.json` with your exact Node binary path while preserving any existing Grafana or GCP env settings.
+
+Useful flags:
+- `--skip-build`: re-sync plugin symlinks and `mcp_config.json` without running `npm run build`
+- `--non-interactive`: skip the interactive Grafana prompt and read values from env vars (`GRAFANA_URL`, `GRAFANA_CERT_PATH`, `GRAFANA_KEY_PATH`, `GRAFANA_CA_PATH`, `GRAFANA_TOKEN`, `GRAFANA_ORG`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS`, `BQ_CONFIRM_BYTES`):
 
 ```bash
 GRAFANA_URL="https://grafana.internal.example.com" \
@@ -103,6 +142,8 @@ GRAFANA_CERT_PATH="/path/to/client.pem" \
 GRAFANA_KEY_PATH="/path/to/client.key" \
 ./scripts/install-antigravity.sh --non-interactive
 ```
+
+You can also trigger build/sync from the **Local Workbench UI** (`Setup & Health` -> `Run Install & Build` or `Sync Config Only`).
 
 #### Antigravity (Manual Setup)
 
@@ -115,7 +156,7 @@ for item in plugin.json agents personas rules skills mcp README.md; do
 done
 ```
 
-2. Create `~/.gemini/config/plugins/xtack/mcp_config.json` using absolute paths (run `which node` to get your exact binary path, especially with `nvm`):
+2. Create `~/.gemini/config/plugins/xtack/mcp_config.json` using absolute paths (run `which node` to get your exact Node binary path, especially with `nvm`):
 
 ```json
 {
@@ -132,6 +173,10 @@ done
         "GRAFANA_CERT_PATH": "/absolute/path/to/client.pem",
         "GRAFANA_KEY_PATH": "/absolute/path/to/client.key"
       }
+    },
+    "xtack-gcp": {
+      "command": "/absolute/path/to/node",
+      "args": ["/absolute/path/to/xtack/mcp/gcp/dist/src/index.js"]
     }
   }
 }
@@ -139,7 +184,7 @@ done
 
 #### Claude Code
 
-Add your Grafana variables to `~/.zshrc` or `~/.bashrc` so Claude Code inherits them when spawning `.mcp.json` servers:
+Add your Grafana (and optional GCP) variables to `~/.zshrc` or `~/.bashrc` so Claude Code inherits them when `.mcp.json` spawns `scripts/run-mcp.sh`:
 
 ```bash
 export GRAFANA_URL="https://grafana.internal.example.com"
@@ -147,9 +192,10 @@ export GRAFANA_CERT_PATH="/absolute/path/to/client.pem"
 export GRAFANA_KEY_PATH="/absolute/path/to/client.key"
 # Optional:
 # export GRAFANA_ORG="my-org"
+# export GOOGLE_CLOUD_PROJECT="my-gcp-project"
 ```
 
-Then install via Claude Code's `/plugin` marketplace (first MCP startup automatically installs and builds `dist/` if missing):
+Then install via Claude Code's `/plugin` marketplace (the first MCP startup installs dependencies and builds `dist/` automatically if missing):
 
 ```text
 /plugin marketplace add budimansusanto777/xtack
@@ -164,7 +210,7 @@ claude --plugin-dir /absolute/path/to/xtack
 
 ### 3. Local Workbench UI
 
-Launch the local web workbench (zero extra dependencies, runs on `http://127.0.0.1:4317`) to inspect Grafana cert expiry, configure local `mcp_config.json`, edit `personas.local/<role>.md` overrides, browse local `ticket_*.md` files and Grafana orgs, and select/post PR review inline comments directly to Phabricator:
+Launch the local web workbench (zero extra dependencies, runs on `http://127.0.0.1:4317`):
 
 ```bash
 ./scripts/ui.sh
@@ -172,10 +218,17 @@ Launch the local web workbench (zero extra dependencies, runs on `http://127.0.0
 
 Set `XTACK_UI_PORT` to use a different port (`XTACK_UI_PORT=4500 ./scripts/ui.sh`).
 
+What the 4 Workbench views provide:
+- **Setup & Health**: live status for Grafana mTLS + cert expiry, Phabricator `~/.arcrc`, GitHub CLI (`gh auth status`), GCP ADC credentials, and Antigravity plugin links/builds/`mcp_config.json`, plus live connection tests (`Test Grafana`, `Test Phabricator`, `Test GitHub`, `Test GCP`), 1-click plugin sync, local Grafana config editor, and Claude Code shell exports.
+- **PR Reviews**: review saved findings from `/xtack-review-pr` (Phabricator `Dxxxx` or GitHub PR), filter by severity, edit coordinates or comments, delete finished local review JSON files, save drafts privately, or publish publicly.
+- **Workspace**: clickable `/xtack-*` skill commands with descriptions, syntax, and examples, local gitignored `ticket-*.md` / `ticket_*.md` file viewer, and Grafana Multi-Org alerts/dashboard inspector.
+- **Roles & Personas**: view read-only `agents/<role>.md` contracts and manage gitignored `personas.local/<role>.md` overrides.
+
 ## Running Tests
 
 ```bash
 cd mcp/phabricator && npm run build && npm test
 cd ../grafana && npm run build && npm test
+cd ../gcp && npm run build && npm test
 cd ../.. && node --test ui/test/server.test.mjs
 ```

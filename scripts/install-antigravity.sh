@@ -27,6 +27,9 @@ Environment overrides:
   GRAFANA_CA_PATH     Optional custom CA PEM path
   GRAFANA_TOKEN       Optional bearer token
   GRAFANA_ORG         Optional default Grafana org name or numeric ID
+  GOOGLE_CLOUD_PROJECT Optional default GCP project ID for xtack-gcp
+  GOOGLE_APPLICATION_CREDENTIALS Optional service account JSON path
+  BQ_CONFIRM_BYTES    Optional BigQuery scan gate in bytes (default 100 GiB)
 EOF
       exit 0
       ;;
@@ -44,7 +47,7 @@ if [[ -z "$NODE_BIN" ]]; then
 fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
-  for pkg in phabricator grafana; do
+  for pkg in phabricator grafana gcp; do
     pkg_dir="${REPO_DIR}/mcp/${pkg}"
     if [[ ! -d "${pkg_dir}/node_modules" ]]; then
       npm --prefix "$pkg_dir" install
@@ -81,7 +84,24 @@ const repoDir = process.env.REPO_DIR;
 const nodeBin = process.env.NODE_BIN;
 const installDir = process.env.INSTALL_DIR;
 
-const grafanaEnv = {};
+const configPath = path.join(installDir, "mcp_config.json");
+let existing = {};
+try {
+  if (fs.existsSync(configPath)) {
+    const parsed = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (parsed && typeof parsed === "object") existing = parsed;
+  }
+} catch {
+  // Replace malformed config on sync rather than aborting.
+}
+const existingServers =
+  existing.mcpServers && typeof existing.mcpServers === "object"
+    ? existing.mcpServers
+    : {};
+
+const grafanaEnv = {
+  ...(existingServers["xtack-grafana"]?.env || {}),
+};
 for (const key of [
   "GRAFANA_URL",
   "GRAFANA_CERT_PATH",
@@ -102,20 +122,40 @@ if (Object.keys(grafanaEnv).length > 0) {
   grafanaServer.env = grafanaEnv;
 }
 
+const gcpEnv = {
+  ...(existingServers["xtack-gcp"]?.env || {}),
+};
+for (const key of [
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "BQ_CONFIRM_BYTES",
+]) {
+  const val = (process.env[key] || "").trim();
+  if (val) gcpEnv[key] = val;
+}
+
+const gcpServer = {
+  command: nodeBin,
+  args: [path.join(repoDir, "mcp/gcp/dist/src/index.js")],
+};
+if (Object.keys(gcpEnv).length > 0) {
+  gcpServer.env = gcpEnv;
+}
+
 const config = {
+  ...existing,
   mcpServers: {
+    ...existingServers,
     "xtack-phabricator": {
       command: nodeBin,
       args: [path.join(repoDir, "mcp/phabricator/dist/src/index.js")],
     },
     "xtack-grafana": grafanaServer,
+    "xtack-gcp": gcpServer,
   },
 };
 
-fs.writeFileSync(
-  path.join(installDir, "mcp_config.json"),
-  JSON.stringify(config, null, 2) + "\n"
-);
+fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n");
 '
 
 echo "Installed xtack to: ${INSTALL_DIR}"

@@ -341,3 +341,114 @@ test("createMtlsAgentProvider reloads on mtime change and rejects expired certs"
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("createTask checks for open title duplicates and creates task via maniphest.edit", async () => {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  let existingTasks: Array<Record<string, unknown>> = [];
+
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const method = String(input).split("/api/")[1];
+    const params = JSON.parse(
+      new URLSearchParams(String(init?.body ?? "")).get("params") ?? "{}"
+    ) as Record<string, unknown>;
+    calls.push({ method, params });
+
+    if (method === "maniphest.search") {
+      return new Response(
+        JSON.stringify({
+          result: { data: existingTasks },
+          error_code: null,
+          error_info: null,
+        })
+      );
+    }
+    if (method === "maniphest.edit") {
+      return new Response(
+        JSON.stringify({
+          result: { object: { id: 5012, phid: "PHID-TASK-5012" } },
+          error_code: null,
+          error_info: null,
+        })
+      );
+    }
+    throw new Error(`Unexpected method ${method}`);
+  };
+
+  const client = createConduitClient(
+    { apiUrl: "https://phab.internal/api/", token: "cli-test" },
+    fakeFetch
+  );
+
+  await assert.rejects(
+    () => client.createTask({ title: "   ", description: "Body" }),
+    /Task title cannot be empty/
+  );
+  await assert.rejects(
+    () => client.createTask({ title: "Title", description: " " }),
+    /Task description cannot be empty/
+  );
+
+  const created = await client.createTask({
+    title: "Fix checkout nil tax",
+    description: "## Summary\nGuard missing tax row.",
+    priority: "high",
+    projectPhids: ["PHID-PROJ-1", " "],
+    ownerPhid: "PHID-USER-2",
+  });
+  assert.deepEqual(created, {
+    created: true,
+    duplicateFound: false,
+    id: 5012,
+    taskId: "T5012",
+    phid: "PHID-TASK-5012",
+    title: "Fix checkout nil tax",
+    uri: "https://phab.internal/T5012",
+  });
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ["maniphest.search", "maniphest.edit"]
+  );
+  assert.deepEqual(calls[1].params.transactions, [
+    { type: "title", value: "Fix checkout nil tax" },
+    { type: "description", value: "## Summary\nGuard missing tax row." },
+    { type: "priority", value: "high" },
+    { type: "owner", value: "PHID-USER-2" },
+    { type: "projects.add", value: ["PHID-PROJ-1"] },
+  ]);
+
+  calls.length = 0;
+  existingTasks = [
+    {
+      id: 5012,
+      phid: "PHID-TASK-5012",
+      fields: { name: "fix checkout nil tax" },
+    },
+  ];
+  const dup = await client.createTask({
+    title: "Fix checkout nil tax",
+    description: "Retry after timeout",
+  });
+  assert.deepEqual(dup, {
+    created: false,
+    duplicateFound: true,
+    id: 5012,
+    taskId: "T5012",
+    phid: "PHID-TASK-5012",
+    title: "fix checkout nil tax",
+    uri: "https://phab.internal/T5012",
+  });
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ["maniphest.search"]
+  );
+
+  calls.length = 0;
+  const forced = await client.createTask({
+    title: "Fix checkout nil tax",
+    description: "Explicit second task",
+    allowDuplicate: true,
+  });
+  assert.equal(forced.created, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "maniphest.edit");
+});

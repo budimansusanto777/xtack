@@ -32,6 +32,26 @@ export interface SearchResult<T = Record<string, unknown>> {
   cursor?: Record<string, unknown>;
 }
 
+export interface CreateTaskOptions {
+  title: string;
+  description: string;
+  priority?: string;
+  projectPhids?: string[];
+  ownerPhid?: string;
+  parentPhid?: string;
+  allowDuplicate?: boolean;
+}
+
+export interface CreateTaskResult {
+  created: boolean;
+  duplicateFound: boolean;
+  id: number;
+  taskId: string;
+  phid: string | null;
+  title: string;
+  uri: string;
+}
+
 export function parsePhabId(raw: string, prefix: "T" | "D"): number {
   const trimmed = raw.trim();
   const match = trimmed.match(new RegExp(`^(?:${prefix})?(\\d+)$`, "i"));
@@ -435,9 +455,95 @@ export function createConduitClient(
     return { revision, diffId, comments: transactions.data, rawDiff };
   }
 
+  async function createTask(
+    options: CreateTaskOptions
+  ): Promise<CreateTaskResult> {
+    const title = options.title.trim();
+    const description = options.description.trim();
+    if (!title) {
+      throw new Error("Task title cannot be empty");
+    }
+    if (!description) {
+      throw new Error("Task description cannot be empty");
+    }
+
+    const baseUrl = apiUrl.replace(/\/api\/$/, "");
+
+    if (!options.allowDuplicate) {
+      const existing = await searchTasks({
+        query: title,
+        statuses: ["open"],
+        limit: 10,
+      });
+      const matched = existing.data.find((item) => {
+        const fields = item.fields as { name?: unknown } | undefined;
+        return (
+          typeof fields?.name === "string" &&
+          fields.name.trim().toLowerCase() === title.toLowerCase()
+        );
+      }) as
+        | { id?: unknown; phid?: unknown; fields?: { name?: unknown } }
+        | undefined;
+
+      if (typeof matched?.id === "number") {
+        return {
+          created: false,
+          duplicateFound: true,
+          id: matched.id,
+          taskId: `T${matched.id}`,
+          phid: typeof matched.phid === "string" ? matched.phid : null,
+          title:
+            typeof matched.fields?.name === "string"
+              ? matched.fields.name
+              : title,
+          uri: `${baseUrl}/T${matched.id}`,
+        };
+      }
+    }
+
+    const transactions: Array<{ type: string; value: unknown }> = [
+      { type: "title", value: title },
+      { type: "description", value: description },
+    ];
+    if (options.priority?.trim()) {
+      transactions.push({ type: "priority", value: options.priority.trim() });
+    }
+    if (options.ownerPhid?.trim()) {
+      transactions.push({ type: "owner", value: options.ownerPhid.trim() });
+    }
+    if (options.projectPhids && options.projectPhids.length > 0) {
+      const cleaned = options.projectPhids.map((p) => p.trim()).filter(Boolean);
+      if (cleaned.length > 0) {
+        transactions.push({ type: "projects.add", value: cleaned });
+      }
+    }
+    if (options.parentPhid?.trim()) {
+      transactions.push({ type: "parent", value: options.parentPhid.trim() });
+    }
+
+    const result = await call<{
+      object?: { id?: number; phid?: string };
+    }>("maniphest.edit", { transactions });
+
+    const createdId = result?.object?.id;
+    if (typeof createdId !== "number" || !Number.isSafeInteger(createdId)) {
+      throw new Error("Conduit maniphest.edit returned no task ID");
+    }
+
+    return {
+      created: true,
+      duplicateFound: false,
+      id: createdId,
+      taskId: `T${createdId}`,
+      phid: typeof result.object?.phid === "string" ? result.object.phid : null,
+      title,
+      uri: `${baseUrl}/T${createdId}`,
+    };
+  }
+
   function close() {
     agentProvider?.destroy();
   }
 
-  return { call, getTask, searchTasks, getDiff, close };
+  return { call, getTask, searchTasks, getDiff, createTask, close };
 }

@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { X509Certificate } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -8,6 +9,100 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_DIR = path.resolve(__dirname, "..");
 const MAX_BODY_BYTES = 1024 * 1024;
+const TICKET_FILE_RE = /^ticket[-_][A-Za-z0-9_-]+\.md$/;
+const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const GITHUB_EVENTS = new Set(["COMMENT", "REQUEST_CHANGES", "APPROVE"]);
+const PLUGIN_LINK_ITEMS = [
+  "plugin.json",
+  "agents",
+  "personas",
+  "rules",
+  "skills",
+  "mcp",
+  "README.md",
+];
+const MCP_PACKAGES = ["phabricator", "grafana", "gcp"];
+const EXPECTED_MCP_SERVERS = ["xtack-phabricator", "xtack-grafana", "xtack-gcp"];
+
+export function parseGhAuthStatus(output) {
+  const lines = String(output || "").split(/\r?\n/);
+  const blocks = [];
+  let current = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    // Top-level unindented line marks a host block (e.g. "github.com").
+    if (!/^\s/.test(rawLine) && !/^token\b/i.test(trimmed)) {
+      current = {
+        host: trimmed,
+        account: null,
+        active: null,
+        protocol: null,
+        scopes: [],
+      };
+      blocks.push(current);
+      continue;
+    }
+    if (!current) {
+      current = {
+        host: null,
+        account: null,
+        active: null,
+        protocol: null,
+        scopes: [],
+      };
+      blocks.push(current);
+    }
+
+    const accountMatch = trimmed.match(/Logged in to\s+(\S+)\s+account\s+(\S+)/i);
+    if (accountMatch) {
+      current.host = accountMatch[1];
+      current.account = accountMatch[2];
+      continue;
+    }
+    const activeMatch = trimmed.match(/Active account:\s*(true|false)/i);
+    if (activeMatch) {
+      current.active = activeMatch[1].toLowerCase() === "true";
+      continue;
+    }
+    const protoMatch = trimmed.match(/Git operations protocol:\s*(\S+)/i);
+    if (protoMatch) {
+      current.protocol = protoMatch[1];
+      continue;
+    }
+    const scopesMatch = trimmed.match(/Token scopes:\s*(.+)$/i);
+    if (scopesMatch) {
+      current.scopes = scopesMatch[1]
+        .split(",")
+        .map((s) => s.trim().replace(/^['"]|['"]$/g, ""))
+        .filter(Boolean);
+    }
+  }
+
+  const chosen =
+    blocks.find((b) => b.account && b.active !== false) ||
+    blocks.find((b) => b.account) ||
+    null;
+
+  if (!chosen) {
+    return null;
+  }
+  return {
+    host: chosen.host || "github.com",
+    account: chosen.account,
+    protocol: chosen.protocol,
+    scopes: chosen.scopes,
+  };
+}
+
+function redactGhOutput(text) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .filter((line) => !/^\s*[-*]?\s*Token:/i.test(line))
+    .join("\n")
+    .trim();
+}
 
 export function inspectCert(certPath, nowFn = Date.now) {
   const trimmed = (certPath || "").trim();
@@ -273,6 +368,7 @@ export function createAppHandler(options = {}) {
   const arcrcPath =
     options.arcrcPath || path.join(os.homedir(), ".arcrc");
   const env = options.env || process.env;
+  const homeDir = options.homeDir || os.homedir();
   const nowFn = options.nowFn || Date.now;
   const defaultWorkspaceDir = path.resolve(
     options.defaultWorkspaceDir || repoDir
@@ -286,6 +382,8 @@ export function createAppHandler(options = {}) {
 
   let phabModPromise;
   let grafanaModPromise;
+  let gcpAuthModPromise;
+  let gcpClientModPromise;
 
   async function loadPhabMod() {
     if (!phabModPromise) {
@@ -305,6 +403,168 @@ export function createAppHandler(options = {}) {
       grafanaModPromise = import(modUrl);
     }
     return grafanaModPromise;
+  }
+
+  async function loadGcpAuthMod() {
+    if (!gcpAuthModPromise) {
+      const modUrl = pathToFileURL(
+        path.join(repoDir, "mcp/gcp/dist/src/auth.js")
+      ).href;
+      gcpAuthModPromise = import(modUrl);
+    }
+    return gcpAuthModPromise;
+  }
+
+  async function loadGcpClientMod() {
+    if (!gcpClientModPromise) {
+      const modUrl = pathToFileURL(
+        path.join(repoDir, "mcp/gcp/dist/src/gcp.js")
+      ).href;
+      gcpClientModPromise = import(modUrl);
+    }
+    return gcpClientModPromise;
+  }
+
+  function execGh(args, { stdinText, allowNonZero = false } = {}) {
+    return new Promise((resolve, reject) => {
+      const child = spawn("gh", args, {
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("error", (err) => {
+        if (err && err.code === "ENOENT") {
+          const missingErr = new Error(
+            "GitHub CLI (gh) not found in PATH. Install gh and run gh auth login."
+          );
+          missingErr.code = "ENOENT";
+          reject(missingErr);
+          return;
+        }
+        reject(err);
+      });
+      child.on("close", (code) => {
+        if (code === 0 || allowNonZero) {
+          resolve({ code, stdout, stderr });
+          return;
+        }
+        const detail = (stderr || stdout || `gh exited with code ${code}`).trim();
+        if (/not logged into|gh auth login|authentication|HTTP 401/i.test(detail)) {
+          reject(
+            new Error(
+              `GitHub CLI is not authenticated. Run gh auth login and retry. (${detail})`
+            )
+          );
+          return;
+        }
+        reject(new Error(detail));
+      });
+      child.stdin.on("error", () => {
+        // Handled via child error/close listeners; ignore EPIPE on early exit.
+      });
+      if (stdinText !== undefined) {
+        child.stdin.write(stdinText);
+      }
+      child.stdin.end();
+    });
+  }
+
+  async function runGh(args, stdinText) {
+    const res = await execGh(args, { stdinText });
+    return res.stdout;
+  }
+
+  function createGitHubClient() {
+    if (options.githubClientFactory) {
+      return options.githubClientFactory();
+    }
+    return {
+      async getViewer() {
+        const out = await runGh(["api", "user", "--jq", "{login: .login, name: .name}"]);
+        return out.trim() ? JSON.parse(out) : {};
+      },
+      async getPrHeadSha(repo, prNumber) {
+        const out = await runGh([
+          "api",
+          `repos/${repo}/pulls/${prNumber}`,
+          "--jq",
+          ".head.sha",
+        ]);
+        const sha = out.trim();
+        if (!sha) {
+          throw new Error(`Could not resolve head commit SHA for ${repo}#${prNumber}.`);
+        }
+        return sha;
+      },
+      async createReview(repo, prNumber, payload) {
+        const out = await runGh(
+          [
+            "api",
+            "--method",
+            "POST",
+            `repos/${repo}/pulls/${prNumber}/reviews`,
+            "--input",
+            "-",
+          ],
+          JSON.stringify(payload)
+        );
+        return out.trim() ? JSON.parse(out) : {};
+      },
+    };
+  }
+
+  async function getGithubStatus() {
+    if (options.githubStatusFn) {
+      return options.githubStatusFn();
+    }
+    try {
+      const { code, stdout, stderr } = await execGh(["auth", "status"], {
+        allowNonZero: true,
+      });
+      const combined = `${stdout}\n${stderr}`;
+      const parsed = parseGhAuthStatus(combined);
+      if (code === 0 && parsed) {
+        return {
+          installed: true,
+          authenticated: true,
+          host: parsed.host,
+          account: parsed.account,
+          protocol: parsed.protocol,
+          scopes: parsed.scopes,
+          error: null,
+        };
+      }
+      const cleanError =
+        redactGhOutput(stderr || stdout) ||
+        "GitHub CLI is not authenticated. Run gh auth login.";
+      return {
+        installed: true,
+        authenticated: false,
+        host: null,
+        account: null,
+        protocol: null,
+        scopes: [],
+        error: cleanError,
+      };
+    } catch (err) {
+      const missing = err && err.code === "ENOENT";
+      return {
+        installed: !missing,
+        authenticated: false,
+        host: null,
+        account: null,
+        protocol: null,
+        scopes: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
   }
 
   async function createPhabClient() {
@@ -349,12 +609,145 @@ export function createAppHandler(options = {}) {
     }
   }
 
+  function getMergedGcpEnv() {
+    const mcpConfigPath = path.join(installDir, "mcp_config.json");
+    const { data } = readMcpConfigFile(mcpConfigPath);
+    const serverEnv = data?.mcpServers?.["xtack-gcp"]?.env ?? {};
+    return { ...env, ...serverEnv };
+  }
+
+  async function getGcpStatus() {
+    try {
+      const authMod = await loadGcpAuthMod();
+      return authMod.inspectGcpAuth(getMergedGcpEnv(), homeDir);
+    } catch (err) {
+      return {
+        configured: false,
+        source: null,
+        credentialPath: null,
+        account: null,
+        projectId: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  function getPluginStatus() {
+    const linked = [];
+    const missingLinks = [];
+    for (const item of PLUGIN_LINK_ITEMS) {
+      const targetPath = path.join(installDir, item);
+      const expectedTarget = path.resolve(repoDir, item);
+      try {
+        const st = fs.lstatSync(targetPath);
+        if (st.isSymbolicLink()) {
+          const resolvedLink = path.resolve(
+            installDir,
+            fs.readlinkSync(targetPath)
+          );
+          if (resolvedLink === expectedTarget) {
+            linked.push(item);
+            continue;
+          }
+        } else if (fs.existsSync(targetPath)) {
+          linked.push(item);
+          continue;
+        }
+      } catch {
+        // Missing symlink falls through to missingLinks.
+      }
+      missingLinks.push(item);
+    }
+
+    const builtPackages = [];
+    const missingBuilds = [];
+    for (const pkg of MCP_PACKAGES) {
+      const entryPath = path.join(repoDir, "mcp", pkg, "dist/src/index.js");
+      if (fs.existsSync(entryPath)) {
+        builtPackages.push(pkg);
+      } else {
+        missingBuilds.push(pkg);
+      }
+    }
+
+    const mcpConfigPath = path.join(installDir, "mcp_config.json");
+    const { exists, data, error } = readMcpConfigFile(mcpConfigPath);
+    const configuredKeys = Object.keys(data?.mcpServers || {});
+    const registeredServers = EXPECTED_MCP_SERVERS.filter((s) =>
+      configuredKeys.includes(s)
+    );
+    const missingServers = EXPECTED_MCP_SERVERS.filter(
+      (s) => !configuredKeys.includes(s)
+    );
+
+    return {
+      ready:
+        missingLinks.length === 0 &&
+        missingBuilds.length === 0 &&
+        missingServers.length === 0 &&
+        !error,
+      installDir,
+      mcpConfigPath,
+      mcpConfigExists: exists,
+      mcpConfigError: error,
+      linked,
+      missingLinks,
+      builtPackages,
+      missingBuilds,
+      registeredServers,
+      missingServers,
+    };
+  }
+
+  function runInstallScript(skipBuild) {
+    if (options.pluginSyncFn) {
+      return options.pluginSyncFn({ skipBuild, installDir, repoDir });
+    }
+    const scriptPath = path.join(repoDir, "scripts/install-antigravity.sh");
+    if (!fs.existsSync(scriptPath)) {
+      throw new Error(`Install script not found: ${scriptPath}`);
+    }
+    const args = [scriptPath, "--non-interactive"];
+    if (skipBuild) {
+      args.push("--skip-build");
+    }
+    return new Promise((resolve, reject) => {
+      // Pass minimal env so ambient shell vars do not overwrite mcp_config.json values.
+      const childEnv = {
+        PATH: env.PATH || process.env.PATH || "",
+        HOME: env.HOME || homeDir,
+        XTACK_INSTALL_DIR: installDir,
+      };
+      const child = spawn("bash", args, {
+        cwd: repoDir,
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        const output = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+        resolve({ ok: code === 0, code: code ?? 1, output });
+      });
+    });
+  }
+
   async function buildStatusPayload() {
     const grafanaInfo = getGrafanaEnv(installDir, env);
     const cert = inspectCert(grafanaInfo.env.GRAFANA_CERT_PATH, nowFn);
     const keyPath = grafanaInfo.env.GRAFANA_KEY_PATH || "";
     const keyExists = keyPath ? fs.existsSync(keyPath) : false;
     const phabricator = await getPhabStatus();
+    const github = await getGithubStatus();
+    const gcp = await getGcpStatus();
+    const plugin = getPluginStatus();
 
     return {
       repoDir,
@@ -380,6 +773,9 @@ export function createAppHandler(options = {}) {
         exportsText: buildExportsText(grafanaInfo.env),
       },
       phabricator,
+      github,
+      gcp,
+      plugin,
       skills: readSkills(repoDir),
     };
   }
@@ -446,38 +842,75 @@ export function createAppHandler(options = {}) {
     return "medium";
   }
 
+  function normalizeSide(rawSide, isNewFile) {
+    const val = String(rawSide || "").trim().toUpperCase();
+    if (val === "LEFT") return "LEFT";
+    if (val === "RIGHT") return "RIGHT";
+    return isNewFile === false ? "LEFT" : "RIGHT";
+  }
+
   function validateReviewId(rawId) {
-    const match = String(rawId || "").trim().match(/^D?(\d+)$/i);
-    if (!match) {
-      throw Object.assign(new Error(`Invalid Differential ID: "${rawId}"`), {
+    const trimmed = String(rawId || "").trim();
+    if (!trimmed || trimmed.includes("..") || /[\\/]/.test(trimmed)) {
+      throw Object.assign(new Error(`Invalid review ID: "${rawId}"`), {
         status: 400,
       });
     }
-    return { revisionId: `D${match[1]}`, numId: Number(match[1]) };
+    const phabMatch = trimmed.match(/^D?(\d+)$/i);
+    if (phabMatch) {
+      return {
+        revisionId: `D${phabMatch[1]}`,
+        provider: "phabricator",
+        numId: Number(phabMatch[1]),
+      };
+    }
+    const ghMatch = trimmed.match(/^(gh-[A-Za-z0-9_.-]+-\d+)$/);
+    if (ghMatch) {
+      return {
+        revisionId: ghMatch[1],
+        provider: "github",
+        numId: null,
+      };
+    }
+    throw Object.assign(new Error(`Invalid review ID: "${rawId}"`), {
+      status: 400,
+    });
+  }
+
+  function parseOptionalPositiveInt(raw) {
+    if (raw === null || raw === undefined || raw === "") return null;
+    const n = Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : null;
   }
 
   function normalizeFinding(item, idx) {
-    const lineNum =
-      item.lineNumber !== null &&
-      item.lineNumber !== undefined &&
-      item.lineNumber !== ""
-        ? Number(item.lineNumber)
-        : null;
+    const lineNumber = parseOptionalPositiveInt(item.lineNumber);
     const filePath =
       typeof item.filePath === "string" && item.filePath.trim()
         ? item.filePath.trim()
         : null;
+    const side = normalizeSide(item.side, item.isNewFile);
+    const rawStartLine = parseOptionalPositiveInt(item.startLine);
+    const startLine =
+      lineNumber && rawStartLine && rawStartLine < lineNumber ? rawStartLine : null;
+    const startSide = startLine
+      ? normalizeSide(item.startSide || side, side !== "LEFT")
+      : null;
+
     return {
       id: String(item.id || `f${idx + 1}`),
       level: normalizeLevel(item.level),
       title: String(item.title || "").trim(),
       filePath,
-      lineNumber: Number.isInteger(lineNum) && lineNum > 0 ? lineNum : null,
+      lineNumber,
       lineLength:
         Number.isInteger(Number(item.lineLength)) && Number(item.lineLength) > 1
           ? Number(item.lineLength)
           : 1,
-      isNewFile: item.isNewFile !== false,
+      isNewFile: side !== "LEFT",
+      side,
+      startLine,
+      startSide,
       content: String(item.content || "").trim(),
       selected: item.selected !== false,
     };
@@ -498,12 +931,33 @@ export function createAppHandler(options = {}) {
     const findings = Array.isArray(raw.findings)
       ? raw.findings.map(normalizeFinding)
       : [];
+    const inferredGithub =
+      raw.provider === "github" ||
+      (!raw.provider &&
+        (String(raw.revisionId || fallbackId).startsWith("gh-") ||
+          (raw.repo && raw.prNumber)));
+    const provider = inferredGithub ? "github" : "phabricator";
+    const prNumber = parseOptionalPositiveInt(raw.prNumber);
     return {
+      schemaVersion:
+        Number.isInteger(Number(raw.schemaVersion)) && Number(raw.schemaVersion) > 0
+          ? Number(raw.schemaVersion)
+          : 1,
+      provider,
       revisionId: raw.revisionId || fallbackId,
       diffId: Number.isInteger(Number(raw.diffId)) ? Number(raw.diffId) : null,
+      repo:
+        typeof raw.repo === "string" && raw.repo.trim() ? raw.repo.trim() : null,
+      prNumber,
+      commitId:
+        typeof raw.commitId === "string" && raw.commitId.trim()
+          ? raw.commitId.trim()
+          : null,
       title: String(raw.title || ""),
       uri: String(raw.uri || ""),
-      levels: Array.isArray(raw.levels) ? raw.levels.map(normalizeLevel) : ["high", "medium", "low"],
+      levels: Array.isArray(raw.levels)
+        ? raw.levels.map(normalizeLevel)
+        : ["high", "medium", "low"],
       createdAt: String(raw.createdAt || fs.statSync(filePath).mtime.toISOString()),
       overview: String(raw.overview || ""),
       findings,
@@ -514,10 +968,17 @@ export function createAppHandler(options = {}) {
   function listReviews() {
     const seen = new Set();
     const out = [];
+    const filePattern = /^(?:D\d+|gh-[A-Za-z0-9_.-]+-\d+)\.json$/;
     for (const dir of reviewDirs) {
       if (!fs.existsSync(dir)) continue;
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isFile() || !/^D\d+\.json$/.test(entry.name)) continue;
+        if (
+          !entry.isFile() ||
+          entry.name.includes("..") ||
+          !filePattern.test(entry.name)
+        ) {
+          continue;
+        }
         const revId = entry.name.replace(/\.json$/, "");
         if (seen.has(revId)) continue;
         seen.add(revId);
@@ -526,8 +987,12 @@ export function createAppHandler(options = {}) {
           const counts = { high: 0, medium: 0, low: 0 };
           for (const f of r.findings) counts[f.level] += 1;
           out.push({
+            schemaVersion: r.schemaVersion,
+            provider: r.provider,
             revisionId: r.revisionId,
             diffId: r.diffId,
+            repo: r.repo,
+            prNumber: r.prNumber,
             title: r.title,
             uri: r.uri,
             createdAt: r.createdAt,
@@ -601,6 +1066,12 @@ export function createAppHandler(options = {}) {
             args: [path.join(repoDir, "mcp/phabricator/dist/src/index.js")],
           };
         }
+        if (!servers["xtack-gcp"]) {
+          servers["xtack-gcp"] = {
+            command: process.execPath,
+            args: [path.join(repoDir, "mcp/gcp/dist/src/index.js")],
+          };
+        }
         const existingGrafana = servers["xtack-grafana"] || {};
         servers["xtack-grafana"] = {
           command: existingGrafana.command || process.execPath,
@@ -671,6 +1142,84 @@ export function createAppHandler(options = {}) {
         }
       }
 
+      if (method === "POST" && pathname === "/api/test/github") {
+        try {
+          const gh = createGitHubClient();
+          const viewer = await gh.getViewer();
+          return sendJson(res, 200, {
+            ok: true,
+            user: {
+              login: viewer?.login || null,
+              name: viewer?.name || null,
+            },
+            error: null,
+          });
+        } catch (err) {
+          return sendJson(res, 200, {
+            ok: false,
+            user: null,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      if (method === "POST" && pathname === "/api/test/gcp") {
+        try {
+          if (options.gcpClientFactory) {
+            const client = options.gcpClientFactory();
+            const resProjects = await client.listProjects({ pageSize: 5 });
+            return sendJson(res, 200, {
+              ok: true,
+              projects: resProjects?.projects || [],
+              error: null,
+            });
+          }
+          const authMod = await loadGcpAuthMod();
+          const clientMod = await loadGcpClientMod();
+          const tokenProvider = authMod.createGoogleTokenProvider({
+            env: getMergedGcpEnv(),
+            homeDir,
+          });
+          const client = clientMod.createGcpClient({ tokenProvider });
+          const resProjects = await client.listProjects({ pageSize: 5 });
+          return sendJson(res, 200, {
+            ok: true,
+            projects: resProjects?.projects || [],
+            error: null,
+          });
+        } catch (err) {
+          return sendJson(res, 200, {
+            ok: false,
+            projects: [],
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
+      if (method === "POST" && pathname === "/api/plugin/sync") {
+        const body = await readJsonBody(req);
+        const skipBuild = body.skipBuild === true;
+        try {
+          const result = await runInstallScript(skipBuild);
+          const status = await buildStatusPayload();
+          return sendJson(res, 200, {
+            ok: Boolean(result?.ok),
+            output: result?.output || "",
+            status,
+            error: result?.ok
+              ? null
+              : `Install script exited with code ${result?.code ?? 1}.`,
+          });
+        } catch (err) {
+          return sendJson(res, 200, {
+            ok: false,
+            output: "",
+            status: await buildStatusPayload(),
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+
       if (method === "GET" && pathname === "/api/roles") {
         return sendJson(res, 200, { roles: listRoles() });
       }
@@ -705,8 +1254,7 @@ export function createAppHandler(options = {}) {
           .readdirSync(dir, { withFileTypes: true })
           .filter(
             (entry) =>
-              entry.isFile() &&
-              /^ticket_[A-Za-z0-9_-]+\.md$/.test(entry.name)
+              entry.isFile() && TICKET_FILE_RE.test(entry.name)
           )
           .map((entry) => {
             const st = fs.statSync(path.join(dir, entry.name));
@@ -723,7 +1271,7 @@ export function createAppHandler(options = {}) {
       if (method === "GET" && pathname === "/api/tickets/file") {
         const dir = resolveWorkspaceDir(reqUrl.searchParams.get("dir"));
         const name = (reqUrl.searchParams.get("name") || "").trim();
-        if (!/^ticket_[A-Za-z0-9_-]+\.md$/.test(name)) {
+        if (!TICKET_FILE_RE.test(name)) {
           throw Object.assign(new Error(`Invalid ticket filename: "${name}"`), {
             status: 400,
           });
@@ -798,7 +1346,8 @@ export function createAppHandler(options = {}) {
         }
         const existing = readReviewFile(filePath, revisionId);
         const body = await readJsonBody(req);
-        const mode = body.mode === "publish" ? "publish" : body.mode === "draft" ? "draft" : null;
+        const mode =
+          body.mode === "publish" ? "publish" : body.mode === "draft" ? "draft" : null;
         if (!mode) {
           throw Object.assign(
             new Error('Post mode must be "draft" or "publish".'),
@@ -819,6 +1368,146 @@ export function createAppHandler(options = {}) {
         const generalFindings = selected.filter(
           (f) => !f.filePath || !f.lineNumber
         );
+
+        const generalParts = [];
+        if (includeOverview && overview) {
+          generalParts.push(overview);
+        }
+        if (generalFindings.length > 0) {
+          const lines = generalFindings.map(
+            (f) =>
+              `- **[${f.level.toUpperCase()}]** ${f.title ? `${f.title}: ` : ""}${f.content}`
+          );
+          generalParts.push(`**General Notes**\n${lines.join("\n")}`);
+        }
+        const generalText = generalParts.join("\n\n");
+
+        if (existing.provider === "github") {
+          const repo = existing.repo || "";
+          const prNumber = existing.prNumber;
+          if (!GITHUB_REPO_RE.test(repo) || !prNumber) {
+            throw Object.assign(
+              new Error(
+                `GitHub review ${revisionId} is missing valid repo ("owner/repo") or prNumber.`
+              ),
+              { status: 400 }
+            );
+          }
+          if (inlineFindings.length === 0 && !generalText) {
+            throw Object.assign(
+              new Error("Select at least one finding or include an overview to post."),
+              { status: 400 }
+            );
+          }
+
+          let reviewEvent = "COMMENT";
+          if (mode === "publish" && body.event !== undefined) {
+            const candidateEvent = String(body.event || "").trim().toUpperCase();
+            if (!GITHUB_EVENTS.has(candidateEvent)) {
+              throw Object.assign(
+                new Error(
+                  'GitHub review event must be "COMMENT", "REQUEST_CHANGES", or "APPROVE".'
+                ),
+                { status: 400 }
+              );
+            }
+            reviewEvent = candidateEvent;
+          }
+
+          const gh = createGitHubClient();
+          const commitId =
+            existing.commitId || (await gh.getPrHeadSha(repo, prNumber));
+          const comments = inlineFindings.map((item) => {
+            const comment = {
+              path: item.filePath,
+              line: item.lineNumber,
+              side: item.side,
+              body: item.content,
+            };
+            if (item.startLine && item.startLine < item.lineNumber) {
+              comment.start_line = item.startLine;
+              comment.start_side = item.startSide || item.side;
+            }
+            return comment;
+          });
+
+          const payload = { commit_id: commitId };
+          if (comments.length > 0) {
+            payload.comments = comments;
+          }
+          if (generalText) {
+            payload.body = generalText;
+          }
+          if (mode === "publish") {
+            payload.event = reviewEvent;
+          }
+
+          let ghRes;
+          try {
+            ghRes = await gh.createReview(repo, prNumber, payload);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/pending review/i.test(msg)) {
+              throw Object.assign(
+                new Error(
+                  `GitHub already has an open pending review on ${repo}#${prNumber}. Submit or delete that pending review on GitHub first.`
+                ),
+                { status: 409 }
+              );
+            }
+            throw Object.assign(new Error(`GitHub PR review failed: ${msg}`), {
+              status: 502,
+            });
+          }
+
+          const inlinePosted = inlineFindings.map((item) => ({
+            id: item.id,
+            filePath: item.filePath,
+            lineNumber: item.lineNumber,
+          }));
+
+          if (mode === "publish") {
+            fs.rmSync(filePath, { force: true });
+            return sendJson(res, 200, {
+              ok: true,
+              provider: "github",
+              mode,
+              event: reviewEvent,
+              published: true,
+              deleted: true,
+              inlinePosted,
+              inlineFailed: [],
+              generalCount: generalFindings.length,
+              generalText: "",
+              ghReviewId: ghRes?.id ?? null,
+              review: null,
+            });
+          }
+
+          const lastPosted = {
+            mode,
+            at: new Date(nowFn()).toISOString(),
+            inlineCount: inlinePosted.length,
+            published: false,
+            ghReviewId: ghRes?.id ?? null,
+          };
+          const saved = { ...existing, commitId, overview, findings, lastPosted };
+          fs.writeFileSync(filePath, JSON.stringify(saved, null, 2) + "\n");
+
+          return sendJson(res, 200, {
+            ok: true,
+            provider: "github",
+            mode,
+            published: false,
+            deleted: false,
+            inlinePosted,
+            inlineFailed: [],
+            generalCount: generalFindings.length,
+            generalText: "",
+            ghReviewId: ghRes?.id ?? null,
+            review: saved,
+          });
+        }
 
         const hasGeneralMessage =
           mode === "publish" &&
@@ -872,24 +1561,12 @@ export function createAppHandler(options = {}) {
             }
           }
 
-          const generalParts = [];
-          if (includeOverview && overview) {
-            generalParts.push(overview);
-          }
-          if (generalFindings.length > 0) {
-            const lines = generalFindings.map(
-              (f) =>
-                `- **[${f.level.toUpperCase()}]** ${f.title ? `${f.title}: ` : ""}${f.content}`
-            );
-            generalParts.push(`**General Notes**\n${lines.join("\n")}`);
-          }
-          const generalText = generalParts.join("\n\n");
-
           let published = false;
           if (mode === "publish") {
             if (inlineFailed.length > 0) {
               return sendJson(res, 200, {
                 ok: false,
+                provider: "phabricator",
                 mode,
                 published: false,
                 inlinePosted,
@@ -910,6 +1587,7 @@ export function createAppHandler(options = {}) {
             fs.rmSync(filePath, { force: true });
             return sendJson(res, 200, {
               ok: true,
+              provider: "phabricator",
               mode,
               published: true,
               deleted: true,
@@ -932,6 +1610,7 @@ export function createAppHandler(options = {}) {
 
           return sendJson(res, 200, {
             ok: inlineFailed.length === 0,
+            provider: "phabricator",
             mode,
             published,
             deleted: false,

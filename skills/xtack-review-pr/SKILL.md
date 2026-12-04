@@ -1,34 +1,47 @@
 ---
 name: xtack-review-pr
-description: Fetches another author's Phabricator Differential (Dxxxx) via MCP and produces structured, ready-to-paste peer review comments in English using the reviewer role. Use when reviewing someone else's PR/Differential (e.g., /xtack-review-pr D12345 or /xtack-review-pr D12345 --level=high,medium).
+description: Fetches another author's Phabricator Differential (Dxxxx) or GitHub PR (#123, owner/repo#123, URL) and produces structured, severity-filtered peer review findings in English using the reviewer role (plus challenger on Large/High-Risk diffs) saved for Workbench UI posting.
 ---
 
 # xtack-review-pr
 
-Review a teammate's Phabricator Differential (`Dxxxx`), filter by requested severity levels, and save structured findings for the Workbench UI so the user can pick and post inline comments directly to Phabricator lines.
+Review a teammate's Phabricator Differential (`Dxxxx`) or GitHub PR, scale review depth automatically by complexity and risk, and save structured findings for Workbench UI inline posting.
 
 ## Steps
 
-1. **Parse Revision ID & Levels**:
-   - Accept `D<num>` or numeric revision ID. If missing, ask the user.
-   - Parse optional `--level=...` filter accepting `high`, `medium`, `low` (aliases: `blocking` -> `high`, `design` -> `medium`, `nit` -> `low`).
-   - Default when omitted: `high,medium,low` (unless the user configured a narrower default in `personas.local/reviewer.md`).
-2. **Fetch Differential via MCP**:
-   - Call `phab_get_diff` with `include_raw_diff: true` to retrieve `revision`, `diffId`, `comments`, and `rawDiff`.
-   - If the Differential references a Maniphest task (`Txxxx`), optionally call `phab_get_task` for requirement context.
-3. **Inspect Local Codebase Context**:
-   - Read surrounding functions, callers, and tests in the workspace when available so comments reflect real codebase behavior.
-4. **Delegate to `reviewer`** (`agents/reviewer.md` + `personas/reviewer.md`):
-   - Stay strictly **read-only** on target codebase files and never submit Phabricator comments automatically.
-   - Return **Overview** plus only the requested level sections (`High (Blocking)`, `Medium (Design & Maintainability)`, `Low (Nit)`).
-5. **Save Structured Review for Workbench UI**:
-   - Write JSON to `~/.gemini/config/plugins/xtack/reviews/D<num>.json` (create the directory if missing; fall back to `reviews.local/D<num>.json` only if writing under the home directory is blocked) with shape:
+1. **Parse Target & Severity Levels**:
+   - **Phabricator Differential**: `D<num>`, numeric ID when in Phabricator context, or Phabricator `.../D<num>` URL.
+   - **GitHub PR**: `#<num>`, `<owner>/<repo>#<num>`, or `https://github.com/<owner>/<repo>/pull/<num>`.
+   - Parse optional `--level=...` filter (`high`, `medium`, `low`; aliases: `blocking` -> `high`, `design` -> `medium`, `nit` -> `low`; default `high,medium,low` unless overridden in `personas.local/reviewer.md`).
+
+2. **Fetch Diff & Metadata (Read-Only)**:
+   - **Phabricator**: call `phab_get_diff` (`include_raw_diff: true`), plus `phab_get_task` if a `Txxxx` task is linked.
+   - **GitHub**: discover `gh` via `PATH` (`command -v gh`) and verify auth (`gh auth status`) first. Fetch PR metadata (`gh pr view <ref> --json number,title,body,url,headRefOid,baseRefName,headRefName,files,comments,reviews`) and unified diff (`gh pr diff <ref>`). Resolve `owner/repo` via `gh repo view` if `#<num>` omitted it. Stop with an actionable error if `gh` is missing or unauthenticated.
+   - Also inspect surrounding functions, callers, and tests locally when the target repository is checked out.
+
+3. **Assess Complexity & Risk (Automatic Agent Sizing)**:
+   - Exclude lockfiles and build outputs (`dist/`) when sizing; keep test snapshots counted when checking behavior changes.
+   - **Small (`<= 8` code files AND `<= 400` changed lines AND 1 module)**: run **1 `reviewer`**.
+   - **Large (`>= 9` code files OR `> 400` changed lines OR `>= 2` independent modules where splitting adds real value)**: split read-only by disjoint module across **2-3 parallel `reviewer` tracks**, then merge and deduplicate. Never split mechanical changes like renames unnecessarily.
+   - **High-Risk (any size touching auth/mTLS/secrets/trust boundaries, migrations/data loss, billing/idempotency, concurrency/state machines, or public API/MCP contracts)**: automatically pair `challenger` alongside `reviewer` to hunt worst-case failure modes.
+   - **Strict grounding rule**: never post or emit speculative comments; every finding must trace to verified diff lines or local callers/tests.
+
+4. **Save Structured Review (`schemaVersion: 1`)**:
+   - Save JSON under `~/.gemini/config/plugins/xtack/reviews/<reviewKey>.json` (fallback `reviews.local/<reviewKey>.json`):
+     - Phabricator: `<reviewKey>` = `D<num>`.
+     - GitHub: `<reviewKey>` = `gh-<owner>-<repo>-<prNum>` (using only `[A-Za-z0-9_.-]`).
+   - JSON shape:
      ```json
      {
+       "schemaVersion": 1,
+       "provider": "phabricator",
        "revisionId": "D12345",
        "diffId": 67890,
+       "repo": null,
+       "prNumber": null,
+       "commitId": null,
        "title": "...",
-       "uri": "https://.../D12345",
+       "uri": "https://...",
        "levels": ["high", "medium", "low"],
        "createdAt": "ISO-8601",
        "overview": "...",
@@ -41,11 +54,15 @@ Review a teammate's Phabricator Differential (`Dxxxx`), filter by requested seve
            "lineNumber": 42,
            "lineLength": 1,
            "isNewFile": true,
+           "side": "RIGHT",
+           "startLine": null,
+           "startSide": null,
            "content": "Ready-to-paste English comment without em dashes.",
            "selected": true
          }
        ]
      }
      ```
-   - For cross-file or test-plan comments not anchored to a single line, set `filePath: null` and `lineNumber: null`.
-   - Tell the user the saved path and mention they can select findings and post inline comments to Phabricator via `./scripts/ui.sh` (**PR Reviews** tab).
+   - For GitHub PRs, set `provider: "github"`, `diffId: null`, `repo: "owner/repo"`, `prNumber: <num>`, `commitId: "<headRefOid>"`, `side: "RIGHT"` (new/post-patch line) or `"LEFT"` (deleted/old line), and optional `startLine` + `startSide` for multiline comments.
+   - For general/test-plan comments not anchored to a single diff line, set `filePath: null` and `lineNumber: null`.
+   - Never submit comments automatically; report the saved file path and tell the user they can edit, filter, save as draft/pending review, or publish via `./scripts/ui.sh` (**PR Reviews** tab).

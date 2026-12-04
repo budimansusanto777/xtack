@@ -1,13 +1,13 @@
 # xtack
 
-`xtack` is a minimal, verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, inspired by `pstack` and built around Phabricator (`arc diff`) and self-hosted Grafana.
+`xtack` is a minimal, verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, inspired by `pstack` and built around Phabricator (`arc diff`), GitHub PRs (`gh`), and self-hosted Grafana.
 
 ## Repository Conventions
 
 - **Single source of truth**: `skills/`, `agents/`, `personas/`, and `mcp/` are shared directly by both Antigravity and Claude Code without duplicate files or copy/sync scripts.
 - **English codebase**: write all source code, skills, agent contracts, personas, and documentation in English.
-- **Zero unnecessary dependencies**: `mcp/phabricator` and `mcp/grafana` use Node 24 built-ins (`fetch`, `node:https`, `node:crypto`, `node:test`, `node:assert/strict`) alongside `@modelcontextprotocol/sdk` and `zod`.
-- **Verify before finishing**: run `npm run build && npm test` inside both `mcp/phabricator/` and `mcp/grafana/` after code changes.
+- **Zero unnecessary dependencies**: `mcp/phabricator`, `mcp/grafana`, and `mcp/gcp` use Node 24 built-ins (`fetch`, `node:https`, `node:crypto`, `node:test`, `node:assert/strict`) alongside `@modelcontextprotocol/sdk` and `zod`.
+- **Verify before finishing**: run `npm run build && npm test` inside `mcp/phabricator/`, `mcp/grafana/`, and `mcp/gcp/` after code changes.
 
 ## Non-Redundant Roles (8 Roles)
 
@@ -15,14 +15,14 @@ Each role has a strict, non-overlapping boundary defined in `agents/<role>.md`:
 
 | Role | Responsibility | Access | Primary Entry Points |
 | :--- | :--- | :--- | :--- |
-| `chief` | Classify requests, choose and delegate to the right specialist roles | Orchestrator (delegates only) | `/xtack-chief` |
-| `challenger` | Anti-sycophancy brainstorming partner to stress-test ideas before design/tickets | Read-only (codebase + Phabricator MCP) | `/xtack-brainstorm` |
-| `explorer` | Map ticket context, affected files, callers, and test entrypoints | Read-only (codebase + Phabricator MCP) | `/xtack-ticket` |
-| `investigator` | Diagnose bugs/incidents from Grafana signals and code traces | Read-only (codebase + Grafana MCP + Phabricator MCP) | `/xtack-investigate` |
-| `architect` | Design scoped implementation plans and review Technical Design Documents (TDDs) | Read-only (codebase + docs + Phabricator MCP) | `/xtack-plan`, `/xtack-review-tdd` |
-| `developer` | Implement scoped changes and behavior-focused tests | Read + Write + Run commands | `/xtack-develop` |
-| `verifier` | Fresh-context audit of own `git diff` vs ticket; run real checks (*Prove It Works*) | Read + Run test/lint/build (never edits prod code) | `/xtack-review`, `/xtack-ship` |
-| `reviewer` | Review others' Phabricator Differentials (`Dxxxx`) and draft ready-to-paste comments | Read-only (Phabricator MCP + codebase) | `/xtack-review-pr` |
+| `chief` | Classify requests, track `ticket-*.md` state, choose playbooks/stages, and coordinate specialist roles | Orchestrator (delegates only) | `/xtack-god-mode` |
+| `challenger` | Anti-sycophancy brainstorming and adversarial interrogation (`interrogate`) | Read-only (codebase + Phabricator/GitHub context) | `/xtack-god-mode` (`brainstorm`, `interrogate`), `/xtack-review-tdd`, `/xtack-verify` |
+| `explorer` | Map `ticket-*.md` context (Phabricator, GitHub issue, or prompt) and answer *how*/*why* questions | Read-only on code (writes `ticket-*.md` only) | `/xtack-explain`, `/xtack-create-ticket`, `/xtack-god-mode` |
+| `investigator` | Diagnose bugs/incidents from Grafana signals, Phabricator, direct context, and code traces | Read-only (codebase + Grafana MCP + Phabricator MCP) | `/xtack-investigate`, `/xtack-god-mode` |
+| `architect` | Design scoped implementation plans (*Subtract Before You Add*) and review TDDs | Read-only (codebase + docs + Phabricator/GitHub) | `/xtack-review-tdd`, `/xtack-god-mode` |
+| `developer` | Single-agent scoped implementation, Reproduce-First bug tests, and behavior tests | Read + Write + Run commands | `/xtack-god-mode` |
+| `verifier` | Fresh-context audit of own `git diff` vs `ticket-*.md`; run real checks (*Prove It Works*) | Read + Run test/lint/build (never edits prod code) | `/xtack-verify`, `/xtack-ship`, `/xtack-god-mode` |
+| `reviewer` | Review others' Phabricator Differentials (`Dxxxx`) and GitHub PRs with grounded comments | Read-only (Phabricator MCP + `gh` + codebase) | `/xtack-review-pr` |
 
 ## Persona System
 
@@ -47,29 +47,31 @@ xtack/
 ├── rules/AGENTS.md           # Always-on runtime plugin rules
 ├── agents/                   # 8 shared role contracts
 ├── personas/                 # 8 swappable default personas
-├── skills/                   # 11 shared /xtack-* workflow skills (including /xtack-develop and /xtack-deslop)
+├── skills/                   # 9 shared /xtack-* workflow skills + /xtack-god-mode playbooks/
 ├── scripts/
 │   ├── install-antigravity.sh # Symlink + local mcp_config.json installer for Antigravity
 │   ├── run-mcp.sh            # Auto-building MCP stdio launcher for Claude Code
 │   └── ui.sh                 # Launcher for the local workbench Web UI
-├── ui/                       # Local Node 24 Web UI (Setup & Health, Roles/Personas, Workspace)
+├── ui/                       # Local Node 24 Web UI (Setup, Roles/Personas, Tickets, PR Reviews)
 └── mcp/
-    ├── phabricator/          # Lean read-only TypeScript Phabricator MCP server
-    └── grafana/              # Lean read-only TypeScript Grafana MCP server (auto-reloading mTLS)
+    ├── phabricator/          # Lean TypeScript Phabricator MCP (read tools + confirmation-gated phab_create_task)
+    ├── grafana/              # Lean read-only TypeScript Grafana MCP server (auto-reloading mTLS)
+    └── gcp/                  # Lean read-only TypeScript GCP & BigQuery MCP server (ADC auth + dry-run/cost gate)
 ```
 
 ## Adding Components
 
 - **New skill**: add `skills/xtack-<name>/SKILL.md` with third-person `name` and `description` frontmatter.
 - **New role**: add `agents/<role>.md` and `personas/<role>.md`, ensure zero overlap with existing roles, and document it in `AGENTS.md` and `README.md`.
-- **New MCP tool**: keep Phabricator and Grafana MCPs read-only unless explicitly required; validate inputs with `zod`, never leak tokens, and add unit tests in `test/`.
+- **New MCP tool**: keep Grafana and GCP/BigQuery strictly read-only, and keep Phabricator read-only except confirmation-gated write tools (`phab_create_task`); validate inputs with `zod`, never leak tokens, and add unit tests in `test/`.
 
 ## Verification
 
-Run inside each MCP package (`mcp/phabricator/` and `mcp/grafana/`) and the UI test suite:
+Run inside each MCP package (`mcp/phabricator/`, `mcp/grafana/`, and `mcp/gcp/`) and the UI test suite:
 
 ```bash
 cd mcp/phabricator && npm run build && npm test
 cd ../grafana && npm run build && npm test
+cd ../gcp && npm run build && npm test
 cd ../.. && node --test ui/test/server.test.mjs
 ```

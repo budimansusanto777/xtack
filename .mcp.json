@@ -7,6 +7,10 @@
     "xtack-grafana": {
       "command": "${CLAUDE_PLUGIN_ROOT}/scripts/run-mcp.sh",
       "args": ["grafana"]
+    },
+    "xtack-gcp": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/scripts/run-mcp.sh",
+      "args": ["gcp"]
     }
   }
 }

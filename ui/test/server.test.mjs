@@ -6,7 +6,11 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { createAppHandler, inspectCert } from "../server.mjs";
+import {
+  createAppHandler,
+  inspectCert,
+  parseGhAuthStatus,
+} from "../server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_REPO_DIR = path.resolve(__dirname, "../..");
@@ -60,7 +64,7 @@ function setupFixture() {
   const workspaceDir = path.join(root, "workspace");
   fs.mkdirSync(path.join(repoDir, "agents"), { recursive: true });
   fs.mkdirSync(path.join(repoDir, "personas"), { recursive: true });
-  fs.mkdirSync(path.join(repoDir, "skills/xtack-ticket"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, "skills/xtack-god-mode"), { recursive: true });
   fs.mkdirSync(installDir, { recursive: true });
   fs.mkdirSync(workspaceDir, { recursive: true });
 
@@ -74,8 +78,8 @@ function setupFixture() {
     "# Default Reviewer\n- Sharp and fair."
   );
   fs.writeFileSync(
-    path.join(repoDir, "skills/xtack-ticket/SKILL.md"),
-    "---\nname: xtack-ticket\ndescription: Fetch task.\n---\n# xtack-ticket"
+    path.join(repoDir, "skills/xtack-god-mode/SKILL.md"),
+    "---\nname: xtack-god-mode\ndescription: Orchestrate workflow.\n---\n# xtack-god-mode"
   );
 
   const certPath = path.join(root, "client.pem");
@@ -125,6 +129,10 @@ function setupFixture() {
   fs.writeFileSync(
     path.join(workspaceDir, "ticket_T123.md"),
     "# T123: Fix login\n\n- Check edge case\n"
+  );
+  fs.writeFileSync(
+    path.join(workspaceDir, "ticket-gh-42.md"),
+    "# gh-42: Rate limit login\n\n- Cap retries\n"
   );
   fs.writeFileSync(path.join(workspaceDir, "AGENTS.md"), "# Secret workspace file");
 
@@ -180,7 +188,7 @@ test("GET /api/status inspects cert expiry and redacts Phabricator token", async
     assert.equal(okData.phabricator.configured, true);
     assert.equal(okData.phabricator.tokenPrefix, "cli-");
     assert.doesNotMatch(okRes.text, /supersecret999/);
-    assert.equal(okData.skills[0].command, "/xtack-ticket");
+    assert.equal(okData.skills[0].command, "/xtack-god-mode");
 
     // Advance clock past 1-day cert validity.
     nowMs = Date.now() + 3 * 24 * 60 * 60 * 1000;
@@ -273,7 +281,7 @@ test("roles and personas CRUD manages personas.local safely", async () => {
   }
 });
 
-test("tickets endpoints list ticket_*.md and block path traversal", async () => {
+test("tickets endpoints list ticket-*.md and ticket_*.md and block path traversal", async () => {
   const fx = setupFixture();
   try {
     const handler = createAppHandler({
@@ -287,8 +295,8 @@ test("tickets endpoints list ticket_*.md and block path traversal", async () => 
 
     const listRes = await invoke(handler, "GET", "/api/tickets");
     assert.equal(listRes.status, 200);
-    assert.equal(listRes.json().tickets.length, 1);
-    assert.equal(listRes.json().tickets[0].name, "ticket_T123.md");
+    const ticketNames = listRes.json().tickets.map((t) => t.name).sort();
+    assert.deepEqual(ticketNames, ["ticket-gh-42.md", "ticket_T123.md"]);
 
     const fileRes = await invoke(
       handler,
@@ -297,6 +305,14 @@ test("tickets endpoints list ticket_*.md and block path traversal", async () => 
     );
     assert.equal(fileRes.status, 200);
     assert.match(fileRes.json().content, /Fix login/);
+
+    const dashFileRes = await invoke(
+      handler,
+      "GET",
+      `/api/tickets/file?name=ticket-gh-42.md`
+    );
+    assert.equal(dashFileRes.status, 200);
+    assert.match(dashFileRes.json().content, /Rate limit login/);
 
     const traversal = await invoke(
       handler,
@@ -456,6 +472,375 @@ test("PR reviews endpoints manage saved reviews and post inline drafts or publis
 
     const delAgain = await invoke(handler, "DELETE", "/api/reviews/D182341");
     assert.equal(delAgain.status, 404);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("GitHub PR reviews endpoints normalize findings and post pending or published reviews", async () => {
+  const fx = setupFixture();
+  const reviewsDir = path.join(fx.installDir, "reviews");
+  fs.mkdirSync(reviewsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(reviewsDir, "gh-acme-app-42.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      provider: "github",
+      revisionId: "gh-acme-app-42",
+      repo: "acme/app",
+      prNumber: 42,
+      title: "Enforce token check",
+      uri: "https://github.com/acme/app/pull/42",
+      createdAt: "2026-12-03T10:00:00Z",
+      overview: "Needs stricter expiry validation.",
+      findings: [
+        {
+          id: "g1",
+          level: "high",
+          title: "Missing expiry check",
+          filePath: "src/auth.ts",
+          startLine: 10,
+          lineNumber: 14,
+          side: "RIGHT",
+          content: "Reject tokens past exp.",
+          selected: true,
+        },
+        {
+          id: "g2",
+          level: "medium",
+          title: "Add unit test",
+          filePath: null,
+          lineNumber: null,
+          content: "Add expired token test.",
+          selected: true,
+        },
+      ],
+    })
+  );
+
+  const ghCalls = [];
+  let failPending = false;
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      reviewsDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+      githubClientFactory: () => ({
+        async getPrHeadSha(repo, prNumber) {
+          ghCalls.push({ op: "sha", repo, prNumber });
+          return "deadbeef1234";
+        },
+        async createReview(repo, prNumber, payload) {
+          ghCalls.push({ op: "createReview", repo, prNumber, payload });
+          if (failPending) {
+            throw new Error("User can only have one pending review per pull request");
+          }
+          return { id: 881 };
+        },
+      }),
+    });
+
+    const listRes = await invoke(handler, "GET", "/api/reviews");
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json().reviews.length, 1);
+    assert.equal(listRes.json().reviews[0].provider, "github");
+    assert.equal(listRes.json().reviews[0].repo, "acme/app");
+    assert.equal(listRes.json().reviews[0].prNumber, 42);
+
+    const getRes = await invoke(handler, "GET", "/api/reviews/gh-acme-app-42");
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.json().schemaVersion, 1);
+    assert.equal(getRes.json().findings[0].startLine, 10);
+    assert.equal(getRes.json().findings[0].side, "RIGHT");
+
+    const draftRes = await invoke(
+      handler,
+      "POST",
+      "/api/reviews/gh-acme-app-42/post",
+      { mode: "draft", includeOverview: true }
+    );
+    assert.equal(draftRes.status, 200);
+    assert.equal(draftRes.json().ok, true);
+    assert.equal(draftRes.json().provider, "github");
+    assert.equal(draftRes.json().published, false);
+    assert.equal(draftRes.json().ghReviewId, 881);
+    assert.equal(ghCalls.length, 2);
+    assert.equal(ghCalls[0].op, "sha");
+    assert.equal(ghCalls[1].payload.commit_id, "deadbeef1234");
+    assert.equal(ghCalls[1].payload.event, undefined);
+    assert.deepEqual(ghCalls[1].payload.comments, [
+      {
+        path: "src/auth.ts",
+        line: 14,
+        side: "RIGHT",
+        start_line: 10,
+        start_side: "RIGHT",
+        body: "Reject tokens past exp.",
+      },
+    ]);
+
+    const badEvent = await invoke(
+      handler,
+      "POST",
+      "/api/reviews/gh-acme-app-42/post",
+      { mode: "publish", event: "MERGE" }
+    );
+    assert.equal(badEvent.status, 400);
+
+    failPending = true;
+    const conflictRes = await invoke(
+      handler,
+      "POST",
+      "/api/reviews/gh-acme-app-42/post",
+      { mode: "draft" }
+    );
+    assert.equal(conflictRes.status, 409);
+
+    failPending = false;
+    ghCalls.length = 0;
+    const pubRes = await invoke(
+      handler,
+      "POST",
+      "/api/reviews/gh-acme-app-42/post",
+      { mode: "publish", event: "REQUEST_CHANGES", includeOverview: true }
+    );
+    assert.equal(pubRes.status, 200);
+    assert.equal(pubRes.json().published, true);
+    assert.equal(pubRes.json().deleted, true);
+    assert.equal(pubRes.json().event, "REQUEST_CHANGES");
+    assert.equal(ghCalls.length, 1);
+    assert.equal(ghCalls[0].payload.event, "REQUEST_CHANGES");
+    assert.match(ghCalls[0].payload.body, /Needs stricter expiry validation/);
+    assert.match(ghCalls[0].payload.body, /Add expired token test/);
+    assert.equal(
+      fs.existsSync(path.join(reviewsDir, "gh-acme-app-42.json")),
+      false
+    );
+
+    fs.writeFileSync(
+      path.join(reviewsDir, "gh-acme-app-43.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        provider: "github",
+        revisionId: "gh-acme-app-43",
+        repo: "acme/app",
+        prNumber: 43,
+        findings: [{ id: "g1", level: "high", content: "Check nil.", selected: true }],
+      })
+    );
+    const noGhHandler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      reviewsDir,
+      arcrcPath: fx.arcrcPath,
+      env: { PATH: "" },
+    });
+    const missingGhRes = await invoke(
+      noGhHandler,
+      "POST",
+      "/api/reviews/gh-acme-app-43/post",
+      { mode: "publish" }
+    );
+    assert.equal(missingGhRes.status, 500);
+    assert.match(missingGhRes.json().error, /GitHub CLI \(gh\) not found in PATH/);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("GitHub CLI status parsing and /api/status + /api/test/github endpoints", async () => {
+  const sample = [
+    "github.com",
+    "  ✓ Logged in to github.com account alice (keyring)",
+    "  - Active account: false",
+    "  - Git operations protocol: https",
+    "  - Token: gho_secret_should_never_leak",
+    "  - Token scopes: 'repo'",
+    "  ✓ Logged in to github.com account bob (keyring)",
+    "  - Active account: true",
+    "  - Git operations protocol: ssh",
+    "  - Token: gho_secret_active",
+    "  - Token scopes: 'admin:public_key', 'read:org', 'repo'",
+  ].join("\n");
+
+  const parsed = parseGhAuthStatus(sample);
+  assert.deepEqual(parsed, {
+    host: "github.com",
+    account: "bob",
+    protocol: "ssh",
+    scopes: ["admin:public_key", "read:org", "repo"],
+  });
+  assert.equal(parseGhAuthStatus("You are not logged into any GitHub hosts."), null);
+
+  const fx = setupFixture();
+  try {
+    const missingHandler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      env: { PATH: "" },
+    });
+    const htmlRes = await invoke(missingHandler, "GET", "/");
+    assert.match(htmlRes.text, /id="gh-badge"/);
+    assert.match(htmlRes.text, /id="btn-test-gh"/);
+
+    const statusMissing = await invoke(missingHandler, "GET", "/api/status");
+    assert.equal(statusMissing.status, 200);
+    assert.equal(statusMissing.json().github.installed, false);
+    assert.equal(statusMissing.json().github.authenticated, false);
+
+    const testMissing = await invoke(missingHandler, "POST", "/api/test/github", {});
+    assert.equal(testMissing.status, 200);
+    assert.equal(testMissing.json().ok, false);
+    assert.match(testMissing.json().error, /GitHub CLI \(gh\) not found in PATH/);
+
+    const okHandler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+      githubStatusFn: async () => ({
+        installed: true,
+        authenticated: true,
+        host: "github.com",
+        account: "bob",
+        protocol: "ssh",
+        scopes: ["repo"],
+        error: null,
+      }),
+      githubClientFactory: () => ({
+        async getViewer() {
+          return { login: "bob", name: "Bob Builder" };
+        },
+      }),
+    });
+    const statusOk = await invoke(okHandler, "GET", "/api/status");
+    assert.equal(statusOk.status, 200);
+    assert.equal(statusOk.json().github.authenticated, true);
+    assert.equal(statusOk.json().github.account, "bob");
+
+    const testOk = await invoke(okHandler, "POST", "/api/test/github", {});
+    assert.equal(testOk.status, 200);
+    assert.equal(testOk.json().ok, true);
+    assert.equal(testOk.json().user.login, "bob");
+    assert.equal(testOk.json().user.name, "Bob Builder");
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("GCP ADC status and /api/test/gcp endpoint report credentials safely", async () => {
+  const fx = setupFixture();
+  try {
+    const htmlRes = await invoke(
+      createAppHandler({
+        repoDir: fx.repoDir,
+        uiDir: REAL_UI_DIR,
+        installDir: fx.installDir,
+        arcrcPath: fx.arcrcPath,
+        homeDir: fx.root,
+        env: {},
+      }),
+      "GET",
+      "/"
+    );
+    assert.match(htmlRes.text, /id="gcp-badge"/);
+    assert.match(htmlRes.text, /id="btn-test-gcp"/);
+
+    const gcloudDir = path.join(fx.root, ".config", "gcloud");
+    fs.mkdirSync(gcloudDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(gcloudDir, "application_default_credentials.json"),
+      JSON.stringify({
+        type: "authorized_user",
+        client_id: "cid",
+        client_secret: "csec-secret",
+        refresh_token: "rtok-secret",
+        quota_project_id: "example-prod",
+      })
+    );
+
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      gcpClientFactory: () => ({
+        async listProjects() {
+          return { projects: [{ projectId: "example-prod" }] };
+        },
+      }),
+    });
+
+    const statusRes = await invoke(handler, "GET", "/api/status");
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.json().gcp.configured, true);
+    assert.equal(statusRes.json().gcp.source, "authorized_user");
+    assert.equal(statusRes.json().gcp.projectId, "example-prod");
+    assert.doesNotMatch(statusRes.text, /rtok-secret|csec-secret/);
+
+    const testRes = await invoke(handler, "POST", "/api/test/gcp", {});
+    assert.equal(testRes.status, 200);
+    assert.equal(testRes.json().ok, true);
+    assert.equal(testRes.json().projects[0].projectId, "example-prod");
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("plugin status checker and /api/plugin/sync preserve existing Grafana config", async () => {
+  const fx = setupFixture();
+  try {
+    // Copy install-antigravity.sh and remaining root files expected by the script into fx.repoDir.
+    fs.mkdirSync(path.join(fx.repoDir, "scripts"), { recursive: true });
+    fs.copyFileSync(
+      path.join(REAL_REPO_DIR, "scripts/install-antigravity.sh"),
+      path.join(fx.repoDir, "scripts/install-antigravity.sh")
+    );
+    fs.mkdirSync(path.join(fx.repoDir, "rules"), { recursive: true });
+    fs.writeFileSync(path.join(fx.repoDir, "plugin.json"), '{"name":"xtack"}\n');
+    fs.writeFileSync(path.join(fx.repoDir, "README.md"), "# xtack\n");
+
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: { PATH: process.env.PATH || "" },
+    });
+
+    const before = await invoke(handler, "GET", "/api/status");
+    assert.equal(before.status, 200);
+    assert.equal(before.json().plugin.ready, false);
+    assert.deepEqual(before.json().plugin.missingServers, ["xtack-gcp"]);
+
+    const syncRes = await invoke(handler, "POST", "/api/plugin/sync", {
+      skipBuild: true,
+    });
+    assert.equal(syncRes.status, 200);
+    const syncData = syncRes.json();
+    assert.equal(syncData.ok, true);
+    assert.equal(syncData.status.plugin.ready, true);
+    assert.deepEqual(syncData.status.plugin.missingLinks, []);
+    assert.deepEqual(syncData.status.plugin.missingServers, []);
+
+    const savedCfg = JSON.parse(
+      fs.readFileSync(path.join(fx.installDir, "mcp_config.json"), "utf8")
+    );
+    assert.equal(
+      savedCfg.mcpServers["xtack-grafana"].env.GRAFANA_URL,
+      "https://grafana.internal"
+    );
+    assert.ok(savedCfg.mcpServers["xtack-gcp"]);
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }

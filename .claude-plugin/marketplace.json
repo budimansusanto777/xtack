@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "xtack",
-  "description": "Minimal, verification-driven engineering workflow plugin for Phabricator (arc diff) and Grafana.",
+  "description": "Verification-driven engineering workflow plugin for Phabricator (arc diff), GitHub PRs, Grafana, and GCP/BigQuery.",
   "owner": {
     "name": "budimansusanto777",
     "url": "https://github.com/budimansusanto777"
@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "xtack",
-      "description": "Phabricator and Grafana MCP servers, 8 non-redundant roles, swappable personas, and 11 /xtack-* workflow skills.",
+      "description": "Phabricator, Grafana, and GCP/BigQuery MCP servers, GitHub PR support, 8 non-redundant roles, swappable personas, and 9 /xtack-* workflow skills.",
       "source": "./",
       "category": "productivity"
     }

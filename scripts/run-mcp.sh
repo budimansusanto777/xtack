@@ -2,8 +2,8 @@
 set -euo pipefail
 
 PKG="${1:-}"
-if [[ "$PKG" != "phabricator" && "$PKG" != "grafana" ]]; then
-  echo "Usage: run-mcp.sh <phabricator|grafana>" >&2
+if [[ "$PKG" != "phabricator" && "$PKG" != "grafana" && "$PKG" != "gcp" ]]; then
+  echo "Usage: run-mcp.sh <phabricator|grafana|gcp>" >&2
   exit 1
 fi
 

@@ -1,6 +1,7 @@
 node_modules/
 mcp/phabricator/dist/
 mcp/grafana/dist/
+mcp/gcp/dist/
 .env
 .env.*
 personas.local/
@@ -8,3 +9,5 @@ reviews.local/
 ticket_*.md
 ticket-*.md
 .DS_Store
+PRODUCT.md
+.local/

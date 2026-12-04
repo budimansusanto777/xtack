@@ -1,11 +1,12 @@
 {
   "name": "xtack",
   "displayName": "xtack",
-  "version": "0.1.3",
-  "description": "Minimal, verification-driven engineering workflow plugin for Phabricator (arc diff), Grafana, and six non-redundant roles.",
+  "version": "0.2.0",
+  "description": "Verification-driven engineering workflow plugin for Phabricator (arc diff), GitHub PRs, Grafana, GCP/BigQuery, and 8 non-redundant roles.",
   "suggestedPrompts": [
-    "/xtack-ticket T12345",
-    "/xtack-review",
+    "/xtack-god-mode T12345",
+    "/xtack-verify",
+    "/xtack-review-pr",
     "/xtack-ship"
   ]
 }
