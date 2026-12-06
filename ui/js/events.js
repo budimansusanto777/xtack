@@ -1,0 +1,507 @@
+// @ts-check
+import { EM_PRESET, state } from "./state.js";
+import { $, setResultBox } from "./util.js";
+import { apiJson } from "./api.js";
+import { loadGrafanaInspect, loadStatus, renderStatus } from "./setup.js";
+import { selectRole } from "./roles.js";
+import { loadTickets } from "./tickets.js";
+import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
+import { createNewPreset, deleteSelectedPreset, loadCliModels, renderPresetDetail, saveSelectedPreset, selectPreset } from "./presets.js";
+import { clearProjectsRoot, pickProjectsRoot } from "./projects.js";
+import { compactWorkspaceMemory, loadWorkspaceMemory, saveWorkspaceMemory } from "./memory.js";
+import { closeSaveSummaryPanel, createNewChatSession, deleteCurrentChatSession, executePruneChats, openChatRenameBar, openSaveSummaryPanel, queueChatAttachments, refreshPrunePreview, renderChatHeader, saveChatRename, saveSummaryToMemory, saveSummaryToTicket, sendChatTurn, syncChatPresetOptions, togglePruneBar } from "./chat.js";
+
+export function wireEvents() {
+  $("btn-refresh-status").addEventListener("click", () => {
+    loadStatus().catch((err) =>
+      setResultBox($("grafana-test-result"), "err", err.message)
+    );
+  });
+
+  $("btn-test-grafana").addEventListener("click", async () => {
+    const box = $("grafana-test-result");
+    setResultBox(box, "info", "Testing Grafana connection...");
+    try {
+      const payload = {
+        GRAFANA_URL: $("cfg-url").value.trim(),
+        GRAFANA_CERT_PATH: $("cfg-cert").value.trim(),
+        GRAFANA_KEY_PATH: $("cfg-key").value.trim(),
+        GRAFANA_CA_PATH: $("cfg-ca").value.trim(),
+        GRAFANA_TOKEN: $("cfg-token").value.trim(),
+        GRAFANA_ORG: $("cfg-org").value.trim(),
+      };
+      const res = await apiJson("/api/test/grafana", {
+        method: "POST",
+        body: JSON.stringify(payload.GRAFANA_URL ? payload : {}),
+      });
+      if (!res.ok) {
+        setResultBox(box, "err", res.error || "Grafana connection failed.");
+        return;
+      }
+      const summary = (res.orgs || [])
+        .map((o) => `${o.name} (${o.orgId}): ${o.datasourceCount} datasources`)
+        .join("; ");
+      setResultBox(box, "ok", `Connected. Orgs: ${summary || "none"}`);
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  $("btn-test-phab").addEventListener("click", async () => {
+    const box = $("phab-test-result");
+    setResultBox(box, "info", "Testing Phabricator Conduit connection...");
+    try {
+      const res = await apiJson("/api/test/phabricator", {
+        method: "POST",
+        body: "{}",
+      });
+      if (!res.ok) {
+        setResultBox(
+          box,
+          "err",
+          `Connection failed (check VPN if required): ${res.error}`
+        );
+        return;
+      }
+      setResultBox(
+        box,
+        "ok",
+        `Connected as ${res.user?.userName || "user"} (${res.apiUrl})`
+      );
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  $("btn-test-gh").addEventListener("click", async () => {
+    const box = $("gh-test-result");
+    setResultBox(box, "info", "Testing GitHub CLI connection...");
+    try {
+      const res = await apiJson("/api/test/github", {
+        method: "POST",
+        body: "{}",
+      });
+      if (!res.ok) {
+        setResultBox(box, "err", res.error || "GitHub connection failed.");
+        return;
+      }
+      const login = res.user?.login || "user";
+      const displayName = res.user?.name ? ` (${res.user.name})` : "";
+      setResultBox(box, "ok", `Connected as @${login}${displayName}`);
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  $("btn-test-gcp").addEventListener("click", async () => {
+    const box = $("gcp-test-result");
+    setResultBox(box, "info", "Testing Google Cloud ADC connection...");
+    try {
+      const res = await apiJson("/api/test/gcp", {
+        method: "POST",
+        body: "{}",
+      });
+      if (!res.ok) {
+        setResultBox(box, "err", res.error || "GCP connection failed.");
+        return;
+      }
+      const names = (res.projects || []).map((p) => p.projectId).filter(Boolean);
+      setResultBox(
+        box,
+        "ok",
+        `Connected. Projects (${names.length}): ${names.join(", ") || "none returned"}`
+      );
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  async function copyCommand(command, box) {
+    try {
+      await navigator.clipboard.writeText(command);
+      setResultBox(box, "ok", `Copied to clipboard: ${command}`);
+    } catch {
+      setResultBox(box, "info", `Run in terminal: ${command}`);
+    }
+  }
+
+  $("btn-copy-gh-login").addEventListener("click", () =>
+    copyCommand("gh auth login", $("gh-test-result"))
+  );
+
+  $("btn-copy-gcp-login").addEventListener("click", () =>
+    copyCommand("gcloud auth application-default login", $("gcp-test-result"))
+  );
+
+  async function runPluginSync(skipBuild) {
+    const box = $("plugin-sync-result");
+    const logEl = $("plugin-sync-log");
+    const btnFull = $("btn-sync-plugin");
+    const btnFast = $("btn-sync-plugin-fast");
+    btnFull.disabled = true;
+    btnFast.disabled = true;
+    logEl.hidden = true;
+    setResultBox(
+      box,
+      "info",
+      skipBuild
+        ? "Running install-antigravity.sh (--skip-build)..."
+        : "Building MCP servers and syncing plugin..."
+    );
+    try {
+      const res = await apiJson("/api/plugin/sync", {
+        method: "POST",
+        body: JSON.stringify({ skipBuild }),
+      });
+      if (res.status) {
+        renderStatus(res.status);
+      }
+      if (res.output) {
+        logEl.textContent = res.output;
+        logEl.hidden = false;
+      }
+      if (!res.ok) {
+        setResultBox(box, "err", res.error || "Plugin sync failed.");
+        return;
+      }
+      setResultBox(box, "ok", "Plugin links and mcp_config.json synced.");
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    } finally {
+      btnFull.disabled = false;
+      btnFast.disabled = false;
+    }
+  }
+
+  $("btn-sync-plugin").addEventListener("click", () => runPluginSync(false));
+  $("btn-sync-plugin-fast").addEventListener("click", () => runPluginSync(true));
+
+  $("grafana-config-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const box = $("grafana-save-result");
+    try {
+      const data = await apiJson("/api/config/grafana", {
+        method: "POST",
+        body: JSON.stringify({
+          GRAFANA_URL: $("cfg-url").value.trim(),
+          GRAFANA_CERT_PATH: $("cfg-cert").value.trim(),
+          GRAFANA_KEY_PATH: $("cfg-key").value.trim(),
+          GRAFANA_CA_PATH: $("cfg-ca").value.trim(),
+          GRAFANA_TOKEN: $("cfg-token").value.trim(),
+          GRAFANA_ORG: $("cfg-org").value.trim(),
+        }),
+      });
+      renderStatus(data);
+      $("cfg-token").value = "";
+      setResultBox(box, "ok", `Saved to ${data.grafana.mcpConfigPath}`);
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  $("btn-copy-exports").addEventListener("click", async () => {
+    const text = $("exports-preview").textContent || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      $("btn-copy-exports").textContent = "Copied";
+      setTimeout(() => {
+        $("btn-copy-exports").textContent = "Copy Exports";
+      }, 1500);
+    } catch {
+      $("btn-copy-exports").textContent = "Copy manually";
+    }
+  });
+
+  $("persona-editor").addEventListener("input", () => {
+    state.dirtyPersona = true;
+    $("persona-dirty-badge").hidden = false;
+  });
+
+  $("btn-save-persona").addEventListener("click", async () => {
+    if (!state.selectedRole) return;
+    const box = $("persona-save-result");
+    try {
+      const data = await apiJson(
+        `/api/personas/${encodeURIComponent(state.selectedRole)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify({ content: $("persona-editor").value }),
+        }
+      );
+      state.roles = data.roles;
+      selectRole(state.selectedRole);
+      setResultBox(
+        box,
+        "ok",
+        `Saved override to personas.local/${state.selectedRole}.md`
+      );
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  $("btn-reset-persona").addEventListener("click", async () => {
+    if (!state.selectedRole) return;
+    const box = $("persona-save-result");
+    try {
+      const data = await apiJson(
+        `/api/personas/${encodeURIComponent(state.selectedRole)}`,
+        { method: "DELETE" }
+      );
+      state.roles = data.roles;
+      selectRole(state.selectedRole);
+      setResultBox(
+        box,
+        "ok",
+        `Removed override; reverted ${state.selectedRole} to default persona.`
+      );
+    } catch (err) {
+      setResultBox(box, "err", err.message);
+    }
+  });
+
+  $("btn-em-preset").addEventListener("click", () => {
+    $("persona-editor").value = EM_PRESET;
+    state.dirtyPersona = true;
+    $("persona-dirty-badge").hidden = false;
+  });
+
+  $("tickets-scan-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    loadTickets();
+  });
+
+  $("grafana-inspect-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    loadGrafanaInspect();
+  });
+
+  $("btn-refresh-reviews").addEventListener("click", () => {
+    loadReviews();
+  });
+
+  for (const cb of /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll(".level-filter"))) {
+    cb.addEventListener("change", () => {
+      if (cb.checked) {
+        state.visibleLevels.add(cb.value);
+      } else {
+        state.visibleLevels.delete(cb.value);
+      }
+      renderFindings();
+    });
+  }
+
+  $("btn-select-visible").addEventListener("click", () => {
+    setVisibleFindingsSelected(true);
+  });
+
+  $("btn-clear-visible").addEventListener("click", () => {
+    setVisibleFindingsSelected(false);
+  });
+
+  $("review-overview").addEventListener("input", () => {
+    if (state.currentReview) {
+      state.currentReview.overview = $("review-overview").value;
+    }
+  });
+
+  $("btn-save-review").addEventListener("click", saveCurrentReview);
+  $("btn-address-review").addEventListener("click", () => {
+    addressReviewComments().catch((err) =>
+      setResultBox($("review-post-result"), "err", err.message)
+    );
+  });
+  $("btn-delete-review").addEventListener("click", () => {
+    if (!state.currentReview) return;
+    $("review-delete-summary").textContent =
+      `Delete local review file for ${state.currentReview.revisionId}?`;
+    $("review-delete-confirm").hidden = false;
+  });
+  $("btn-cancel-delete-review").addEventListener("click", () => {
+    $("review-delete-confirm").hidden = true;
+  });
+  $("btn-confirm-delete-review").addEventListener("click", () => {
+    $("review-delete-confirm").hidden = true;
+    deleteCurrentReview();
+  });
+  $("btn-post-drafts").addEventListener("click", () => postReview("draft"));
+  $("btn-post-publish").addEventListener("click", openPublishConfirm);
+  $("btn-cancel-publish").addEventListener("click", () => {
+    $("review-publish-confirm").hidden = true;
+  });
+  $("btn-confirm-publish").addEventListener("click", () => {
+    $("review-publish-confirm").hidden = true;
+    postReview("publish");
+  });
+  $("btn-copy-general").addEventListener("click", async () => {
+    const text = $("review-general-text").textContent || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      $("btn-copy-general").textContent = "Copied";
+      setTimeout(() => {
+        $("btn-copy-general").textContent = "Copy General Text";
+      }, 1500);
+    } catch {
+    $("btn-copy-general").textContent = "Copy manually";
+    }
+  });
+
+  $("btn-refresh-cli-models").addEventListener("click", () => loadCliModels(true));
+  $("btn-new-preset").addEventListener("click", createNewPreset);
+  $("preset-name").addEventListener("input", () => {
+    if (state.presetDraft) {
+      state.presetDraft.name = $("preset-name").value;
+      $("preset-editor-title").textContent = state.presetDraft.name || "Untitled Preset";
+    }
+  });
+  $("preset-desc").addEventListener("input", () => {
+    if (state.presetDraft) {
+      state.presetDraft.description = $("preset-desc").value;
+    }
+  });
+  $("preset-engine").addEventListener("change", () => {
+    if (!state.presetDraft) return;
+    state.presetDraft.engine = $("preset-engine").value;
+    renderPresetDetail();
+  });
+  $("btn-save-preset").addEventListener("click", saveSelectedPreset);
+  $("btn-delete-preset").addEventListener("click", deleteSelectedPreset);
+  $("btn-use-preset-chat").addEventListener("click", () => {
+    const id = state.selectedPresetId || state.presets[0]?.id;
+    if (id && state.currentSession) {
+      state.currentSession.presetId = id;
+    }
+    syncChatPresetOptions();
+    renderChatHeader();
+    state.activateTab?.("tab-chat");
+  });
+
+  $("btn-new-chat").addEventListener("click", createNewChatSession);
+  $("btn-empty-new-chat").addEventListener("click", createNewChatSession);
+  $("btn-empty-edit-presets").addEventListener("click", () => state.activateTab?.("tab-presets"));
+  $("btn-goto-presets").addEventListener("click", () => {
+    const chosenId = $("chat-preset-select").value;
+    if (chosenId) selectPreset(chosenId);
+    state.activateTab?.("tab-presets");
+  });
+  $("btn-rename-chat").addEventListener("click", openChatRenameBar);
+  $("btn-cancel-rename-chat").addEventListener("click", () => {
+    $("chat-rename-bar").hidden = true;
+  });
+  $("chat-rename-bar").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    await saveChatRename();
+  });
+  $("chat-rename-input").addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      $("chat-rename-bar").hidden = true;
+    }
+  });
+  $("btn-delete-chat").addEventListener("click", deleteCurrentChatSession);
+  $("btn-save-chat-summary").addEventListener("click", openSaveSummaryPanel);
+  $("btn-summary-cancel").addEventListener("click", closeSaveSummaryPanel);
+  $("btn-summary-save-memory").addEventListener("click", saveSummaryToMemory);
+  $("btn-summary-save-ticket").addEventListener("click", saveSummaryToTicket);
+  $("btn-goto-memory").addEventListener("click", () => {
+    const sessDir = state.currentSession?.workspaceDir;
+    if (sessDir && $("workspace-dir")) {
+      $("workspace-dir").value = sessDir;
+    }
+    state.activateTab?.("tab-workspace");
+    loadWorkspaceMemory().catch(() => {});
+    $("workspace-memory-panel")?.scrollIntoView({ block: "start" });
+  });
+  $("btn-prune-chats").addEventListener("click", togglePruneBar);
+  $("chat-prune-rule").addEventListener("change", refreshPrunePreview);
+  $("btn-confirm-prune-chats").addEventListener("click", executePruneChats);
+  $("btn-cancel-prune-chats").addEventListener("click", () => {
+    $("chat-prune-bar").hidden = true;
+  });
+  $("btn-reload-memory").addEventListener("click", () => loadWorkspaceMemory());
+  $("btn-compact-memory").addEventListener("click", compactWorkspaceMemory);
+  $("btn-save-memory").addEventListener("click", saveWorkspaceMemory);
+  $("memory-editor").addEventListener("input", () => {
+    state.dirtyMemory = true;
+    $("memory-save-result").hidden = true;
+  });
+  $("btn-pick-projects-root").addEventListener("click", pickProjectsRoot);
+  $("btn-clear-projects-root").addEventListener("click", clearProjectsRoot);
+  $("chat-project-select").addEventListener("change", () => {
+    if (state.currentSession) {
+      state.currentSession.workspaceDir = $("chat-project-select").value;
+    }
+    renderChatHeader();
+  });
+  $("chat-preset-select").addEventListener("change", () => {
+    if (state.currentSession) {
+      state.currentSession.presetId = $("chat-preset-select").value;
+    }
+    renderChatHeader();
+  });
+  $("chat-mode-select").addEventListener("change", renderChatHeader);
+
+  $("chat-prompt").addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      $("chat-composer").requestSubmit();
+    }
+  });
+
+  $("btn-attach-chat").addEventListener("click", () => {
+    $("chat-file-input").click();
+  });
+
+  $("chat-file-input").addEventListener("change", (event) => {
+    const files = Array.from(event.target.files || []);
+    if (files.length > 0) queueChatAttachments(files);
+    event.target.value = "";
+  });
+
+  $("chat-prompt").addEventListener("paste", (event) => {
+    const items = Array.from(event.clipboardData?.items || []);
+    const files = items
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    if (files.length > 0) {
+      event.preventDefault();
+      queueChatAttachments(files);
+    }
+  });
+
+  const composerEl = $("chat-composer");
+  composerEl.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    composerEl.classList.add("is-dragover");
+  });
+  composerEl.addEventListener("dragleave", (event) => {
+    if (!composerEl.contains(event.relatedTarget)) {
+      composerEl.classList.remove("is-dragover");
+    }
+  });
+  composerEl.addEventListener("drop", (event) => {
+    event.preventDefault();
+    composerEl.classList.remove("is-dragover");
+    const files = Array.from(event.dataTransfer?.files || []);
+    if (files.length > 0) queueChatAttachments(files);
+  });
+
+  $("chat-composer").addEventListener("submit", (event) => {
+    event.preventDefault();
+    sendChatTurn();
+  });
+
+  $("btn-stop-chat").addEventListener("click", async () => {
+    const id = state.currentSession?.id;
+    if (id) {
+      try {
+        await apiJson(`/api/chat/sessions/${encodeURIComponent(id)}/stop`, {
+          method: "POST",
+        });
+      } catch {
+        // Fall through to local stream abort if stop request fails.
+      }
+    }
+    state.chatAbort?.abort();
+  });
+}

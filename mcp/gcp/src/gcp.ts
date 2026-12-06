@@ -19,6 +19,9 @@ const BEARER_RE = /\b(bearer\s+)[A-Za-z0-9._~+/-]+=*/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g;
 const GH_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g;
 const GOOGLE_TOKEN_RE = /\bya29\.[A-Za-z0-9._-]+/g;
+const URL_SECRET_PARAM_RE = /([?&](?:access_token|key|token|password|secret)=)[^&\s]+/gi;
+const GOOGLE_API_KEY_RE = /AIza[0-9A-Za-z_-]{35}/g;
+const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/g;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
 
 export function redactText(raw: string): string {
@@ -28,6 +31,9 @@ export function redactText(raw: string): string {
     .replace(JWT_RE, REDACTED)
     .replace(GH_TOKEN_RE, REDACTED)
     .replace(GOOGLE_TOKEN_RE, REDACTED)
+    .replace(URL_SECRET_PARAM_RE, `$1${REDACTED}`)
+    .replace(GOOGLE_API_KEY_RE, REDACTED)
+    .replace(AWS_ACCESS_KEY_RE, REDACTED)
     .replace(EMAIL_RE, REDACTED);
 }
 
@@ -47,6 +53,40 @@ export function redactValue(val: unknown, depth = 0): unknown {
 
 function clipText(text: string, maxLen = MAX_LOG_TEXT_CHARS): string {
   return text.length > maxLen ? `${text.slice(0, maxLen)} ...[clipped]` : text;
+}
+
+export const LOG_SEVERITIES = [
+  "DEFAULT",
+  "DEBUG",
+  "INFO",
+  "NOTICE",
+  "WARNING",
+  "ERROR",
+  "CRITICAL",
+  "ALERT",
+  "EMERGENCY",
+] as const;
+
+// Rejects filters whose parentheses (outside "..." strings) do not balance, so they cannot close
+// the wrapping group and escape the timestamp bound.
+export function assertBalancedLogFilter(filter: string): string {
+  let depth = 0;
+  let inString = false;
+  for (let i = 0; i < filter.length; i += 1) {
+    const ch = filter[i];
+    if (inString) {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "(") depth += 1;
+    else if (ch === ")" && --depth < 0) break;
+  }
+  if (depth !== 0 || inString) {
+    throw new Error("Invalid Cloud Logging filter: unbalanced parentheses or unterminated string.");
+  }
+  return filter;
 }
 
 function escapeLoggingLiteral(value: string): string {
@@ -149,14 +189,18 @@ export function createGcpClient(options: {
       `timestamp <= ${escapeLoggingLiteral(window.endIso)}`,
     ];
     if (params.severity?.trim()) {
-      parts.push(`severity >= ${params.severity.trim().toUpperCase()}`);
+      const severity = params.severity.trim().toUpperCase();
+      if (!(LOG_SEVERITIES as readonly string[]).includes(severity)) {
+        throw new Error(`Invalid severity "${severity.slice(0, 40)}". Use one of: ${LOG_SEVERITIES.join(", ")}.`);
+      }
+      parts.push(`severity >= ${severity}`);
     }
     if (params.text?.trim()) {
       const lit = escapeLoggingLiteral(params.text.trim());
       parts.push(`(textPayload:${lit} OR jsonPayload.message:${lit})`);
     }
     if (params.filter?.trim()) {
-      parts.push(`(${params.filter.trim()})`);
+      parts.push(`(${assertBalancedLogFilter(params.filter.trim())})`);
     }
     const effectiveFilter = parts.join(" AND ");
     const pageSize = Math.min(MAX_LOG_LIMIT, Math.max(1, params.limit ?? 50));
@@ -285,9 +329,9 @@ export function createGcpClient(options: {
           : null;
       return {
         metricType: ts.metric?.type ?? "",
-        metricLabels: ts.metric?.labels ?? {},
+        metricLabels: redactValue(ts.metric?.labels ?? {}),
         resourceType: ts.resource?.type ?? "",
-        resourceLabels: ts.resource?.labels ?? {},
+        resourceLabels: redactValue(ts.resource?.labels ?? {}),
         unit: ts.unit ?? "",
         summary,
         samples: points.slice(0, 15),
@@ -346,7 +390,7 @@ export function createGcpClient(options: {
     }>(fetchFn, options.tokenProvider, url.toString());
 
     const result = (data.data?.result ?? []).slice(0, 25).map((s) => ({
-      metric: s.metric ?? {},
+      metric: redactValue(s.metric ?? {}),
       pointsCount: s.values?.length ?? 0,
       samples: (s.values ?? []).slice(-15).map(([ts, val]) => ({
         time: new Date(ts * 1000).toISOString(),

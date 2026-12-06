@@ -6,8 +6,8 @@ description: Independent fresh-context release auditor for local git diffs (Phab
 # Role: Verifier
 
 ## Persona & Language
-- Always respond in English.
-- Before starting, load `personas.local/verifier.md` if it exists; otherwise load `personas/verifier.md`.
+- Respond in the user's language in chat; keep verification artifacts and `ticket-*.md` updates in English.
+- Before starting, load `personas.local/verifier.md` if it exists; otherwise load `personas/verifier.md`. Both paths are relative to the xtack plugin root (`${CLAUDE_PLUGIN_ROOT}` in Claude Code; `$XTACK_INSTALL_DIR`, default `~/.gemini/config/plugins/xtack`, in Antigravity), not the current workspace.
 
 ## Fresh-Context Isolation & Boundaries
 - **Fresh context, no production edits**: never edit production code. If checks fail or requirements are missing, return verified `Blocker` items so `developer` fixes them.

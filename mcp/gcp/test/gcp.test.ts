@@ -13,6 +13,7 @@ import {
   createBigQueryClient,
 } from "../src/bigquery.js";
 import {
+  assertBalancedLogFilter,
   createGcpClient,
   redactText,
   redactValue,
@@ -37,6 +38,51 @@ test("checkSqlSafety allows read-only SELECT/WITH and blocks mutations/comments"
   assert.deepEqual(ddl.keywords, ["create"]);
 
   assert.equal(checkSqlSafety("   -- only comment").safe, false);
+});
+
+test("checkSqlSafety refuses scripting, multi-statement, and lexer-confusion bypasses", () => {
+  const bypasses = [
+    "BEGIN DELETE FROM ds.t WHERE TRUE; END;",
+    "IF TRUE THEN DROP TABLE ds.t; END IF;",
+    "SELECT r'\\'; DELETE FROM ds.t WHERE TRUE; SELECT '1'",
+    'SELECT R"\\"; DELETE FROM ds.t WHERE TRUE; SELECT "1"',
+    "SELECT '''x'; DELETE FROM ds.t WHERE TRUE; SELECT 'y'''; DELETE FROM ds.t WHERE TRUE",
+    "DECLARE x INT64; SELECT 1",
+    "SET @@dataset_id = 'ds'",
+    "FOR r IN (SELECT 1) DO DELETE FROM ds.t WHERE TRUE; END FOR;",
+    "LOOP DELETE FROM ds.t WHERE TRUE; END LOOP;",
+    "WHILE TRUE DO SELECT 1; END WHILE;",
+    "REPEAT SELECT 1; UNTIL TRUE END REPEAT;",
+    "ASSERT TRUE",
+    "CALL ds.proc()",
+    "EXECUTE IMMEDIATE 'DELETE FROM ds.t WHERE TRUE'",
+    "EXPORT DATA OPTIONS(uri='gs://b/*') AS SELECT 1",
+    "lbl: BEGIN SELECT 1; END",
+    "SELECT 1; SELECT 2",
+    "SELECT 'unterminated",
+    "SELECT 1 /* unterminated",
+  ];
+  for (const sql of bypasses) {
+    const res = checkSqlSafety(sql);
+    assert.equal(res.safe, false, sql);
+    assert.ok(res.reason, sql);
+  }
+});
+
+test("checkSqlSafety allows ';' and DML words inside raw, bytes, and triple-quoted literals", () => {
+  const allowed = [
+    "SELECT r'\\d+; DELETE FROM x' AS re",
+    `SELECT rb'a;b', br"DROP TABLE x;", b'c;d'`,
+    "SELECT '''a ' b; DELETE FROM ds.t''' AS s",
+    'SELECT """multi\nline; DROP TABLE ds.t""" AS s',
+    "SELECT 'it\\'s; DELETE' AS s;",
+    "SELECT `my;table`.col FROM `proj.ds.t;x`",
+    "(SELECT 1) UNION ALL (SELECT 2)",
+    "SELECT IF(a > 1, 'x', 'y'), REPLACE(s, 'a', 'b') FROM ds.t",
+  ];
+  for (const sql of allowed) {
+    assert.deepEqual(checkSqlSafety(sql), { safe: true, severity: "safe", keywords: [] }, sql);
+  }
 });
 
 test("ADC authorized_user and service_account auth resolve and cache tokens", async () => {
@@ -129,6 +175,7 @@ test("ADC authorized_user and service_account auth resolve and cache tokens", as
 test("BigQuery client dry-runs first, enforces 100 GiB cost gate, and sends maximumBytesBilled", async () => {
   const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
   let scanBytes = "5368709120"; // 5 GiB
+  let statementType = "SELECT";
 
   const bq = createBigQueryClient({
     tokenProvider: {
@@ -140,16 +187,23 @@ test("BigQuery client dry-runs first, enforces 100 GiB cost gate, and sends maxi
       const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
       requests.push({ url, body });
 
-      if (body.dryRun) {
+      if ((body.configuration as { dryRun?: boolean } | undefined)?.dryRun) {
+        assert.match(url, /\/jobs$/);
         return {
           ok: true,
           status: 200,
           statusText: "OK",
           async text() {
             return JSON.stringify({
-              totalBytesProcessed: scanBytes,
-              cacheHit: false,
-              schema: { fields: [{ name: "cnt", type: "INT64" }] },
+              statistics: {
+                totalBytesProcessed: scanBytes,
+                query: {
+                  totalBytesProcessed: scanBytes,
+                  statementType,
+                  cacheHit: false,
+                  schema: { fields: [{ name: "cnt", type: "INT64" }] },
+                },
+              },
             });
           },
         };
@@ -181,8 +235,49 @@ test("BigQuery client dry-runs first, enforces 100 GiB cost gate, and sends maxi
   const okRes = await bq.query({ sql: "SELECT count(*) AS cnt FROM ds.t" });
   assert.equal(okRes.executed, true);
   assert.equal(okRes.rows?.[0].cnt, "42");
-  assert.equal(requests[0].body.dryRun, true);
-  assert.equal(requests[1].body.maximumBytesBilled, String(100 * 1024 ** 3));
+  assert.deepEqual(requests[0].body.configuration, {
+    dryRun: true,
+    query: { query: "SELECT count(*) AS cnt FROM ds.t", useLegacySql: false },
+  });
+  // Estimate plus 10% headroom, below the 100 GiB gate.
+  assert.equal(requests[1].body.maximumBytesBilled, String(Math.ceil(5368709120 * 1.1)));
+  assert.equal(requests[1].body.timeoutMs, 30_000);
+
+  // Tiny estimates still get a 1 GiB floor, but never above a user-provided cap.
+  scanBytes = "0";
+  requests.length = 0;
+  await bq.query({ sql: "SELECT 1" });
+  assert.equal(requests[1].body.maximumBytesBilled, String(1024 ** 3));
+  requests.length = 0;
+  await bq.query({ sql: "SELECT 1", maxBytesBilled: 50 * 1024 ** 2 });
+  assert.equal(requests[1].body.maximumBytesBilled, String(50 * 1024 ** 2));
+
+  // Server-side authoritative statementType check refuses anything that is not SELECT.
+  for (const type of ["SCRIPT", "DELETE", "CREATE_TABLE_AS_SELECT", "EXPORT_DATA"]) {
+    statementType = type;
+    requests.length = 0;
+    await assert.rejects(
+      () => bq.query({ sql: "SELECT 1" }),
+      new RegExp(`refused statement type "${type}"`)
+    );
+    assert.equal(requests.length, 1, "only the dry run may be sent");
+    await assert.rejects(() => bq.dryRun({ sql: "SELECT 1" }), /refused statement type/);
+  }
+  statementType = "SELECT";
+  scanBytes = "5368709120";
+
+  // Raising max_bytes_billed above the gate requires confirm_large_scan.
+  requests.length = 0;
+  const raised = await bq.query({ sql: "SELECT 1", maxBytesBilled: 500 * 1024 ** 3 });
+  assert.equal(raised.executed, false);
+  assert.equal(raised.requiresConfirmation, true);
+  assert.equal(requests.length, 1);
+  const raisedOk = await bq.query({
+    sql: "SELECT 1",
+    maxBytesBilled: 500 * 1024 ** 3,
+    confirmLargeScan: true,
+  });
+  assert.equal(raisedOk.executed, true);
 
   // Above 100 GiB pauses without executing until confirm_large_scan=true.
   scanBytes = String(150 * 1024 ** 3);
@@ -198,6 +293,17 @@ test("BigQuery client dry-runs first, enforces 100 GiB cost gate, and sends maxi
   });
   assert.equal(confirmed.executed, true);
   assert.equal(requests.length, 3);
+  assert.equal(requests[2].body.maximumBytesBilled, String(Math.ceil(150 * 1024 ** 3 * 1.1)));
+
+  // A confirmed scan above an explicit cap is still refused (cap is never exceeded).
+  requests.length = 0;
+  const overCap = await bq.query({
+    sql: "SELECT * FROM ds.huge LIMIT 10",
+    maxBytesBilled: 120 * 1024 ** 3,
+    confirmLargeScan: true,
+  });
+  assert.equal(overCap.executed, false);
+  assert.equal(requests.length, 1);
 });
 
 test("GCP client redacts PII/secrets in logs and formats metrics/PromQL", async () => {
@@ -209,6 +315,18 @@ test("GCP client redacts PII/secrets in logs and formats metrics/PromQL", async 
     redactValue({ api_key: "secret", nested: { note: "ghp_1234567890123456789012" } }),
     { api_key: "<redacted>", nested: { note: "<redacted>" } }
   );
+  assert.equal(
+    redactText("GET /cb?access_token=abc123&x=1&key=k9 and ?password=hunter2 &secret=s3 &token=t1"),
+    "GET /cb?access_token=<redacted>&x=1&key=<redacted> and ?password=<redacted> &secret=<redacted> &token=<redacted>"
+  );
+  assert.equal(redactText(`k=AIza${"A".repeat(35)} done`), "k=<redacted> done");
+  assert.equal(redactText("aws AKIAABCDEFGHIJKLMNOP end"), "aws <redacted> end");
+
+  assert.equal(assertBalancedLogFilter('resource.type="k8s" AND (a OR b)'), 'resource.type="k8s" AND (a OR b)');
+  assert.equal(assertBalancedLogFilter('textPayload:"a ) b"'), 'textPayload:"a ) b"');
+  assert.throws(() => assertBalancedLogFilter("a) OR (b"), /unbalanced/);
+  assert.throws(() => assertBalancedLogFilter("(a"), /unbalanced/);
+  assert.throws(() => assertBalancedLogFilter('a:"open'), /unbalanced/);
 
   const gcp = createGcpClient({
     tokenProvider: {
@@ -252,7 +370,12 @@ test("GCP client redacts PII/secrets in logs and formats metrics/PromQL", async 
               status: "success",
               data: {
                 resultType: "matrix",
-                result: [{ metric: { pod: "api-1" }, values: [[1700000000, "0.25"]] }],
+                result: [
+                  {
+                    metric: { pod: "api-1", url: "https://x/?token=abc" },
+                    values: [[1700000000, "0.25"]],
+                  },
+                ],
               },
             });
           },
@@ -277,6 +400,16 @@ test("GCP client redacts PII/secrets in logs and formats metrics/PromQL", async 
   const prom = await gcp.queryPromql({ projectId: "example-prod", query: "up" });
   assert.equal(prom.resultCount, 1);
   assert.equal(prom.result[0].samples[0].value, "0.25");
+  assert.deepEqual(prom.result[0].metric, { pod: "api-1", url: "https://x/?token=<redacted>" });
+
+  await assert.rejects(
+    () => gcp.fetchLogs({ projectId: "example-prod", severity: "ERROR OR true" }),
+    /Invalid severity/
+  );
+  await assert.rejects(
+    () => gcp.fetchLogs({ projectId: "example-prod", filter: "true) OR (true" }),
+    /unbalanced/
+  );
 
   const projects = await gcp.listProjects();
   assert.equal(projects.projects[0].projectId, "example-prod");

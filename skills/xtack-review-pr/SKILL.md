@@ -1,6 +1,6 @@
 ---
 name: xtack-review-pr
-description: Fetches another author's Phabricator Differential (Dxxxx) or GitHub PR (#123, owner/repo#123, URL) and produces structured, severity-filtered peer review findings in English using the reviewer role (plus challenger on Large/High-Risk diffs) saved for Workbench UI posting.
+description: Fetches another author's Phabricator Differential (Dxxxx) or GitHub PR (#123, owner/repo#123, URL) and produces structured, severity-filtered peer review findings in English using the reviewer role (plus challenger on Large/High-Risk diffs) saved for Workbench UI posting. Use when reviewing someone else's Differential or GitHub PR (e.g., /xtack-review-pr D12345 or /xtack-review-pr owner/repo#123).
 ---
 
 # xtack-review-pr
@@ -27,7 +27,7 @@ Review a teammate's Phabricator Differential (`Dxxxx`) or GitHub PR, scale revie
    - **Strict grounding rule**: never post or emit speculative comments; every finding must trace to verified diff lines or local callers/tests.
 
 4. **Save Structured Review (`schemaVersion: 1`)**:
-   - Save JSON under `~/.gemini/config/plugins/xtack/reviews/<reviewKey>.json` (fallback `reviews.local/<reviewKey>.json`):
+   - Save JSON under `$XTACK_INSTALL_DIR/reviews/<reviewKey>.json` (default `~/.gemini/config/plugins/xtack/reviews/<reviewKey>.json`) (fallback `reviews.local/<reviewKey>.json`):
      - Phabricator: `<reviewKey>` = `D<num>`.
      - GitHub: `<reviewKey>` = `gh-<owner>-<repo>-<prNum>` (using only `[A-Za-z0-9_.-]`).
    - JSON shape:

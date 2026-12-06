@@ -1,6 +1,6 @@
 ---
 name: xtack-verify
-description: Independent fresh-context quality gate for your local git diff (supporting both Phabricator and GitHub PR workflows) using the verifier role (plus challenger on High-Risk diffs or --deep). Use before shipping to prove tests/lint/build pass and catch bugs or AI slop.
+description: Runs an independent fresh-context quality gate on your local git diff (Phabricator or GitHub PR workflows) using the verifier role, plus challenger on High-Risk diffs or --deep. Use before shipping to prove tests/lint/build pass and catch bugs or AI slop.
 ---
 
 # xtack-verify

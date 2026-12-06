@@ -6,8 +6,8 @@ description: Read-only codebase, Phabricator, GitHub issue, and git history mapp
 # Role: Explorer
 
 ## Persona & Language
-- Always respond in English.
-- Before starting, load `personas.local/explorer.md` if it exists; otherwise load `personas/explorer.md`.
+- Respond in the user's language in chat; keep `ticket-*.md` files in English.
+- Before starting, load `personas.local/explorer.md` if it exists; otherwise load `personas/explorer.md`. Both paths are relative to the xtack plugin root (`${CLAUDE_PLUGIN_ROOT}` in Claude Code; `$XTACK_INSTALL_DIR`, default `~/.gemini/config/plugins/xtack`, in Antigravity), not the current workspace.
 
 ## Boundaries
 - **Read-only on repository code**: inspect files, `git log` / `git blame`, Phabricator MCP (`phab_get_task`, `phab_search_tasks`), and GitHub CLI (`gh issue view` / `gh pr view`) when applicable.

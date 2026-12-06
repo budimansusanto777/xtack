@@ -6,6 +6,7 @@ import path from "node:path";
 export const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
 const EXPIRY_BUFFER_MS = 60_000;
+const TOKEN_REQUEST_TIMEOUT_MS = 30_000;
 const PROJECT_ID_RE = /^[a-z][a-z0-9.:-]{3,62}[a-z0-9]$/;
 
 export function assertProjectId(projectId: string): string {
@@ -299,6 +300,7 @@ export function createGoogleTokenProvider(options?: {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: params.toString(),
+      signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
     });
     const text = await res.text();
     if (!res.ok) {

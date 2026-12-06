@@ -57,8 +57,20 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
 fi
 
 mkdir -p "$INSTALL_DIR"
-for item in plugin.json agents personas rules skills mcp README.md; do
-  ln -sfn "${REPO_DIR}/${item}" "${INSTALL_DIR}/${item}"
+if [[ "$(cd "$INSTALL_DIR" && pwd -P)" == "$(cd "$REPO_DIR" && pwd -P)" ]]; then
+  echo "Error: install directory resolves to the repository itself (${REPO_DIR}). Set XTACK_INSTALL_DIR elsewhere." >&2
+  exit 1
+fi
+# personas.local/ is gitignored in the repo; create it so the link resolves once overrides are added.
+mkdir -p "${REPO_DIR}/personas.local"
+for item in plugin.json agents personas personas.local rules skills mcp ui README.md; do
+  dst="${INSTALL_DIR}/${item}"
+  # ln -sfn into a real directory would nest the link inside it instead of replacing it.
+  if [[ -d "$dst" && ! -L "$dst" ]]; then
+    echo "Error: ${dst} is a real directory, not a symlink. Move or remove it, then rerun." >&2
+    exit 1
+  fi
+  ln -sfn "${REPO_DIR}/${item}" "$dst"
 done
 
 if [[ "$NON_INTERACTIVE" -eq 0 && -t 0 && -z "${GRAFANA_URL:-}" ]]; then
@@ -70,7 +82,8 @@ if [[ "$NON_INTERACTIVE" -eq 0 && -t 0 && -z "${GRAFANA_URL:-}" ]]; then
       read -r -p "GRAFANA_KEY_PATH: " GRAFANA_KEY_PATH
       read -r -p "GRAFANA_CA_PATH (optional): " GRAFANA_CA_PATH
     fi
-    read -r -p "GRAFANA_TOKEN (optional): " GRAFANA_TOKEN
+    read -rs -p "GRAFANA_TOKEN (optional, hidden): " GRAFANA_TOKEN
+    echo
     read -r -p "GRAFANA_ORG (optional default org name or ID): " GRAFANA_ORG
   fi
 fi
@@ -155,7 +168,9 @@ const config = {
   },
 };
 
-fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n");
+// Config may hold GRAFANA_TOKEN; mode only applies on create, so chmod existing files too.
+fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
+fs.chmodSync(configPath, 0o600);
 '
 
 echo "Installed xtack to: ${INSTALL_DIR}"

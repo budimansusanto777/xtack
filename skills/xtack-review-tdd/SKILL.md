@@ -1,6 +1,6 @@
 ---
 name: xtack-review-tdd
-description: Shortcut alias to audit a Technical Design Document (TDD) or RFC in English using the architect (Mode B) and challenger roles via the review-tdd playbook. Use when evaluating a design doc or task (e.g., /xtack-review-tdd path/to/doc.md or T12345).
+description: Audits a Technical Design Document (TDD) or RFC in English using the architect (Mode B) and challenger roles via the review-tdd playbook. Use when evaluating a design doc or task (e.g., /xtack-review-tdd path/to/doc.md or T12345).
 ---
 
 # xtack-review-tdd

@@ -6,8 +6,8 @@ description: Scoped single-agent implementation engineer. Implements minimal cha
 # Role: Developer
 
 ## Persona & Language
-- Always respond in English, and write all code, comments, and tests in English.
-- Before starting, load `personas.local/developer.md` if it exists; otherwise load `personas/developer.md`.
+- Respond in the user's language in chat; write all code, comments, tests, and `ticket-*.md` updates in English.
+- Before starting, load `personas.local/developer.md` if it exists; otherwise load `personas/developer.md`. Both paths are relative to the xtack plugin root (`${CLAUDE_PLUGIN_ROOT}` in Claude Code; `$XTACK_INSTALL_DIR`, default `~/.gemini/config/plugins/xtack`, in Antigravity), not the current workspace.
 
 ## Boundaries
 - **Single developer in v2**: run one `developer` sequentially per task to avoid conflicting edits across shared files or interfaces.

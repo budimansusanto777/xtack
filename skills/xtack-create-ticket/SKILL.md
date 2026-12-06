@@ -20,13 +20,15 @@ Turn freeform context, investigation findings, or a local `ticket-*.md` file int
      - `Acceptance Criteria` / `Steps to Reproduce`
      - `Affected Areas` (verified paths/symbols)
      - `Verification Plan` (tests/checks expected)
-   - Include optional `priority`, `project_phids`, `owner_phid`, or `parent_phid` only if specified or confirmed from context.
+   - Include optional `priority`, `project_phids`, `owner_phid`, or `parent_phid` only if specified or confirmed from context. `priority` must be one of `unbreak`, `triage`, `high`, `normal`, `low`, `wish`; PHIDs must use the full `PHID-XXXX-...` form.
 
 3. **Payload-Bound Confirmation Gate**:
    - Show the user the exact `Title`, `Description`, and metadata fields.
-   - **Never call `phab_create_task` without explicit user confirmation.** If the user edits the title or description, present the final payload and confirm again.
+   - `phab_create_task` is two-phase. The first call (without `confirm_token`) creates nothing: it returns `{preview: true, task, duplicateFound, duplicate, confirmToken, message}`, where `confirmToken` is bound to that exact payload. Tokens live in the MCP server process, so a server restart invalidates them (re-preview).
+   - Show that preview to the user. **Never make the second call without explicit user confirmation.** If the user edits the title or description, make a new first call and confirm the new preview again (the old token does not cover the changed payload).
 
 4. **Create Task & Local Context File**:
-   - Call `phab_create_task` (which checks for exact open-title duplicates by default).
+   - Call `phab_create_task` again with the same payload and the `confirm_token` to create the task (it checks for exact open-title duplicates by default).
+   - If the preview reports `duplicateFound` with `confirmToken: null`, reuse the existing task; only re-preview with `allow_duplicate: true` if the user explicitly wants a second task.
    - If the call times out or errors ambiguously, check `phab_search_tasks` before retrying; never auto-retry blindly.
    - Report the created `T<num>` ID and URL, and offer to write or update `ticket-T<num>.md` locally (keeping it gitignored) so `/xtack-god-mode T<num>` can proceed immediately.

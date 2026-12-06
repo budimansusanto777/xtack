@@ -1,6 +1,6 @@
 ---
 name: xtack-deslop
-description: Shortcut utility to strip AI-slop code comments (without changing executable code) and clean AI-shaped prose in engineering documents, PR comments, or ship drafts. Use when manually cleaning existing files or drafts (e.g., /xtack-deslop <path> or /xtack-deslop).
+description: Strips AI-slop code comments (without changing executable code) and cleans AI-shaped prose in engineering documents, PR comments, or ship drafts. Use when manually cleaning existing files or drafts (e.g., /xtack-deslop <path> or /xtack-deslop).
 ---
 
 # xtack-deslop

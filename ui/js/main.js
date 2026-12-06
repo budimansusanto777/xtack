@@ -1,0 +1,36 @@
+// @ts-check
+import { $, setResultBox } from "./util.js";
+import { initTabs, initTheme, loadStatus } from "./setup.js";
+import { loadRoles } from "./roles.js";
+import { loadTickets } from "./tickets.js";
+import { loadReviews } from "./reviews.js";
+import { loadCliModels, loadPresets } from "./presets.js";
+import { loadProjects } from "./projects.js";
+import { loadWorkspaceMemory } from "./memory.js";
+import { loadChatSessions } from "./chat.js";
+import { wireEvents } from "./events.js";
+
+async function boot() {
+  initTheme();
+  initTabs();
+  wireEvents();
+  try {
+    await Promise.all([
+      loadStatus(),
+      loadRoles(),
+      loadTickets(),
+      loadReviews(),
+      loadWorkspaceMemory(),
+      loadProjects(),
+    ]);
+  } catch (err) {
+    setResultBox($("grafana-test-result"), "err", err.message);
+  }
+  loadCliModels()
+    .then(() => Promise.all([loadPresets(), loadChatSessions()]))
+    .catch((err) => {
+      $("cli-catalog-summary").textContent = err.message;
+    });
+}
+
+boot();

@@ -1,6 +1,6 @@
 ---
 name: xtack-god-mode
-description: Front-door engineering orchestrator using the chief role and modular playbooks across both Phabricator (Txxxx, Dxxxx, arc diff) and non-Phabricator (direct prompt, Grafana, GitHub issues/PRs) workflows. Use as the default entry point for end-to-end delivery, bug fixing, refactoring, brainstorming, TDD review, or addressing PR comments.
+description: Orchestrates end-to-end engineering work as the front door, using the chief role and modular playbooks across Phabricator (Txxxx, Dxxxx, arc diff) and non-Phabricator (direct prompt, Grafana, GitHub issues/PRs) workflows. Use when you want one entry point for delivery, bug fixing, refactoring, brainstorming, TDD review, or addressing PR comments.
 ---
 
 # xtack-god-mode
@@ -14,7 +14,7 @@ Track `Current State` in `## Progress` inside `ticket-<id-or-slug>.md` (or `tick
 - `INTAKE`: request parsed, initial risk classified.
 - `CONTEXT_LOADING`: `ticket-*.md` created or loaded (`Txxxx`, GitHub `#N`, or prompt slug).
 - `INVESTIGATING`: root-cause diagnosis and reproduce-first evidence.
-- `PLANNING`: `architect` writes `## Implementation Plan` (skipped if trivial).
+- `PLANNING`: `architect` (read-only, cannot edit files) returns `## Implementation Plan` and `chief` saves it into `ticket-*.md` (skipped if trivial).
 - `IMPLEMENTING`: single `developer` implements scoped changes and tests.
 - `VERIFYING`: fresh-context `verifier` (plus `challenger` if High-Risk) runs checks.
 - `READY_TO_SHIP`: `verifier` returned `READY` and all acceptance criteria passed.

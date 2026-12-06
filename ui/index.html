@@ -47,6 +47,45 @@
           <button
             type="button"
             class="tab-btn"
+            id="tab-chat"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-chat"
+            tabindex="-1"
+            data-tab="chat"
+          >
+            <span class="nav-label">
+              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M2.5 3h11v7.5H6l-3.5 2.5V3z" />
+              </svg>
+              <span>Agent Chat</span>
+            </span>
+            <span id="nav-chat-badge" class="badge badge-neutral num">0</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            id="tab-presets"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-presets"
+            tabindex="-1"
+            data-tab="presets"
+          >
+            <span class="nav-label">
+              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
+                <circle cx="5.5" cy="4.5" r="1.4" fill="currentColor" />
+                <circle cx="10.5" cy="8" r="1.4" fill="currentColor" />
+                <circle cx="6.5" cy="11.5" r="1.4" fill="currentColor" />
+              </svg>
+              <span>AI Presets</span>
+            </span>
+            <span id="nav-presets-badge" class="badge badge-neutral num">0</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
             id="tab-reviews"
             role="tab"
             aria-selected="false"
@@ -268,6 +307,31 @@
             </div>
 
             <div class="drawer-stack">
+              <details class="drawer" id="projects-root-drawer" open>
+                <summary>
+                  <span>Projects Root Folder</span>
+                  <span id="projects-count-badge" class="badge badge-neutral num">0 projects</span>
+                </summary>
+                <div class="drawer-body">
+                  <p class="helper-text">
+                    Choose one root folder containing your project repositories. Saved locally to <code id="settings-file-path" class="mono">settings.local.json</code> and used by Agent Chat's Project picker.
+                  </p>
+                  <div class="root-picker-row">
+                    <code id="cfg-projects-root-display" class="mono root-path-display">Not set (using default workspace)</code>
+                    <div class="card-actions no-top-margin">
+                      <button type="button" class="btn btn-primary" id="btn-pick-projects-root">
+                        Choose Folder...
+                      </button>
+                      <button type="button" class="btn btn-secondary" id="btn-clear-projects-root" disabled>
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <p id="projects-discovered-preview" class="helper-text"></p>
+                  <div id="projects-save-result" class="result-box" aria-live="polite" hidden></div>
+                </div>
+              </details>
+
               <details class="drawer" id="grafana-config-drawer">
                 <summary>
                   <span>Grafana Local Configuration</span>
@@ -417,11 +481,16 @@
                         <a id="review-uri-link" class="btn btn-secondary btn-sm" href="#" target="_blank" rel="noreferrer" hidden>
                           Open in Phabricator
                         </a>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-address-review">
+                          Address Comments
+                        </button>
                         <button type="button" class="btn btn-secondary btn-sm" id="btn-delete-review">
                           Delete
                         </button>
                       </div>
                     </div>
+
+                    <div id="review-rereview-notice" class="result-box" aria-live="polite" hidden></div>
 
                     <div id="review-delete-confirm" class="confirm-bar in-panel" hidden>
                       <span id="review-delete-summary">Delete this local review file?</span>
@@ -645,6 +714,43 @@
                 </div>
               </article>
             </div>
+
+            <article class="panel memory-card" id="workspace-memory-panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Workspace Memory (MEMORY.md)</h3>
+                  <p id="memory-meta" class="helper-text">
+                    Scoped per workspace inside plugin storage. Concurrent sessions write isolated notes to prevent overwrites.
+                  </p>
+                </div>
+                <div class="card-actions no-top-margin">
+                  <span id="memory-entries-badge" class="badge badge-neutral num">0 pending notes</span>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-reload-memory">
+                    Reload
+                  </button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-compact-memory">
+                    Compact Notes
+                  </button>
+                </div>
+              </div>
+              <div class="pad-box">
+                <p id="memory-entries-preview" class="helper-text memory-entries-preview"></p>
+                <div class="field">
+                  <label for="memory-editor">MEMORY.md</label>
+                  <textarea
+                    id="memory-editor"
+                    rows="10"
+                    spellcheck="false"
+                  ></textarea>
+                </div>
+                <div class="card-actions">
+                  <button type="button" class="btn btn-primary" id="btn-save-memory">
+                    Save MEMORY.md
+                  </button>
+                </div>
+                <div id="memory-save-result" class="result-box" aria-live="polite" hidden></div>
+              </div>
+            </article>
           </section>
 
           <section
@@ -732,10 +838,322 @@
               </div>
             </div>
           </section>
+
+          <section
+            id="panel-chat"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-chat"
+            hidden
+          >
+            <div class="page-head">
+              <div>
+                <h2>Agent Chat</h2>
+                <p class="helper-text">
+                  Runs through Chief (/xtack-god-mode) automatically. Pick a project and preset below, then describe what you need.
+                </p>
+              </div>
+              <div class="head-actions">
+                <button type="button" class="btn btn-secondary" id="btn-prune-chats">
+                  Clean Outdated
+                </button>
+                <button type="button" class="btn btn-primary" id="btn-new-chat">
+                  New Session
+                </button>
+              </div>
+            </div>
+
+            <div id="chat-prune-bar" class="confirm-bar chat-prune-bar" hidden>
+              <div class="prune-controls">
+                <label for="chat-prune-rule" class="prune-label">Delete</label>
+                <select id="chat-prune-rule" class="prune-select">
+                  <option value="older_14">Older than 14 days</option>
+                  <option value="older_7">Older than 7 days</option>
+                  <option value="older_30">Older than 30 days</option>
+                  <option value="empty">Empty drafts (0 turns)</option>
+                </select>
+                <span id="chat-prune-preview" class="prune-preview-text">Checking matching sessions...</span>
+              </div>
+              <div class="card-actions no-top-margin">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-confirm-prune-chats">
+                  Delete Matching
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-prune-chats">
+                  Cancel
+                </button>
+              </div>
+            </div>
+
+            <div class="roles-layout">
+              <aside class="panel rail-panel" aria-label="Chat sessions">
+                <div class="panel-head">
+                  <h3>Sessions</h3>
+                </div>
+                <div id="chat-sessions-list" class="roles-list" role="listbox" aria-label="Select a chat session">
+                  <p class="state-msg pad-msg">Loading sessions...</p>
+                </div>
+              </aside>
+
+              <div class="stack-col roles-detail">
+                <div id="chat-banner" class="result-box" aria-live="polite" hidden></div>
+
+                <article id="chat-empty-panel" class="panel pad-box">
+                  <h3>Start an Agent Chat Session</h3>
+                  <p class="state-msg">
+                    Create a session and choose any saved AI preset (Antigravity, Claude, or custom role routing) directly inside the composer.
+                  </p>
+                  <div class="card-actions">
+                    <button type="button" class="btn btn-primary" id="btn-empty-new-chat">
+                      Start New Chat
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-empty-edit-presets">
+                      Configure AI Presets
+                    </button>
+                  </div>
+                </article>
+
+                <div id="chat-detail" class="panel chat-panel" hidden>
+                  <div class="panel-head">
+                    <div>
+                      <h3 id="chat-title">New Chat</h3>
+                      <p id="chat-meta" class="helper-text"></p>
+                      <p id="chat-usage-total" class="helper-text mono"></p>
+                    </div>
+                    <div class="badge-group">
+                      <span id="chat-engine-badge" class="badge badge-neutral">AGY</span>
+                      <span id="chat-model-badge" class="badge badge-neutral mono">-</span>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-rename-chat">
+                        Rename
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-save-chat-summary">
+                        Save Summary
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-memory">
+                        Memory
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-delete-chat">
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+
+                  <div id="chat-summary-panel" class="confirm-bar in-panel" hidden>
+                    <div class="field grow">
+                      <label for="chat-summary-text" class="sr-only">Chat summary</label>
+                      <textarea
+                        id="chat-summary-text"
+                        rows="4"
+                        maxlength="1000"
+                        placeholder="Edit the summary before saving..."
+                      ></textarea>
+                    </div>
+                    <div class="card-actions no-top-margin">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-summary-save-memory">
+                        Save to Memory
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-summary-save-ticket" hidden>
+                        Save to Ticket
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-summary-cancel">
+                        Cancel
+                      </button>
+                    </div>
+                    <div id="chat-summary-result" class="result-box in-chat" aria-live="polite" hidden></div>
+                  </div>
+
+                  <form id="chat-rename-bar" class="confirm-bar in-panel" hidden>
+                    <div class="field grow">
+                      <label for="chat-rename-input" class="sr-only">Session title</label>
+                      <input
+                        id="chat-rename-input"
+                        type="text"
+                        maxlength="120"
+                        placeholder="Enter session title..."
+                      />
+                    </div>
+                    <div class="card-actions no-top-margin">
+                      <button type="submit" class="btn btn-primary btn-sm">
+                        Save Title
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-rename-chat">
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+
+                  <div id="chat-messages" class="chat-stream"></div>
+
+                  <form id="chat-composer" class="chat-composer">
+                    <div id="chat-attachments-tray" class="chat-attachments-tray" hidden></div>
+
+                    <div class="field">
+                      <label for="chat-prompt" class="sr-only">Message prompt</label>
+                      <textarea
+                        id="chat-prompt"
+                        rows="3"
+                        placeholder="Describe your task, paste screenshot (Cmd+V), drop files, or reference T12345 / D12345 / #123..."
+                      ></textarea>
+                    </div>
+
+                    <div class="chat-composer-bar">
+                      <div class="chat-picker-group">
+                        <div class="field inline-select-field">
+                          <label for="chat-project-select">Project</label>
+                          <select id="chat-project-select"></select>
+                        </div>
+                        <div class="field inline-select-field">
+                          <label for="chat-preset-select">Preset</label>
+                          <select id="chat-preset-select"></select>
+                        </div>
+                        <div class="field inline-select-field">
+                          <label for="chat-mode-select">Mode</label>
+                          <select id="chat-mode-select">
+                            <option value="auto">Auto</option>
+                            <option value="accept-edits">Accept Edits</option>
+                            <option value="manual">Ask (Manual)</option>
+                            <option value="plan">Read-only (Plan)</option>
+                          </select>
+                        </div>
+                        <button type="button" class="btn btn-secondary btn-sm align-end" id="btn-goto-presets">
+                          Edit Presets
+                        </button>
+                      </div>
+                      <div class="card-actions no-top-margin">
+                        <input type="file" id="chat-file-input" multiple hidden />
+                        <button type="button" class="btn btn-secondary" id="btn-attach-chat" title="Attach images or files (or paste/drop)">
+                          Attach
+                        </button>
+                        <button type="button" class="btn btn-secondary" id="btn-stop-chat" hidden>
+                          Stop
+                        </button>
+                        <button type="submit" class="btn btn-primary" id="btn-send-chat">
+                          Send
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+
+                  <div id="chat-turn-result" class="result-box in-chat" aria-live="polite" hidden></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section
+            id="panel-presets"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-presets"
+            hidden
+          >
+            <div class="page-head">
+              <div>
+                <h2>AI Presets &amp; Role Routing</h2>
+                <p class="helper-text">
+                  Sync live models from your local agy CLI or Claude aliases, configure per-role model presets, and pick them in Agent Chat.
+                </p>
+              </div>
+              <div class="head-actions">
+                <button type="button" class="btn btn-secondary" id="btn-refresh-cli-models">
+                  Sync Models (agy models)
+                </button>
+                <button type="button" class="btn btn-primary" id="btn-new-preset">
+                  New Preset
+                </button>
+              </div>
+            </div>
+
+            <div class="panel pad-box cli-catalog-bar">
+              <div class="overview-head">
+                <div>
+                  <h3>Synced Local AI Runtimes</h3>
+                  <p id="cli-catalog-summary" class="helper-text">Checking local agy and claude CLIs...</p>
+                </div>
+                <div class="badge-group">
+                  <span id="cli-agy-badge" class="badge badge-neutral">agy: checking</span>
+                  <span id="cli-claude-badge" class="badge badge-neutral">claude: checking</span>
+                </div>
+              </div>
+              <details class="drawer inner-drawer catalog-drawer" id="cli-models-drawer">
+                <summary>
+                  <span>View Discovered Models</span>
+                  <span id="cli-models-count" class="badge badge-neutral num">0 models</span>
+                </summary>
+                <div class="drawer-body">
+                  <pre id="cli-models-preview" class="code-block">Loading...</pre>
+                </div>
+              </details>
+            </div>
+
+            <div class="roles-layout">
+              <aside class="panel rail-panel" aria-label="Saved AI presets">
+                <div class="panel-head">
+                  <h3>Saved Presets</h3>
+                </div>
+                <div id="presets-list" class="roles-list" role="listbox" aria-label="Select a preset">
+                  <p class="state-msg pad-msg">Loading presets...</p>
+                </div>
+              </aside>
+
+              <div class="panel" id="preset-detail">
+                <div class="panel-head">
+                  <div>
+                    <h3 id="preset-editor-title">Select a preset</h3>
+                    <p id="preset-editor-sub" class="helper-text">Saved locally to presets.local.json inside your plugin directory.</p>
+                  </div>
+                  <div class="badge-group">
+                    <span id="preset-engine-badge" class="badge badge-neutral">AGY</span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-delete-preset">
+                      Delete
+                    </button>
+                  </div>
+                </div>
+
+                <div class="pad-box border-bottom">
+                  <div class="form-grid">
+                    <div class="field">
+                      <label for="preset-name">Preset Name</label>
+                      <input id="preset-name" type="text" placeholder="e.g. Antigravity Balanced" />
+                    </div>
+                    <div class="field">
+                      <label for="preset-engine">Runtime CLI Engine</label>
+                      <select id="preset-engine">
+                        <option value="agy">Antigravity CLI (agy)</option>
+                        <option value="claude">Claude Code CLI (claude)</option>
+                      </select>
+                    </div>
+                    <div class="field form-span-2">
+                      <label for="preset-desc">Description</label>
+                      <input id="preset-desc" type="text" placeholder="Optional note explaining when to pick this preset" />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="panel-head clean-subhead">
+                  <h3>Per-Role Model Routing (8 Roles)</h3>
+                  <span class="helper-text">Pick a synced model or enter a custom model ID</span>
+                </div>
+
+                <div id="preset-role-rows" class="preset-role-table"></div>
+
+                <div class="pad-box">
+                  <div class="card-actions no-top-margin">
+                    <button type="button" class="btn btn-primary" id="btn-save-preset">
+                      Save Preset
+                    </button>
+                    <button type="button" class="btn btn-secondary" id="btn-use-preset-chat">
+                      Use in Agent Chat
+                    </button>
+                  </div>
+                  <div id="preset-save-result" class="result-box" aria-live="polite" hidden></div>
+                </div>
+              </div>
+            </div>
+          </section>
         </main>
       </div>
     </div>
 
-    <script type="module" src="/app.js"></script>
+    <script type="module" src="/js/main.js"></script>
   </body>
 </html>

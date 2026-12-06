@@ -19,14 +19,16 @@ It combines:
 4. **`/xtack-review-pr`**: peer-review someone else's Phabricator Differential (`Dxxxx`) or GitHub PR (`#123`, `owner/repo#123`, URL), scaled automatically by diff complexity/risk and saved locally for Workbench UI draft or publish posting.
 5. **`/xtack-verify`**: fresh-context audit of your local git diff against `ticket-*.md` (Phabricator or GitHub branch), with automatic adversarial `challenger` pairing on High-Risk diffs or `--deep`.
 6. **`/xtack-ship`**: final `verifier` gate, English PR/Diff description draft, explicit confirmation, and `arc diff` or `gh pr create`.
-7. **`/xtack-create-ticket`**: turn prompt context, `/xtack-investigate` findings, or `ticket-*.md` into a Phabricator Maniphest task (`phab_create_task`) after explicit confirmation.
+7. **`/xtack-create-ticket`**: turn prompt context, `/xtack-investigate` findings, or `ticket-*.md` into a Phabricator Maniphest task via two-phase `phab_create_task` (preview + `confirm_token`, then create) after explicit confirmation.
 8. **Shortcut Utilities**: `/xtack-review-tdd <path|Txxxx>` (`architect` + `challenger` TDD/RFC audit) and `/xtack-deslop [path]` (strip AI-slop comments without changing code, and clean prose).
 
 Runtime rules in `rules/AGENTS.md` enforce plain English writing, comment hygiene, single-writer state tracking in gitignored `ticket-*.md` / `ticket_*.md`, BigQuery scan cost confirmation, and payload-bound confirmation gates before external writes (`phab_create_task`, `arc diff`, `gh pr create`, `git push`).
 
 ## Roles & Swappable Personas
 
-Each role in `agents/<role>.md` has a strict, non-overlapping scope. Communication style lives separately in `personas/<role>.md` (`Voice` = perspective/archetype, `Style` = delivery format, `Priority` = decision tiebreaker), and can be customized locally without modifying tracked files by adding `personas.local/<role>.md` (gitignored).
+Each role in `agents/<role>.md` has a strict, non-overlapping scope. Communication style lives separately in `personas/<role>.md` (`Voice` = perspective/archetype, `Style` = delivery format, `Priority` = decision tiebreaker), and can be customized locally without modifying tracked files by adding `personas.local/<role>.md` (gitignored). Persona paths are relative to the xtack plugin root (`${CLAUDE_PLUGIN_ROOT}` in Claude Code; `$XTACK_INSTALL_DIR`, default `~/.gemini/config/plugins/xtack`, in Antigravity), not the workspace you are editing.
+
+In Claude Code, the read-only roles (`investigator`, `architect`, `challenger`, `reviewer`) declare `disallowedTools: Edit, Write, NotebookEdit` in their frontmatter so the boundary is enforced, not only described. `explorer` keeps write access because it writes `ticket-*.md`.
 
 | Role | Scope | Access |
 | :--- | :--- | :--- |
@@ -51,7 +53,7 @@ Each role in `agents/<role>.md` has a strict, non-overlapping scope. Communicati
 | `/xtack-verify` | Fresh-context verification of your own `git diff` (Phabricator or GitHub) with 3-round bounded loop | `/xtack-verify [--deep]` (e.g. `/xtack-verify --deep`) |
 | `/xtack-ship` | Final verification gate + drafted description + confirmed `arc diff` or `gh pr create` | `/xtack-ship` |
 | `/xtack-create-ticket` | Draft and confirm a Phabricator Maniphest task (`phab_create_task`) from prompt, investigation, or `ticket-*.md` | `/xtack-create-ticket <context \| ticket-*.md>` (e.g. `/xtack-create-ticket ticket-webhook-timeout.md`) |
-| `/xtack-deslop` | Strip AI-slop code comments (without changing logic) and clean engineering prose | `/xtack-deslop [path]` (e.g. `/xtack-deslop ui/app.js`) |
+| `/xtack-deslop` | Strip AI-slop code comments (without changing logic) and clean engineering prose | `/xtack-deslop [path]` (e.g. `/xtack-deslop ui/js/chat.js`) |
 
 ## Installation & Setup
 
@@ -81,9 +83,11 @@ cd ../gcp && npm install && npm run build
 1. `PHABRICATOR_URL` + `PHABRICATOR_TOKEN` environment variables.
 2. `~/.arcrc` (created by `arc install-certificate`). If multiple hosts exist in `~/.arcrc`, set `PHABRICATOR_URL` to select the target instance.
 
+The Phabricator URL must use `https://`. `http://` URLs and scheme-less `~/.arcrc` hosts are rejected.
+
 If Phabricator sits behind mTLS, `xtack-phabricator` loads `https.user-cert` and `https.user-key` from `~/.arcrc` (or `PHABRICATOR_CERT_PATH` / `PHABRICATOR_KEY_PATH` / `PHABRICATOR_CA_PATH`) and reloads rotated certs on disk automatically.
 
-Tools exposed: `phab_get_task`, `phab_search_tasks`, `phab_get_diff` (read-only), and `phab_create_task` (confirmation-gated task creation via `maniphest.edit` with duplicate detection).
+Tools exposed: `phab_get_task`, `phab_search_tasks`, `phab_get_diff` (read-only), and `phab_create_task` (two-phase). The first call (no `confirm_token`) never writes: it returns `{preview, task, duplicateFound, duplicate, confirmToken, message}`. If an open task with the same title exists and `allow_duplicate` is false, `confirmToken` is `null`. A second call with the identical payload plus `confirm_token` creates the task via `maniphest.edit`. Tokens are held per MCP server process, so a restart invalidates them. Changing the payload requires a new preview and token.
 
 #### GitHub Integration (Optional, via `gh` CLI)
 
@@ -102,7 +106,7 @@ If you use GitHub PRs or issues, install `gh` and authenticate once (`gh auth lo
 
 When `GRAFANA_CERT_PATH` or `GRAFANA_KEY_PATH` changes on disk (for example after rotating short-lived 12-hour certs), `xtack-grafana` detects the `mtime` update, destroys the previous TLS agent, and reloads the new certificate automatically without restarting the MCP server.
 
-Tools exposed (strictly read-only): `grafana_list_orgs`, `grafana_search_dashboards`, `grafana_get_dashboard`, `grafana_list_alerts`, `grafana_list_datasources`, `grafana_query_prometheus`, `grafana_query_loki`.
+Tools exposed (strictly read-only): `grafana_list_orgs`, `grafana_search_dashboards`, `grafana_get_dashboard`, `grafana_list_alerts`, `grafana_list_datasources`, `grafana_query_prometheus`, `grafana_query_loki`. An explicit `datasource_id` must point to a datasource of the matching type (Prometheus for `grafana_query_prometheus`, Loki for `grafana_query_loki`).
 
 #### GCP & BigQuery Authentication (ADC)
 
@@ -130,7 +134,7 @@ Run the installer from the repository root:
 ./scripts/install-antigravity.sh
 ```
 
-By default this builds all 3 MCP packages (`phabricator`, `grafana`, `gcp`), symlinks `plugin.json`, `agents`, `personas`, `rules`, `skills`, `mcp`, and `README.md` into `~/.gemini/config/plugins/xtack/` (override target with `XTACK_INSTALL_DIR`), and writes `~/.gemini/config/plugins/xtack/mcp_config.json` with your exact Node binary path while preserving any existing Grafana or GCP env settings.
+By default this builds all 3 MCP packages (`phabricator`, `grafana`, `gcp`), symlinks `plugin.json`, `agents`, `personas`, `personas.local`, `rules`, `skills`, `mcp`, `ui`, and `README.md` into `~/.gemini/config/plugins/xtack/` (override target with `XTACK_INSTALL_DIR`), and writes `~/.gemini/config/plugins/xtack/mcp_config.json` with your exact Node binary path (file mode `0600`, since it can hold `GRAFANA_TOKEN`) while preserving any existing Grafana or GCP env settings. The installer refuses to run if the target resolves to the repository itself, or if a target item already exists as a real directory instead of a symlink. The interactive `GRAFANA_TOKEN` prompt does not echo input.
 
 Useful flags:
 - `--skip-build`: re-sync plugin symlinks and `mcp_config.json` without running `npm run build`
@@ -151,7 +155,8 @@ You can also trigger build/sync from the **Local Workbench UI** (`Setup & Health
 
 ```bash
 mkdir -p ~/.gemini/config/plugins/xtack
-for item in plugin.json agents personas rules skills mcp README.md; do
+mkdir -p /absolute/path/to/xtack/personas.local
+for item in plugin.json agents personas personas.local rules skills mcp ui README.md; do
   ln -sfn "/absolute/path/to/xtack/$item" ~/.gemini/config/plugins/xtack/"$item"
 done
 ```
@@ -195,7 +200,7 @@ export GRAFANA_KEY_PATH="/absolute/path/to/client.key"
 # export GOOGLE_CLOUD_PROJECT="my-gcp-project"
 ```
 
-Then install via Claude Code's `/plugin` marketplace (the first MCP startup installs dependencies and builds `dist/` automatically if missing):
+Then install via Claude Code's `/plugin` marketplace. `scripts/run-mcp.sh` installs dependencies and builds `dist/` automatically when it is missing or older than any file under `src/`, and it requires Node.js 24+ (it falls back to the highest installed `~/.nvm` version when `node` in `PATH` is older):
 
 ```text
 /plugin marketplace add budimansusanto777/xtack
@@ -208,6 +213,8 @@ Or run directly from a local clone without installing:
 claude --plugin-dir /absolute/path/to/xtack
 ```
 
+The plugin ships a `SessionStart` hook (`hooks/hooks.json`) that prints `rules/AGENTS.md`, so the xtack runtime rules load into every Claude Code session.
+
 ### 3. Local Workbench UI
 
 Launch the local web workbench (zero extra dependencies, runs on `http://127.0.0.1:4317`):
@@ -218,11 +225,58 @@ Launch the local web workbench (zero extra dependencies, runs on `http://127.0.0
 
 Set `XTACK_UI_PORT` to use a different port (`XTACK_UI_PORT=4500 ./scripts/ui.sh`).
 
-What the 4 Workbench views provide:
+What the Workbench views provide:
 - **Setup & Health**: live status for Grafana mTLS + cert expiry, Phabricator `~/.arcrc`, GitHub CLI (`gh auth status`), GCP ADC credentials, and Antigravity plugin links/builds/`mcp_config.json`, plus live connection tests (`Test Grafana`, `Test Phabricator`, `Test GitHub`, `Test GCP`), 1-click plugin sync, local Grafana config editor, and Claude Code shell exports.
 - **PR Reviews**: review saved findings from `/xtack-review-pr` (Phabricator `Dxxxx` or GitHub PR), filter by severity, edit coordinates or comments, delete finished local review JSON files, save drafts privately, or publish publicly.
 - **Workspace**: clickable `/xtack-*` skill commands with descriptions, syntax, and examples, local gitignored `ticket-*.md` / `ticket_*.md` file viewer, and Grafana Multi-Org alerts/dashboard inspector.
 - **Roles & Personas**: view read-only `agents/<role>.md` contracts and manage gitignored `personas.local/<role>.md` overrides.
+- **Agent Chat**: run `/xtack-god-mode` turns through the `agy` (Antigravity) or `claude` CLI from the browser, with streamed output, tool activity, file attachments, and a permission bridge (see below).
+- **AI Presets & Role Routing**: pick or edit the model used for each role per engine.
+
+All Workbench state lives under the install directory (`$XTACK_INSTALL_DIR`, default `~/.gemini/config/plugins/xtack`), never in your repositories:
+
+| Path | Contents |
+| :--- | :--- |
+| `settings.local.json` | Workbench settings, including `projectsRootPath` |
+| `presets.local.json` | Your custom AI presets |
+| `chat-sessions/<id>.json` | Agent Chat session history |
+| `chat-attachments/<session-id>/` | Uploaded chat attachments |
+| `memory/<workspace-key>/` | Workspace memory (`MEMORY.md`, `entries/`, `workspace.json`) |
+| `reviews/<reviewKey>.json` | Saved `/xtack-review-pr` findings |
+
+#### Agent Chat
+
+Each turn always enters through `chief` (`/xtack-god-mode`), which routes to specialist roles. Choose a workspace folder, a preset, and a mode (`plan`, `accept-edits`, `auto`, `manual`). The `agy` engine always runs in `auto` because its print mode has no interactive permission hook. A session resumes the same CLI conversation until you change its preset or workspace, which starts a fresh context.
+
+- **Attachments**: uploaded files are stored under `chat-attachments/<session-id>/` with sanitized names. The directory is passed to the CLI with `--add-dir`, and the prompt lists the attached paths so the agent can read them.
+- **Permission bridge**: with the `claude` engine in any mode other than `auto`, the Workbench runs `claude --permission-prompt-tool stdio`. Each tool permission request appears in the chat, and your Allow or Deny answer is written back to the CLI. Nothing is approved automatically.
+
+#### Presets (`presets.local.json`)
+
+A preset maps each of the 8 roles to a model for one engine (`agy` or `claude`). Built-in presets cannot be changed; custom presets are saved to `presets.local.json` in the install directory. Roles without a model fall back to the preset's `chief` model. For `claude` presets, Agent Chat passes the role models to `claude --agents` and tells `chief` to pass the matching `model` when it delegates.
+
+#### Workspace Memory (`MEMORY.md`)
+
+Each workspace folder gets its own memory directory, `memory/<workspace-key>/`, under the install directory. It holds a shared `MEMORY.md` (sections: decisions, in-flight, recaps) and per-session notes in `entries/<session-id>.md`. Shared writes go through a lock, so parallel sessions never overwrite each other. Agent Chat adds the current memory to the first prompt of a session as read-only context, and saves a session note after each successful turn. The **Workspace** view shows, edits, and compacts `MEMORY.md`.
+
+Agents and scripts use the CLI (paths relative to the plugin root):
+
+```bash
+node ui/memory.mjs show --workspace /path/to/repo
+node ui/memory.mjs note --workspace /path/to/repo --session <id> --title "Short title" --text "What changed and why"
+node ui/memory.mjs append --workspace /path/to/repo --section decisions --text "One-line decision"
+node ui/memory.mjs compact --workspace /path/to/repo
+```
+
+`--section` accepts `decisions`, `in-flight`, or `recaps`. `--workspace` defaults to the current directory. The CLI honors `XTACK_INSTALL_DIR`.
+
+#### Projects Root
+
+Set one projects root folder in the Workbench (saved as `projectsRootPath` in `settings.local.json`, or provided through `XTACK_PROJECTS_ROOT`). The Workbench scans it to list workspaces for Agent Chat and the ticket viewer. On macOS you can pick the folder with a native dialog.
+
+#### Local API Security
+
+The Workbench binds to `127.0.0.1` and only accepts requests whose `Host` header is a localhost name. Every non-GET `/api/*` call must send the header `X-Xtack-Csrf: 1`, so other websites open in your browser cannot drive the API. Scripts calling the API directly must add that header.
 
 ## Running Tests
 
@@ -231,4 +285,5 @@ cd mcp/phabricator && npm run build && npm test
 cd ../grafana && npm run build && npm test
 cd ../gcp && npm run build && npm test
 cd ../.. && node --test ui/test/server.test.mjs
+node mcp/gcp/node_modules/typescript/bin/tsc -p ui/jsconfig.json  # UI type check (JSDoc + @ts-check, no deps)
 ```

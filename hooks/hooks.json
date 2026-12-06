@@ -1,0 +1,15 @@
+{
+  "description": "Loads xtack runtime rules (rules/AGENTS.md) into every Claude Code session.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cat \"${CLAUDE_PLUGIN_ROOT}/rules/AGENTS.md\""
+          }
+        ]
+      }
+    ]
+  }
+}

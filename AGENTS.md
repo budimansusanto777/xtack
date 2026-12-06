@@ -30,7 +30,7 @@ Role contracts (`agents/<role>.md`) define **what** a role does, its allowed too
 
 - Default personas live in `personas/<role>.md`.
 - Personal overrides go in `personas.local/<role>.md` (gitignored).
-- Before acting in a role, always check `personas.local/<role>.md` first and fall back to `personas/<role>.md`.
+- Before acting in a role, always check `personas.local/<role>.md` first and fall back to `personas/<role>.md`. Both paths are relative to the xtack plugin root (`${CLAUDE_PLUGIN_ROOT}` in Claude Code; `$XTACK_INSTALL_DIR`, default `~/.gemini/config/plugins/xtack`, in Antigravity).
 
 ## Repository Layout
 
@@ -45,6 +45,7 @@ xtack/
 │   └── plugin.json           # Claude Code plugin manifest
 ├── .mcp.json                 # Claude Code MCP config
 ├── rules/AGENTS.md           # Always-on runtime plugin rules
+├── hooks/hooks.json          # Claude Code SessionStart hook that loads rules/AGENTS.md
 ├── agents/                   # 8 shared role contracts
 ├── personas/                 # 8 swappable default personas
 ├── skills/                   # 9 shared /xtack-* workflow skills + /xtack-god-mode playbooks/
@@ -52,7 +53,9 @@ xtack/
 │   ├── install-antigravity.sh # Symlink + local mcp_config.json installer for Antigravity
 │   ├── run-mcp.sh            # Auto-building MCP stdio launcher for Claude Code
 │   └── ui.sh                 # Launcher for the local workbench Web UI
-├── ui/                       # Local Node 24 Web UI (Setup, Roles/Personas, Tickets, PR Reviews)
+├── ui/                       # Local Node 24 Web UI (Setup, Agent Chat, Presets, Roles/Personas, Workspace, PR Reviews)
+│                             #   server.mjs = HTTP entry, routes/ = API route groups, lib/ = shared server helpers,
+│                             #   js/ = browser ES modules, chat.mjs = CLI chat bridge, memory.mjs = workspace memory store + CLI
 └── mcp/
     ├── phabricator/          # Lean TypeScript Phabricator MCP (read tools + confirmation-gated phab_create_task)
     ├── grafana/              # Lean read-only TypeScript Grafana MCP server (auto-reloading mTLS)
@@ -62,8 +65,9 @@ xtack/
 ## Adding Components
 
 - **New skill**: add `skills/xtack-<name>/SKILL.md` with third-person `name` and `description` frontmatter.
-- **New role**: add `agents/<role>.md` and `personas/<role>.md`, ensure zero overlap with existing roles, and document it in `AGENTS.md` and `README.md`.
-- **New MCP tool**: keep Grafana and GCP/BigQuery strictly read-only, and keep Phabricator read-only except confirmation-gated write tools (`phab_create_task`); validate inputs with `zod`, never leak tokens, and add unit tests in `test/`.
+- **New role**: add `agents/<role>.md` and `personas/<role>.md`, ensure zero overlap with existing roles, and document it in `AGENTS.md` and `README.md`. Read-only roles must declare `disallowedTools: Edit, Write, NotebookEdit` in frontmatter so Claude Code enforces the boundary.
+- **New hook**: add it to `hooks/hooks.json` (auto-loaded by Claude Code from the plugin root) and reference plugin files through `${CLAUDE_PLUGIN_ROOT}`.
+- **New MCP tool**: keep Grafana and GCP/BigQuery strictly read-only, and keep Phabricator read-only except confirmation-gated write tools (`phab_create_task`, two-phase: preview + `confirm_token`, then create); validate inputs with `zod`, never leak tokens, and add unit tests in `test/`.
 
 ## Verification
 
@@ -74,4 +78,5 @@ cd mcp/phabricator && npm run build && npm test
 cd ../grafana && npm run build && npm test
 cd ../gcp && npm run build && npm test
 cd ../.. && node --test ui/test/server.test.mjs
+node mcp/gcp/node_modules/typescript/bin/tsc -p ui/jsconfig.json  # UI type check (JSDoc + @ts-check, no deps)
 ```

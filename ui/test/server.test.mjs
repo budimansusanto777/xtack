@@ -1,22 +1,40 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  normalizeCliStreamLine,
+  parseAgyModels,
+} from "../chat.mjs";
+import {
+  createMemoryStore,
+  workspaceMemoryKey,
+} from "../memory.mjs";
 import {
   createAppHandler,
   inspectCert,
   parseGhAuthStatus,
 } from "../server.mjs";
+import { parseTicketSummary } from "../routes/tickets.mjs";
+import {
+  classifyFindingsAgainstDiff,
+  parseUnifiedDiffRanges,
+} from "../routes/reviews.mjs";
+import { findEditedSinceDraft } from "../js/reviews.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_REPO_DIR = path.resolve(__dirname, "../..");
 const REAL_UI_DIR = path.resolve(__dirname, "..");
 
-async function invoke(handler, method, urlPath, body) {
+// Headers a same-origin browser request from the Workbench UI carries.
+const LOCAL_HEADERS = { host: "127.0.0.1:4317", "x-xtack-csrf": "1" };
+
+async function invoke(handler, method, urlPath, body, reqHeaders = LOCAL_HEADERS) {
   const payload =
     body === undefined
       ? []
@@ -24,23 +42,32 @@ async function invoke(handler, method, urlPath, body) {
   const req = Readable.from(payload);
   req.method = method;
   req.url = urlPath;
-  req.headers = {};
+  req.headers = reqHeaders;
 
   let statusCode = 200;
   let headers = {};
   const chunks = [];
 
   await new Promise((resolve) => {
-    const res = {
+    const emitter = new EventEmitter();
+    const res = Object.assign(emitter, {
+      writableEnded: false,
+      writableFinished: false,
       writeHead(status, hdrs = {}) {
         statusCode = status;
         headers = hdrs;
       },
+      write(data) {
+        if (data) chunks.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
+        return true;
+      },
       end(data) {
         if (data) chunks.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
+        res.writableEnded = true;
+        res.writableFinished = true;
         resolve();
       },
-    };
+    });
     Promise.resolve(handler(req, res)).catch((err) => {
       statusCode = 500;
       chunks.push(Buffer.from(JSON.stringify({ error: err.message })));
@@ -159,9 +186,25 @@ test("static UI assets return 200 with expected content types", async () => {
     assert.equal(css.status, 200);
     assert.match(css.headers["Content-Type"], /text\/css/);
 
-    const js = await invoke(handler, "GET", "/app.js");
-    assert.equal(js.status, 200);
-    assert.match(js.headers["Content-Type"], /javascript/);
+    // Every module referenced by index.html or another module is served as JS.
+    assert.match(html.text, /<script type="module" src="\/js\/main\.js"><\/script>/);
+    const seen = new Set();
+    const queue = ["main.js"];
+    while (queue.length) {
+      const name = queue.shift();
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const js = await invoke(handler, "GET", `/js/${name}`);
+      assert.equal(js.status, 200, name);
+      assert.match(js.headers["Content-Type"], /^text\/javascript/);
+      for (const m of js.text.matchAll(/from "\.\/([a-z0-9-]+\.js)"/g)) queue.push(m[1]);
+    }
+    assert.ok(seen.size > 5);
+
+    for (const bad of ["/js/../server.mjs", "/js/..%2Fserver.mjs", "/js/%2e%2e/server.mjs", "/js/sub/x.js", "/js/missing.js", "/app.js"]) {
+      const res = await invoke(handler, "GET", bad);
+      assert.equal(res.status, 404, bad);
+    }
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
@@ -238,6 +281,84 @@ test("POST /api/config/grafana validates inputs and preserves sibling servers", 
       "https://grafana.example.com"
     );
     assert.equal(diskCfg.mcpServers["xtack-grafana"].env.GRAFANA_ORG, "org-b");
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("request guard rejects foreign Host, cross-site Origin, and POSTs without CSRF header", async () => {
+  const fx = setupFixture();
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+    });
+    const rebound = await invoke(handler, "GET", "/api/status", undefined, {
+      host: "evil.example:4317",
+    });
+    assert.equal(rebound.status, 403);
+    const noHost = await invoke(handler, "GET", "/api/status", undefined, {});
+    assert.equal(noHost.status, 403);
+
+    const noCsrf = await invoke(handler, "POST", "/api/chat/sessions", {}, {
+      host: "localhost:4317",
+      "content-type": "application/json",
+    });
+    assert.equal(noCsrf.status, 403);
+    const badOrigin = await invoke(handler, "POST", "/api/chat/sessions", {}, {
+      ...LOCAL_HEADERS,
+      origin: "http://evil.example",
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const ok = await invoke(handler, "GET", "/", undefined, { host: "[::1]:4317" });
+    assert.equal(ok.status, 200);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("Grafana token is masked in status and dropped when GRAFANA_URL changes", async () => {
+  const fx = setupFixture();
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+    });
+    const tokenOf = () =>
+      JSON.parse(fs.readFileSync(path.join(fx.installDir, "mcp_config.json"), "utf8"))
+        .mcpServers["xtack-grafana"].env.GRAFANA_TOKEN;
+
+    const first = await invoke(handler, "POST", "/api/config/grafana", {
+      GRAFANA_URL: "https://grafana.example.com",
+      GRAFANA_TOKEN: "secret-tok",
+    });
+    assert.equal(first.status, 200);
+    assert.doesNotMatch(first.json().grafana.exportsText, /secret-tok/);
+    assert.match(first.json().grafana.exportsText, /GRAFANA_TOKEN=<set>/);
+
+    // Same URL, blank token: keep saved token.
+    await invoke(handler, "POST", "/api/config/grafana", {
+      GRAFANA_URL: "https://grafana.example.com/",
+      GRAFANA_CERT_PATH: fx.certPath,
+      GRAFANA_KEY_PATH: fx.keyPath,
+    });
+    assert.equal(tokenOf(), "secret-tok");
+
+    // New URL, blank token: saved token must not follow.
+    const moved = await invoke(handler, "POST", "/api/config/grafana", {
+      GRAFANA_URL: "https://attacker.example.com",
+      GRAFANA_CERT_PATH: fx.certPath,
+      GRAFANA_KEY_PATH: fx.keyPath,
+    });
+    assert.equal(moved.status, 200);
+    assert.equal(tokenOf(), undefined);
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
@@ -448,14 +569,16 @@ test("PR reviews endpoints manage saved reviews and post inline drafts or publis
     assert.equal(pubRes.json().deleted, true);
     assert.equal(pubRes.json().review, null);
     assert.equal(fs.existsSync(path.join(reviewsDir, "D182340.json")), false);
+    // The inline drafted above is attached by createcomment, so it is not re-created.
     assert.deepEqual(
       conduitCalls.map((c) => c.method),
-      ["differential.createinline", "differential.createcomment"]
+      ["differential.createcomment"]
     );
-    assert.equal(conduitCalls[1].params.attach_inlines, true);
-    assert.equal(conduitCalls[1].params.revision_id, 182340);
-    assert.match(conduitCalls[1].params.message, /Adds trust-level lookup/);
-    assert.match(conduitCalls[1].params.message, /\[MEDIUM\]/);
+    assert.equal(pubRes.json().inlinePosted[0].alreadyPosted, true);
+    assert.equal(conduitCalls[0].params.attach_inlines, true);
+    assert.equal(conduitCalls[0].params.revision_id, 182340);
+    assert.match(conduitCalls[0].params.message, /Adds trust-level lookup/);
+    assert.match(conduitCalls[0].params.message, /\[MEDIUM\]/);
     assert.equal(closedCount, 2);
 
     const afterPubGet = await invoke(handler, "GET", "/api/reviews/D182340");
@@ -472,6 +595,116 @@ test("PR reviews endpoints manage saved reviews and post inline drafts or publis
 
     const delAgain = await invoke(handler, "DELETE", "/api/reviews/D182341");
     assert.equal(delAgain.status, 404);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("Phabricator publish retry skips inline comments already posted", async () => {
+  const fx = setupFixture();
+  const reviewsDir = path.join(fx.installDir, "reviews");
+  fs.mkdirSync(reviewsDir, { recursive: true });
+  const finding = (id, line) => ({
+    id,
+    level: "high",
+    filePath: "src/A.java",
+    lineNumber: line,
+    isNewFile: true,
+    content: `Fix ${id}.`,
+    selected: true,
+  });
+  fs.writeFileSync(
+    path.join(reviewsDir, "D500.json"),
+    JSON.stringify({ revisionId: "D500", diffId: 1, findings: [finding("f1", 10), finding("f2", 20)] })
+  );
+  const calls = [];
+  let failF2 = true;
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      reviewsDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+      phabClientFactory: () => ({
+        async call(method, params) {
+          calls.push({ method, line: params.lineNumber });
+          if (method === "differential.createinline" && params.lineNumber === 20 && failF2) {
+            throw new Error("boom");
+          }
+          return {};
+        },
+        close() {},
+      }),
+    });
+    const first = await invoke(handler, "POST", "/api/reviews/D500/post", { mode: "publish" });
+    assert.equal(first.json().ok, false);
+    assert.equal(fs.existsSync(path.join(reviewsDir, "D500.json")), true);
+
+    failF2 = false;
+    calls.length = 0;
+    const retry = await invoke(handler, "POST", "/api/reviews/D500/post", { mode: "publish" });
+    assert.equal(retry.json().ok, true);
+    assert.deepEqual(calls, [
+      { method: "differential.createinline", line: 20 },
+      { method: "differential.createcomment", line: undefined },
+    ]);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("Phabricator draft then publish never creates duplicate inline comments", async () => {
+  const fx = setupFixture();
+  const reviewsDir = path.join(fx.installDir, "reviews");
+  fs.mkdirSync(reviewsDir, { recursive: true });
+  const finding = (id, line, content = `Fix ${id}.`) => ({
+    id,
+    level: "high",
+    filePath: "src/A.java",
+    lineNumber: line,
+    isNewFile: true,
+    content,
+    selected: true,
+  });
+  fs.writeFileSync(
+    path.join(reviewsDir, "D600.json"),
+    JSON.stringify({ revisionId: "D600", diffId: 1, findings: [finding("f1", 10), finding("f2", 20)] })
+  );
+  const created = [];
+  const calls = [];
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      reviewsDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+      phabClientFactory: () => ({
+        async call(method, params) {
+          calls.push(method);
+          if (method === "differential.createinline") created.push(`${params.lineNumber}:${params.content}`);
+          return {};
+        },
+        close() {},
+      }),
+    });
+    const draft1 = await invoke(handler, "POST", "/api/reviews/D600/post", { mode: "draft" });
+    assert.equal(draft1.json().ok, true);
+    const draft2 = await invoke(handler, "POST", "/api/reviews/D600/post", { mode: "draft" });
+    assert.equal(draft2.json().ok, true);
+    assert.deepEqual(created, ["10:Fix f1.", "20:Fix f2."]);
+
+    // Editing a finding's text makes it a new inline; the unchanged one stays drafted.
+    const pub = await invoke(handler, "POST", "/api/reviews/D600/post", {
+      mode: "publish",
+      findings: [finding("f1", 10), finding("f2", 20, "Fix f2 differently.")],
+    });
+    assert.equal(pub.json().published, true);
+    assert.deepEqual(created, ["10:Fix f1.", "20:Fix f2.", "20:Fix f2 differently."]);
+    assert.equal(calls.filter((m) => m === "differential.createcomment").length, 1);
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
@@ -647,6 +880,183 @@ test("GitHub PR reviews endpoints normalize findings and post pending or publish
     );
     assert.equal(missingGhRes.status, 500);
     assert.match(missingGhRes.json().error, /GitHub CLI \(gh\) not found in PATH/);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("findEditedSinceDraft flags findings whose content changed after being drafted", () => {
+  const key = (filePath, lineNumber, isNewFile, content) =>
+    JSON.stringify([filePath, lineNumber, isNewFile, content]);
+  const rev = {
+    postedInlineKeys: [
+      key("src/A.java", 10, true, "Original comment."),
+      key("src/B.java", 20, true, "Untouched comment."),
+    ],
+    findings: [
+      // Edited after drafting: same location, different content than any posted key.
+      { id: "f1", filePath: "src/A.java", lineNumber: 10, isNewFile: true, content: "Edited comment.", selected: true },
+      // Matches the posted key exactly: not edited since draft.
+      { id: "f2", filePath: "src/B.java", lineNumber: 20, isNewFile: true, content: "Untouched comment.", selected: true },
+      // Never drafted (no matching location key): nothing to warn about.
+      { id: "f3", filePath: "src/C.java", lineNumber: 30, isNewFile: true, content: "New finding.", selected: true },
+      // Edited but unselected: excluded, since it won't be published.
+      { id: "f4", filePath: "src/A.java", lineNumber: 10, isNewFile: true, content: "Edited again.", selected: false },
+    ],
+  };
+  const edited = findEditedSinceDraft(rev);
+  assert.deepEqual(edited.map((f) => f.id), ["f1"]);
+});
+
+test("parseUnifiedDiffRanges and classifyFindingsAgainstDiff flag still-present, resolved, and needs-recheck findings", () => {
+  const diff = [
+    "diff --git a/src/auth.ts b/src/auth.ts",
+    "--- a/src/auth.ts",
+    "+++ b/src/auth.ts",
+    "@@ -10,3 +10,4 @@",
+    " context line",
+    "+added line",
+    " context line",
+    " context line",
+  ].join("\n");
+  const ranges = parseUnifiedDiffRanges(diff);
+  assert.deepEqual(Array.from(ranges.keys()), ["src/auth.ts"]);
+  assert.deepEqual(ranges.get("src/auth.ts"), [
+    { startLeft: 10, endLeft: 12, startRight: 10, endRight: 13 },
+  ]);
+
+  const findings = [
+    // Inside the hunk's RIGHT range: ambiguous, must not be silently resolved.
+    { id: "f1", filePath: "src/auth.ts", lineNumber: 11, side: "RIGHT" },
+    // Same file, but outside any hunk range: untouched since last review.
+    { id: "f2", filePath: "src/auth.ts", lineNumber: 500, side: "RIGHT" },
+    // File not present in the current diff at all: the prior change is gone.
+    { id: "f3", filePath: "src/other.ts", lineNumber: 5, side: "RIGHT" },
+  ];
+  const { findingStatuses, newFiles } = classifyFindingsAgainstDiff(findings, ranges);
+  assert.deepEqual(findingStatuses, {
+    f1: "needs_recheck",
+    f2: "still_present",
+    f3: "resolved",
+  });
+  assert.deepEqual(newFiles, []);
+
+  // A file touched by the current diff with no corresponding finding is new content.
+  const { newFiles: newFiles2 } = classifyFindingsAgainstDiff([], ranges);
+  assert.deepEqual(newFiles2, ["src/auth.ts"]);
+});
+
+test("GET review with ?refresh=1 attaches a re-review status against the current PR/Diff", async () => {
+  const fx = setupFixture();
+  const reviewsDir = path.join(fx.installDir, "reviews");
+  fs.mkdirSync(reviewsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(reviewsDir, "gh-acme-app-77.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      provider: "github",
+      revisionId: "gh-acme-app-77",
+      repo: "acme/app",
+      prNumber: 77,
+      commitId: "oldsha0000",
+      findings: [
+        { id: "g1", filePath: "src/auth.ts", lineNumber: 500, side: "RIGHT", content: "x", selected: true },
+      ],
+    })
+  );
+  const diffText = [
+    "diff --git a/src/auth.ts b/src/auth.ts",
+    "--- a/src/auth.ts",
+    "+++ b/src/auth.ts",
+    "@@ -1,1 +1,2 @@",
+    " context",
+    "+added",
+  ].join("\n");
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      reviewsDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+      githubClientFactory: () => ({
+        async getPrHeadSha() {
+          return "newsha1111";
+        },
+        async getPrDiff() {
+          return diffText;
+        },
+      }),
+    });
+
+    // Plain GET (no refresh) stays exactly as before: no network calls, no new field.
+    const plain = await invoke(handler, "GET", "/api/reviews/gh-acme-app-77");
+    assert.equal(plain.status, 200);
+    assert.equal(plain.json().reviewStatus, undefined);
+
+    const refreshed = await invoke(handler, "GET", "/api/reviews/gh-acme-app-77?refresh=1");
+    assert.equal(refreshed.status, 200);
+    assert.equal(refreshed.json().reviewStatus.stale, true);
+    assert.equal(refreshed.json().reviewStatus.currentCommitId, "newsha1111");
+    assert.equal(refreshed.json().reviewStatus.findingStatuses.g1, "still_present");
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("GET review with ?refresh=1 is a no-op when the fetch fails or the commit is unchanged", async () => {
+  const fx = setupFixture();
+  const reviewsDir = path.join(fx.installDir, "reviews");
+  fs.mkdirSync(reviewsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(reviewsDir, "gh-acme-app-78.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      provider: "github",
+      revisionId: "gh-acme-app-78",
+      repo: "acme/app",
+      prNumber: 78,
+      commitId: "samesha",
+      findings: [],
+    })
+  );
+  try {
+    const sameHandler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      reviewsDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+      githubClientFactory: () => ({
+        async getPrHeadSha() {
+          return "samesha";
+        },
+        async getPrDiff() {
+          throw new Error("should not be called when not stale");
+        },
+      }),
+    });
+    const notStale = await invoke(sameHandler, "GET", "/api/reviews/gh-acme-app-78?refresh=1");
+    assert.equal(notStale.json().reviewStatus.stale, false);
+
+    const failingHandler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      reviewsDir,
+      arcrcPath: fx.arcrcPath,
+      env: {},
+      githubClientFactory: () => ({
+        async getPrHeadSha() {
+          throw new Error("network down");
+        },
+      }),
+    });
+    const offline = await invoke(failingHandler, "GET", "/api/reviews/gh-acme-app-78?refresh=1");
+    assert.equal(offline.status, 200);
+    assert.equal(offline.json().reviewStatus, null);
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
@@ -844,4 +1254,1335 @@ test("plugin status checker and /api/plugin/sync preserve existing Grafana confi
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
+});
+
+test("parseAgyModels and normalizeCliStreamLine handle agy CLI output", () => {
+  const models = parseAgyModels(
+    "\r\x1b[2KFetching available models...\n" +
+      "gemini-4-neon-high\tGemini 4 Neon (High)\n" +
+      "claude-opus-5-5-high           Claude Opus 5.5 (High)\n"
+  );
+  assert.deepEqual(models, [
+    { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
+    { id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)" },
+  ]);
+
+  const toolEv = normalizeCliStreamLine(
+    "agy",
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 2,
+        state: "ACTIVE",
+        step_type: "tool",
+        tool_name: "run_command",
+        tool_info: { parameters: { CommandLine: "ls -la ui" } },
+      },
+    })
+  );
+  assert.equal(toolEv[0].type, "tool");
+  assert.equal(toolEv[0].name, "run_command");
+
+  const deltaEv = normalizeCliStreamLine(
+    "agy",
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 3,
+        state: "ACTIVE",
+        step_type: "agent_response",
+        text_delta: "PONG",
+      },
+    })
+  );
+  assert.deepEqual(deltaEv, [{ type: "delta", text: "PONG" }]);
+});
+
+test("chat models, AI presets CRUD, and SSE streaming chat sessions with resume", async () => {
+  const fx = setupFixture();
+  try {
+    const spawnedCalls = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async (bin, args) => {
+        if (bin.endsWith("agy") && args[0] === "--version") {
+          return { ok: true, stdout: "1.5.25\n", stderr: "" };
+        }
+        if (bin.endsWith("agy") && args[0] === "models") {
+          return {
+            ok: true,
+            stdout:
+              "gemini-4-hydrogen-low          Gemini 4 Hydrogen (Low)\n" +
+              "gemini-4-neon-high             Gemini 4 Neon (High)\n" +
+              "claude-opus-5-5-high           Claude Opus 5.5 (High)\n",
+            stderr: "",
+          };
+        }
+        if (bin.endsWith("claude") && args[0] === "--version") {
+          return { ok: true, stdout: "2.1.336\n", stderr: "" };
+        }
+        if (bin.endsWith("claude") && args[0] === "auth") {
+          return {
+            ok: false,
+            stdout: JSON.stringify({ loggedIn: false, authMethod: "none" }),
+            stderr: "",
+          };
+        }
+        return { ok: false, stdout: "", stderr: "unexpected" };
+      },
+      chatSpawnRunner: (bin, args) => {
+        spawnedCalls.push({ bin, args });
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+        };
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              event: "init",
+              conversation_id: "conv-agy-123",
+              init: { model: "gemini-4-neon-high" },
+            }) + "\n"
+          );
+          child.stdout.write(
+            JSON.stringify({
+              event: "step_update",
+              step_update: {
+                step_index: 1,
+                state: "ACTIVE",
+                step_type: "agent_response",
+                text_delta: "Hello from agy",
+              },
+            }) + "\n"
+          );
+          child.stdout.write(
+            JSON.stringify({
+              event: "result",
+              result: {
+                conversation_id: "conv-agy-123",
+                status: "SUCCESS",
+                response: "Hello from agy",
+              },
+            }) + "\n"
+          );
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+
+    const modelsRes = await invoke(handler, "GET", "/api/chat/models?refresh=1");
+    assert.equal(modelsRes.status, 200);
+    assert.equal(modelsRes.json().agy.installed, true);
+    assert.equal(modelsRes.json().agy.models.length, 3);
+    assert.equal(modelsRes.json().claude.loggedIn, false);
+
+    const presetsRes = await invoke(handler, "GET", "/api/presets");
+    assert.equal(presetsRes.status, 200);
+    assert.ok(presetsRes.json().presets.length >= 3);
+
+    const putRes = await invoke(handler, "PUT", "/api/presets/my-custom", {
+      name: "My Custom Preset",
+      engine: "agy",
+      models: { chief: "gemini-4-neon-high", explorer: "gemini-4-hydrogen-low" },
+    });
+    assert.equal(putRes.status, 200);
+    assert.equal(putRes.json().preset.id, "my-custom");
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      title: "Inspect bug",
+      presetId: "my-custom",
+      mode: "plan",
+    });
+    assert.equal(sessRes.status, 201);
+    const sessionId = sessRes.json().id;
+
+    const turn1 = await invoke(
+      handler,
+      "POST",
+      `/api/chat/sessions/${sessionId}/turn`,
+      { prompt: "Check ui files", presetId: "my-custom", mode: "plan" }
+    );
+    assert.equal(turn1.status, 200);
+    assert.match(turn1.text, /event: delta/);
+    assert.match(turn1.text, /Hello from agy/);
+    assert.match(turn1.text, /event: done/);
+    assert.equal(spawnedCalls[0].args.includes("--resume"), false);
+
+    const turn2 = await invoke(
+      handler,
+      "POST",
+      `/api/chat/sessions/${sessionId}/turn`,
+      { prompt: "Follow up question", presetId: "my-custom", mode: "plan" }
+    );
+    assert.equal(turn2.status, 200);
+    const resumeIdx = spawnedCalls[1].args.indexOf("--resume");
+    assert.ok(resumeIdx !== -1);
+    assert.equal(spawnedCalls[1].args[resumeIdx + 1], "conv-agy-123");
+
+    const delPresetRes = await invoke(handler, "DELETE", "/api/presets/my-custom");
+    assert.equal(delPresetRes.status, 200);
+    const badRename = await invoke(handler, "PATCH", `/api/chat/sessions/${sessionId}`, {
+      title: "   ",
+    });
+    assert.equal(badRename.status, 400);
+    const renameRes = await invoke(handler, "PATCH", `/api/chat/sessions/${sessionId}`, {
+      title: "Payment Out Investigation",
+    });
+    assert.equal(renameRes.status, 200);
+    assert.equal(renameRes.json().title, "Payment Out Investigation");
+    const delSessRes = await invoke(handler, "DELETE", `/api/chat/sessions/${sessionId}`);
+    assert.equal(delSessRes.status, 200);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("createAppHandler honors XTACK_INSTALL_DIR env when installDir option is omitted", async () => {
+  const fx = setupFixture();
+  const customInstallDir = path.join(fx.root, "env-install-dir");
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: { XTACK_INSTALL_DIR: customInstallDir },
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: false, stdout: "", stderr: "unavailable" }),
+    });
+    const res = await invoke(handler, "GET", "/api/presets");
+    assert.equal(res.status, 200);
+    assert.equal(fs.existsSync(path.join(customInstallDir, "presets.local.json")), true);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("workspace memory prevents concurrent overwrites, isolates workspaces, and compacts safely", async () => {
+  const fx = setupFixture();
+  const otherRepo = path.join(fx.root, "other-repo");
+  fs.mkdirSync(otherRepo, { recursive: true });
+  try {
+    const store = createMemoryStore({ installDir: fx.installDir, repoDir: fx.repoDir });
+    assert.notEqual(workspaceMemoryKey(fx.repoDir), workspaceMemoryKey(otherRepo));
+
+    // Concurrent per-session notes + shared appends must all survive under file lock.
+    await Promise.all([
+      store.writeSessionNote({
+        workspaceDir: fx.repoDir,
+        sessionId: "sess-a",
+        title: "Auth Bug",
+        summary: "Fixed null token guard.",
+      }),
+      store.writeSessionNote({
+        workspaceDir: fx.repoDir,
+        sessionId: "sess-b",
+        title: "Metrics",
+        summary: "Validated PromQL query.",
+      }),
+      store.appendMemoryNote({
+        workspaceDir: fx.repoDir,
+        section: "decisions",
+        text: "Decision One: use atomic locks",
+      }),
+      store.appendMemoryNote({
+        workspaceDir: fx.repoDir,
+        section: "decisions",
+        text: "Decision Two: key memory per repo",
+      }),
+      store.appendMemoryNote({
+        workspaceDir: otherRepo,
+        section: "decisions",
+        text: "Other Repo Decision",
+      }),
+    ]);
+
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: false, stdout: "", stderr: "unavailable" }),
+    });
+
+    const memA = await invoke(handler, "GET", `/api/memory?workspaceDir=${encodeURIComponent(fx.repoDir)}`);
+    assert.equal(memA.status, 200);
+    const memAData = memA.json();
+    assert.match(memAData.content, /Decision One: use atomic locks/);
+    assert.match(memAData.content, /Decision Two: key memory per repo/);
+    assert.doesNotMatch(memAData.content, /Other Repo Decision/);
+    assert.equal(memAData.entriesCount, 2);
+
+    // Optimistic version check blocks stale overwrite with HTTP 409.
+    const conflictRes = await invoke(handler, "PUT", "/api/memory", {
+      workspaceDir: fx.repoDir,
+      content: "# Stale overwrite attempt\n",
+      expectedVersion: "stale-hash",
+    });
+    assert.equal(conflictRes.status, 409);
+
+    const saveRes = await invoke(handler, "PUT", "/api/memory", {
+      workspaceDir: fx.repoDir,
+      content: `${memAData.content}\n- Manual preference kept\n`,
+      expectedVersion: memAData.version,
+    });
+    assert.equal(saveRes.status, 200);
+
+    const compactRes = await invoke(handler, "POST", "/api/memory/compact", {
+      workspaceDir: fx.repoDir,
+    });
+    assert.equal(compactRes.status, 200);
+    const compactData = compactRes.json();
+    assert.equal(compactData.mergedCount, 2);
+    assert.equal(compactData.memory.entriesCount, 0);
+    assert.match(compactData.memory.content, /\(sess-a\):.*Fixed null token guard\./);
+    assert.match(compactData.memory.content, /\(sess-b\):.*Validated PromQL query\./);
+
+    // Verify new chat turn receives workspace memory context and records its own entry.
+    const spawnedPrompts = [];
+    const memHandler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: false, stdout: "", stderr: "unavailable" }),
+      chatSpawnRunner: (_bin, args) => {
+        spawnedPrompts.push(args[args.indexOf("-p") + 1]);
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {};
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              event: "result",
+              result: { conversation_id: "conv-m-1", status: "SUCCESS", response: "Memory received" },
+            }) + "\n"
+          );
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+    const chatRes = await invoke(memHandler, "POST", "/api/chat/sessions", {
+      workspaceDir: fx.repoDir,
+    });
+    assert.equal(chatRes.status, 201);
+    const chatId = chatRes.json().id;
+    const turnRes = await invoke(memHandler, "POST", `/api/chat/sessions/${chatId}/turn`, {
+      prompt: "Check status",
+    });
+    assert.equal(turnRes.status, 200);
+    assert.match(spawnedPrompts[0], /Decision One: use atomic locks/);
+    const afterMem = await invoke(memHandler, "GET", `/api/memory?workspaceDir=${encodeURIComponent(fx.repoDir)}`);
+    assert.equal(afterMem.json().entriesCount, 1);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("pruneSessions deletes outdated/empty sessions and cleans linked agy CLI conversations", async () => {
+  const fx = setupFixture();
+  try {
+    const cleanCalls = [];
+    const nowMs = Date.parse("2026-12-10T12:00:00.000Z");
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      nowFn: () => nowMs,
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async (_bin, args) => {
+        if (args[0] === "conversations" && args[1] === "clean") {
+          cleanCalls.push(args);
+          return { ok: true, stdout: "deleted\n", stderr: "" };
+        }
+        return { ok: false, stdout: "", stderr: "unavailable" };
+      },
+    });
+
+    const sessionsDir = path.join(fx.installDir, "chat-sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sessionsDir, "chat_old_1.json"),
+      JSON.stringify({
+        id: "chat_old_1",
+        title: "Old Completed Chat",
+        presetId: "agy-balanced",
+        externalConvId: "11111111-1111-1111-1111-111111111111",
+        updatedAt: "2026-11-10T12:00:00.000Z",
+        turns: [{ who: "user", text: "hi" }, { who: "assistant", text: "ok" }],
+      })
+    );
+    fs.writeFileSync(
+      path.join(sessionsDir, "chat_recent_empty.json"),
+      JSON.stringify({
+        id: "chat_recent_empty",
+        title: "New Chat",
+        presetId: "agy-balanced",
+        externalConvId: null,
+        updatedAt: "2026-12-10T11:00:00.000Z",
+        turns: [],
+      })
+    );
+    fs.writeFileSync(
+      path.join(sessionsDir, "chat_recent_active.json"),
+      JSON.stringify({
+        id: "chat_recent_active",
+        title: "Active Chat",
+        presetId: "agy-balanced",
+        externalConvId: "22222222-2222-2222-2222-222222222222",
+        updatedAt: "2026-12-09T12:00:00.000Z",
+        turns: [{ who: "user", text: "work" }, { who: "assistant", text: "done" }],
+      })
+    );
+
+    const preview = await invoke(
+      handler,
+      "GET",
+      "/api/chat/sessions/prune?mode=older_than&olderThanDays=14"
+    );
+    assert.equal(preview.status, 200);
+    const previewData = preview.json();
+    assert.equal(previewData.count, 1);
+    assert.equal(previewData.sessions[0].id, "chat_old_1");
+
+    const prunedOld = await invoke(handler, "POST", "/api/chat/sessions/prune", {
+      mode: "older_than",
+      olderThanDays: 14,
+      cleanCli: true,
+    });
+    assert.equal(prunedOld.status, 200);
+    const prunedOldData = prunedOld.json();
+    assert.equal(prunedOldData.deletedCount, 1);
+    assert.equal(prunedOldData.cliCleanedCount, 1);
+    assert.deepEqual(cleanCalls[0], [
+      "conversations",
+      "clean",
+      "-y",
+      "11111111-1111-1111-1111-111111111111",
+    ]);
+
+    const prunedEmpty = await invoke(handler, "POST", "/api/chat/sessions/prune", {
+      mode: "empty",
+      cleanCli: true,
+    });
+    assert.equal(prunedEmpty.status, 200);
+    const prunedEmptyData = prunedEmpty.json();
+    assert.deepEqual(prunedEmptyData.deletedIds, ["chat_recent_empty"]);
+    assert.deepEqual(
+      prunedEmptyData.sessions.map((s) => s.id),
+      ["chat_recent_active"]
+    );
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("projects root setting discovers project folders and Agent Chat locks into chief /xtack-god-mode", async () => {
+  const fx = setupFixture();
+  const projectsRoot = path.join(fx.root, "work-projects");
+  const projAlpha = path.join(projectsRoot, "alpha-service");
+  const projBeta = path.join(projectsRoot, "beta-web");
+  fs.mkdirSync(path.join(projAlpha, ".git"), { recursive: true });
+  fs.mkdirSync(projBeta, { recursive: true });
+  fs.mkdirSync(path.join(projectsRoot, ".hidden-dir"), { recursive: true });
+  try {
+    const spawnedCalls = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      pickFolderRunner: async () => ({ cancelled: false, path: projectsRoot }),
+      chatExecRunner: async () => ({ ok: false, stdout: "", stderr: "unavailable" }),
+      chatSpawnRunner: (bin, args, opts) => {
+        spawnedCalls.push({ bin, args, cwd: opts.cwd });
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {};
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              event: "result",
+              result: { conversation_id: "conv-god-1", status: "SUCCESS", response: "Done" },
+            }) + "\n"
+          );
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+
+    const badRoot = await invoke(handler, "PUT", "/api/projects/roots", {
+      rootPaths: path.join(fx.root, "does-not-exist"),
+    });
+    assert.equal(badRoot.status, 400);
+
+    const multiRoot = await invoke(handler, "PUT", "/api/projects/roots", {
+      rootPath: `${projAlpha}\n${projBeta}`,
+    });
+    assert.equal(multiRoot.status, 400);
+
+    const pickedRoot = await invoke(handler, "POST", "/api/projects/pick-root");
+    assert.equal(pickedRoot.status, 200);
+    const pickedData = pickedRoot.json();
+    assert.equal(pickedData.cancelled, false);
+    assert.equal(pickedData.rootPath, projectsRoot);
+    assert.equal(pickedData.projects[0].isRoot, true);
+    assert.equal(pickedData.projects[0].path, projectsRoot);
+    const names = pickedData.projects.map((p) => p.name);
+    assert.ok(names.includes("alpha-service"));
+    assert.ok(names.includes("beta-web"));
+    assert.equal(names.includes(".hidden-dir"), false);
+    assert.equal(names.includes(path.basename(fx.repoDir)), false);
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      workspaceDir: projAlpha,
+      presetId: "agy-balanced",
+    });
+    assert.equal(sessRes.status, 201);
+    const sessId = sessRes.json().id;
+
+    // Plain prompt auto-wraps with /xtack-god-mode at index 0, attaches --add-dir,
+    // and omits --agent chief on agy so full search/shell/subagent tools stay enabled.
+    const turn1 = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "review PR ini T212323",
+      workspaceDir: projAlpha,
+    });
+    assert.equal(turn1.status, 200);
+    const pArg1 = spawnedCalls[0].args[spawnedCalls[0].args.indexOf("-p") + 1];
+    assert.equal(pArg1.startsWith("/xtack-god-mode review PR ini T212323"), true);
+    assert.equal(spawnedCalls[0].args.includes("--agent"), false);
+    assert.equal(spawnedCalls[0].args[spawnedCalls[0].args.indexOf("--add-dir") + 1], projAlpha);
+    assert.equal(spawnedCalls[0].cwd, projAlpha);
+
+    // Explicit slash command is preserved without double prefixing.
+    const turn2 = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "/xtack-verify",
+      workspaceDir: projAlpha,
+    });
+    assert.equal(turn2.status, 200);
+    const pArg2 = spawnedCalls[1].args[spawnedCalls[1].args.indexOf("-p") + 1];
+    assert.equal(pArg2.startsWith("/xtack-verify"), true);
+    assert.equal(pArg2.startsWith("/xtack-god-mode /xtack-verify"), false);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("claude stream filters subagent text, captures actual model, survives refresh, and stops explicitly", async () => {
+  const subagentEvs = normalizeCliStreamLine(
+    "claude",
+    JSON.stringify({
+      type: "assistant",
+      parent_tool_use_id: "toolu_parent_1",
+      message: {
+        content: [
+          { type: "text", text: "Internal English subagent draft" },
+          { type: "tool_use", id: "toolu_child_1", name: "Read", input: { file_path: "a.java" } },
+        ],
+      },
+    })
+  );
+  assert.equal(subagentEvs.some((e) => e.type === "delta"), false);
+  assert.equal(subagentEvs.some((e) => e.type === "tool" && e.name === "Read"), true);
+
+  const fx = setupFixture();
+  fs.writeFileSync(
+    path.join(fx.repoDir, "agents/investigator.md"),
+    "---\nname: investigator\ndescription: Read-only analyst.\ndisallowedTools: Edit, Write, NotebookEdit\n---\n# Role"
+  );
+  try {
+    let activeChild = null;
+    let lastSpawnArgs = null;
+    let spawnCount = 0;
+    const signals = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: false, stdout: "", stderr: "unavailable" }),
+      chatSpawnRunner: (_bin, args) => {
+        lastSpawnArgs = args;
+        spawnCount += 1;
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = (sig) => {
+          signals.push(sig);
+          child.killed = true;
+        };
+        activeChild = child;
+        return child;
+      },
+    });
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      presetId: "claude-balanced",
+    });
+    const sessId = sessRes.json().id;
+
+    // Start turn with custom EventEmitter res so we can simulate browser refresh (close).
+    const req1 = Readable.from([Buffer.from(JSON.stringify({ prompt: "cek midas", presetId: "claude-balanced" }))]);
+    req1.method = "POST";
+    req1.url = `/api/chat/sessions/${sessId}/turn`;
+    req1.headers = { ...LOCAL_HEADERS };
+    const res1 = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      writableFinished: false,
+      writeHead() {},
+      write() { return true; },
+      end() { this.writableEnded = true; this.writableFinished = true; },
+    });
+    const turnPromise = handler(req1, res1);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(lastSpawnArgs[lastSpawnArgs.indexOf("--permission-mode") + 1], "auto");
+    assert.equal(lastSpawnArgs[lastSpawnArgs.indexOf("--add-dir") + 1], fx.repoDir);
+
+    // --agents file is per session and carries frontmatter tool restrictions.
+    const agentsFile = lastSpawnArgs[lastSpawnArgs.indexOf("--agents") + 1];
+    assert.equal(agentsFile, path.join(fx.installDir, `claude-agents.${sessId}.json`));
+    const agentsJson = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+    assert.deepEqual(agentsJson.investigator.disallowedTools, ["Edit", "Write", "NotebookEdit"]);
+    assert.equal(agentsJson.reviewer.disallowedTools, undefined);
+
+    // A second turn while one is running is rejected.
+    const dupTurn = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "again",
+      presetId: "claude-balanced",
+    });
+    assert.equal(dupTurn.status, 409);
+
+    // Rename during a running turn must survive turn completion.
+    const renameRes = await invoke(handler, "PATCH", `/api/chat/sessions/${sessId}`, {
+      title: "Renamed mid-turn",
+    });
+    assert.equal(renameRes.status, 200);
+
+    activeChild.stdout.write(
+      JSON.stringify({ type: "system", subtype: "init", session_id: "cl-1", model: "claude-sonnet-4-6" }) + "\n"
+    );
+    activeChild.stdout.write(
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Paragraf pertama." }] },
+      }) + "\n"
+    );
+    // Simulate browser refresh: res1 closes, child must stay alive!
+    res1.emit("close");
+    await turnPromise;
+    assert.equal(signals.length, 0);
+
+    // Reconnect via GET /stream and verify snapshot + final paragraph separation + actual model ID.
+    const streamChunks = [];
+    const req2 = Readable.from([]);
+    req2.method = "GET";
+    req2.url = `/api/chat/sessions/${sessId}/stream`;
+    req2.headers = { ...LOCAL_HEADERS };
+    let resolveStreamEnd;
+    const streamEnded = new Promise((r) => { resolveStreamEnd = r; });
+    const res2 = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      writableFinished: false,
+      writeHead() {},
+      write(d) { streamChunks.push(String(d)); return true; },
+      end(d) {
+        if (d) streamChunks.push(String(d));
+        this.writableEnded = true;
+        this.writableFinished = true;
+        resolveStreamEnd();
+      },
+    });
+    handler(req2, res2);
+    await new Promise((r) => setImmediate(r));
+
+    activeChild.stdout.write(
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "Paragraf kedua." }] },
+      }) + "\n"
+    );
+    activeChild.emit("close", 0);
+    await streamEnded;
+
+    const streamText = streamChunks.join("");
+    assert.match(streamText, /event: snapshot/);
+    assert.match(streamText, /claude-sonnet-4-6/);
+    assert.match(streamText, /event: done/);
+
+    const saved = (await invoke(handler, "GET", `/api/chat/sessions/${sessId}`)).json();
+    const asst = saved.turns[saved.turns.length - 1];
+    assert.equal(asst.model, "claude-sonnet-4-6");
+    assert.equal(asst.text, "Paragraf pertama.\n\nParagraf kedua.");
+    assert.equal(saved.title, "Renamed mid-turn");
+
+    // Test explicit POST /stop kills active child process.
+    const req3 = Readable.from([Buffer.from(JSON.stringify({ prompt: "long run", presetId: "claude-balanced" }))]);
+    req3.method = "POST";
+    req3.url = `/api/chat/sessions/${sessId}/turn`;
+    req3.headers = { ...LOCAL_HEADERS };
+    const res3 = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      writableFinished: false,
+      writeHead() {},
+      write() { return true; },
+      end() { this.writableEnded = true; this.writableFinished = true; },
+    });
+    const spawnsBefore = spawnCount;
+    const turn3Promise = handler(req3, res3);
+    // Concurrent turn racing the first one: only one CLI child may spawn.
+    const racePromise = invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "racing",
+      presetId: "claude-balanced",
+    });
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(spawnCount, spawnsBefore + 1);
+    const stopRes = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/stop`);
+    assert.equal(stopRes.status, 200);
+    assert.equal(stopRes.json().stopped, true);
+    assert.deepEqual(signals, ["SIGTERM"]);
+    activeChild.emit("close", 143);
+    await turn3Promise;
+    await racePromise;
+
+    // Deleting the session removes its per-session agents file.
+    const delRes = await invoke(handler, "DELETE", `/api/chat/sessions/${sessId}`);
+    assert.equal(delRes.status, 200);
+    assert.equal(fs.existsSync(agentsFile), false);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("claude interactive permission bridge forwards control_request and writes control_response to stdin", async () => {
+  const fx = setupFixture();
+  try {
+    let activeChild = null;
+    const stdinLines = [];
+    let stdinEnded = false;
+    let spawnArgs = [];
+
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: false, stdout: "", stderr: "unavailable" }),
+      chatSpawnRunner: (_bin, args) => {
+        spawnArgs = args;
+        const child = new EventEmitter();
+        child.stdin = {
+          destroyed: false,
+          writableEnded: false,
+          on() {},
+          write(d) { stdinLines.push(String(d)); return true; },
+          end() { this.writableEnded = true; stdinEnded = true; },
+        };
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => { child.killed = true; };
+        activeChild = child;
+        return child;
+      },
+    });
+
+    const sessId = (
+      await invoke(handler, "POST", "/api/chat/sessions", {
+        presetId: "claude-balanced",
+        mode: "manual",
+      })
+    ).json().id;
+
+    const sseChunks = [];
+    const req = Readable.from([
+      Buffer.from(JSON.stringify({ prompt: "run tests", presetId: "claude-balanced", mode: "manual" })),
+    ]);
+    req.method = "POST";
+    req.url = `/api/chat/sessions/${sessId}/turn`;
+    req.headers = { ...LOCAL_HEADERS };
+    const res = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      writableFinished: false,
+      writeHead() {},
+      write(d) { sseChunks.push(String(d)); return true; },
+      end(d) {
+        if (d) sseChunks.push(String(d));
+        this.writableEnded = true;
+        this.writableFinished = true;
+      },
+    });
+
+    const turnPromise = handler(req, res);
+    await new Promise((r) => setImmediate(r));
+    assert.ok(spawnArgs.includes("--permission-prompt-tool"));
+    assert.equal(spawnArgs[spawnArgs.indexOf("--permission-mode") + 1], "manual");
+    assert.match(stdinLines[0], /"type":"user"/);
+
+    activeChild.stdout.write(
+      JSON.stringify({
+        type: "control_request",
+        request_id: "perm-1",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "npm test" },
+          decision_reason: "Run unit tests",
+        },
+      }) + "\n"
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.match(sseChunks.join(""), /event: permission_request/);
+
+    const allowRes = await invoke(
+      handler,
+      "POST",
+      `/api/chat/sessions/${sessId}/permission`,
+      { requestId: "perm-1", allow: true }
+    );
+    assert.equal(allowRes.status, 200);
+    assert.equal(allowRes.json().decision, "allow");
+    const ctrlResp = JSON.parse(stdinLines[1].trim());
+    assert.equal(ctrlResp.type, "control_response");
+    assert.equal(ctrlResp.response.request_id, "perm-1");
+    assert.equal(ctrlResp.response.response.behavior, "allow");
+    assert.deepEqual(ctrlResp.response.response.updatedInput, { command: "npm test" });
+
+    activeChild.stdout.write(
+      JSON.stringify({
+        type: "result",
+        session_id: "cl-perm-1",
+        result: "Tests passed.",
+      }) + "\n"
+    );
+    await new Promise((r) => setImmediate(r));
+    assert.equal(stdinEnded, true);
+    activeChild.emit("close", 0);
+    await turnPromise;
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("chat attachments upload, serve safely, pass --add-dir to CLI, and clean up on session delete", async () => {
+  const fx = setupFixture();
+  try {
+    let capturedArgs = null;
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: true, stdout: "1.0.0\n", stderr: "" }),
+      chatSpawnRunner: (_bin, args) => {
+        capturedArgs = args;
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+        };
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              event: "result",
+              result: {
+                conversation_id: "conv-att-1",
+                status: "SUCCESS",
+                response: "Inspected screenshot.",
+              },
+            }) + "\n"
+          );
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      title: "Attach Test",
+      presetId: "agy-balanced",
+    });
+    assert.equal(sessRes.status, 201);
+    const sessId = sessRes.json().id;
+
+    // Upload raw PNG bytes
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const uploadReq = Object.assign(new PassThrough(), {
+      method: "POST",
+      url: `/api/chat/sessions/${sessId}/attachments?name=screenshot.png`,
+      headers: { ...LOCAL_HEADERS, "content-type": "image/png" },
+    });
+    uploadReq.end(pngBytes);
+    let uploadStatus = 0;
+    const uploadChunks = [];
+    const uploadRes = Object.assign(new EventEmitter(), {
+      writeHead(code) {
+        uploadStatus = code;
+      },
+      end(d) {
+        if (d) uploadChunks.push(Buffer.isBuffer(d) ? d : Buffer.from(String(d)));
+      },
+    });
+    await handler(uploadReq, uploadRes);
+    assert.equal(uploadStatus, 201);
+    const uploaded = JSON.parse(Buffer.concat(uploadChunks).toString("utf8"));
+    assert.equal(uploaded.name, "screenshot.png");
+    assert.equal(uploaded.mimeType, "image/png");
+    assert.equal(uploaded.size, pngBytes.length);
+
+    // Oversized upload is rejected with 413 and leaves no partial file.
+    const attDirBefore = fs.readdirSync(path.join(fx.installDir, "chat-attachments", sessId));
+    const bigReq = Object.assign(new PassThrough(), {
+      method: "POST",
+      url: `/api/chat/sessions/${sessId}/attachments?name=big.bin`,
+      headers: { ...LOCAL_HEADERS, "content-type": "application/octet-stream" },
+    });
+    bigReq.end(Buffer.alloc(25 * 1024 * 1024 + 1));
+    let bigStatus = 0;
+    await handler(bigReq, Object.assign(new EventEmitter(), {
+      writeHead(code) {
+        bigStatus = code;
+      },
+      end() {},
+    }));
+    assert.equal(bigStatus, 413);
+    assert.deepEqual(
+      fs.readdirSync(path.join(fx.installDir, "chat-attachments", sessId)),
+      attDirBefore
+    );
+
+    // Upload without the CSRF header is rejected.
+    const noCsrfReq = Object.assign(new PassThrough(), {
+      method: "POST",
+      url: `/api/chat/sessions/${sessId}/attachments?name=x.png`,
+      headers: { host: "127.0.0.1:4317", "content-type": "image/png" },
+    });
+    noCsrfReq.end(pngBytes);
+    let noCsrfStatus = 0;
+    await handler(noCsrfReq, Object.assign(new EventEmitter(), {
+      writeHead(code) {
+        noCsrfStatus = code;
+      },
+      end() {},
+    }));
+    assert.equal(noCsrfStatus, 403);
+
+    // Serve attachment back with safe headers
+    const getReq = Object.assign(new PassThrough(), {
+      method: "GET",
+      url: uploaded.url,
+      headers: { host: "127.0.0.1:4317" },
+    });
+    getReq.end();
+    let getStatus = 0;
+    let getHeaders = {};
+    const getStream = new PassThrough();
+    getStream.writeHead = (code, h) => {
+      getStatus = code;
+      getHeaders = h;
+    };
+    const getChunks = [];
+    getStream.on("data", (c) => getChunks.push(c));
+    const getDone = new Promise((r) => getStream.on("finish", r));
+    await handler(getReq, getStream);
+    await getDone;
+    assert.equal(getStatus, 200);
+    assert.equal(getHeaders["Content-Type"], "image/png");
+    assert.equal(getHeaders["X-Content-Type-Options"], "nosniff");
+    assert.equal(getHeaders["Content-Disposition"], "inline");
+    assert.deepEqual(Buffer.concat(getChunks), pngBytes);
+
+    // Send turn with attachment only (empty prompt defaults cleanly)
+    const turnRes = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "",
+      attachments: [uploaded],
+      presetId: "agy-balanced",
+      mode: "auto",
+    });
+    assert.equal(turnRes.status, 200);
+    assert.ok(Array.isArray(capturedArgs));
+    assert.ok(
+      capturedArgs.some((a) => a.includes(path.join("chat-attachments", sessId))),
+      "CLI should receive --add-dir for session attachments"
+    );
+    const promptArg = capturedArgs[capturedArgs.indexOf("-p") + 1];
+    assert.match(promptArg, /\[Attached files/);
+    assert.match(promptArg, /screenshot\.png/);
+
+    const savedSess = (await invoke(handler, "GET", `/api/chat/sessions/${sessId}`)).json();
+    assert.equal(savedSess.turns[0].attachments.length, 1);
+    assert.equal(savedSess.turns[0].attachments[0].name, "screenshot.png");
+
+    // Delete session and confirm attachment folder is cleaned up
+    const attDir = path.join(fx.installDir, "chat-attachments", sessId);
+    assert.equal(fs.existsSync(attDir), true);
+    const delRes = await invoke(handler, "DELETE", `/api/chat/sessions/${sessId}`);
+    assert.equal(delRes.status, 200);
+    assert.equal(fs.existsSync(attDir), false);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("explicit invalid workspaceDir is rejected, shutdown kills running CLI children, attachment read errors destroy the response", async () => {
+  const fx = setupFixture();
+  try {
+    const children = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: false, stdout: "", stderr: "unavailable" }),
+      chatSpawnRunner: () => {
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.stdin = new PassThrough();
+        child.killed = false;
+        child.kill = (sig) => {
+          child.killed = true;
+          child.signal = sig;
+          setImmediate(() => child.emit("close", null, sig));
+        };
+        children.push(child);
+        return child;
+      },
+    });
+
+    const missingDir = path.join(fx.root, "does-not-exist");
+    const badCreate = await invoke(handler, "POST", "/api/chat/sessions", {
+      presetId: "claude-balanced",
+      workspaceDir: missingDir,
+    });
+    assert.equal(badCreate.status, 400);
+    assert.match(badCreate.json().error, /does not exist or is not a directory/);
+    const notDir = await invoke(handler, "POST", "/api/chat/sessions", {
+      presetId: "claude-balanced",
+      workspaceDir: fx.arcrcPath,
+    });
+    assert.equal(notDir.status, 400);
+
+    // Absent or empty workspaceDir keeps the fallback.
+    const okCreate = await invoke(handler, "POST", "/api/chat/sessions", {
+      presetId: "claude-balanced",
+      workspaceDir: "  ",
+    });
+    assert.equal(okCreate.status, 201);
+    const sessId = okCreate.json().id;
+    assert.equal(okCreate.json().workspaceDir, fx.repoDir);
+
+    const badTurn = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "hi",
+      presetId: "claude-balanced",
+      workspaceDir: missingDir,
+    });
+    assert.equal(badTurn.status, 400);
+    assert.equal(children.length, 0);
+
+    // Start a long-running turn, then shut the server handler down.
+    const turnReq = Readable.from([Buffer.from(JSON.stringify({ prompt: "run", presetId: "claude-balanced" }))]);
+    turnReq.method = "POST";
+    turnReq.url = `/api/chat/sessions/${sessId}/turn`;
+    turnReq.headers = { ...LOCAL_HEADERS };
+    const turnRes = Object.assign(new EventEmitter(), {
+      writableEnded: false,
+      writableFinished: false,
+      writeHead() {},
+      write() { return true; },
+      end() { this.writableEnded = true; this.writableFinished = true; },
+    });
+    const turnPromise = handler(turnReq, turnRes);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(children.length, 1);
+    assert.equal(children[0].killed, false);
+    handler.shutdown();
+    assert.equal(children[0].killed, true);
+    await turnPromise;
+
+    // An unreadable attachment destroys the response instead of hanging it.
+    const attDir = path.join(fx.installDir, "chat-attachments", sessId);
+    fs.mkdirSync(attDir, { recursive: true });
+    const attFile = path.join(attDir, "locked.png");
+    fs.writeFileSync(attFile, "x");
+    fs.chmodSync(attFile, 0o000);
+    const getReq = Object.assign(new PassThrough(), {
+      method: "GET",
+      url: `/api/chat/sessions/${sessId}/attachments/locked.png`,
+      headers: { host: "127.0.0.1:4317" },
+    });
+    getReq.end();
+    const getRes = new PassThrough();
+    getRes.writeHead = () => {};
+    const destroyed = new Promise((r) => getRes.on("error", r));
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      await handler(getReq, getRes);
+      const err = await destroyed;
+      assert.equal(err.code, "EACCES");
+    } finally {
+      console.error = origError;
+      fs.chmodSync(attFile, 0o600);
+    }
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("parseTicketSummary parses state, next step, external ops, and title", () => {
+  const withCheckbox = parseTicketSummary(
+    [
+      "# T123: Fix login",
+      "",
+      "## Progress",
+      "Current State: IMPLEMENTING",
+      "External Ops: pending",
+      "- [x] Reproduced bug",
+      "- [ ] Write fix",
+      "- [ ] Add tests",
+    ].join("\n"),
+    "ticket_T123.md"
+  );
+  assert.equal(withCheckbox.title, "T123: Fix login");
+  assert.equal(withCheckbox.state, "IMPLEMENTING");
+  assert.equal(withCheckbox.externalOps, "pending");
+  assert.equal(withCheckbox.nextStep, "Write fix");
+
+  const noCheckbox = parseTicketSummary(
+    [
+      "# gh-42: Rate limit login",
+      "",
+      "## Progress",
+      "Current State: VERIFYING",
+      "Ran tests locally, waiting on CI.",
+    ].join("\n"),
+    "ticket-gh-42.md"
+  );
+  assert.equal(noCheckbox.state, "VERIFYING");
+  assert.equal(noCheckbox.externalOps, null);
+  assert.equal(noCheckbox.nextStep, "Ran tests locally, waiting on CI.");
+
+  const noProgress = parseTicketSummary(
+    "# Untracked ticket\n\nJust some notes, no progress section.",
+    "ticket-untracked.md"
+  );
+  assert.equal(noProgress.state, "unknown");
+  assert.equal(noProgress.nextStep, null);
+  assert.equal(noProgress.externalOps, null);
+  assert.equal(noProgress.title, "Untracked ticket");
+
+  const ambiguousOps = parseTicketSummary(
+    "## Progress\nCurrent State: BLOCKED\nExternal Ops: ambiguous\n",
+    "ticket-blocked.md"
+  );
+  assert.equal(ambiguousOps.state, "BLOCKED");
+  assert.equal(ambiguousOps.externalOps, "ambiguous");
+  assert.equal(ambiguousOps.title, "ticket-blocked.md");
+
+  const junkState = parseTicketSummary(
+    "## Progress\nCurrent State: NOT_A_REAL_STATE\n",
+    "ticket-junk.md"
+  );
+  assert.equal(junkState.state, "unknown");
+
+  const longNextStep = parseTicketSummary(
+    `## Progress\nCurrent State: PLANNING\n- [ ] ${"x".repeat(200)}\n`,
+    "ticket-long.md"
+  );
+  assert.ok(longNextStep.nextStep.length <= 143);
+  assert.match(longNextStep.nextStep, /\.\.\.$/);
+
+  // Never throws, even on garbage input.
+  assert.doesNotThrow(() => parseTicketSummary(null, "ticket-null.md"));
+  assert.doesNotThrow(() => parseTicketSummary(undefined, "ticket-undef.md"));
+});
+
+test("GET /api/tickets includes parsed board summary fields", async () => {
+  const fx = setupFixture();
+  try {
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, "ticket-board-test.md"),
+      [
+        "# Board test ticket",
+        "",
+        "## Progress",
+        "Current State: AWAITING_CONFIRMATION",
+        "External Ops: pending",
+        "- [ ] Get sign-off",
+      ].join("\n")
+    );
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      defaultWorkspaceDir: fx.workspaceDir,
+      env: {},
+    });
+
+    const listRes = await invoke(handler, "GET", "/api/tickets");
+    assert.equal(listRes.status, 200);
+    const tickets = listRes.json().tickets;
+    const boardTicket = tickets.find((t) => t.name === "ticket-board-test.md");
+    assert.equal(boardTicket.title, "Board test ticket");
+    assert.equal(boardTicket.state, "AWAITING_CONFIRMATION");
+    assert.equal(boardTicket.stateColor, "amber");
+    assert.equal(boardTicket.externalOps, "pending");
+    assert.equal(boardTicket.nextStep, "Get sign-off");
+
+    // Existing tickets without a Progress section stay backward compatible.
+    const t123 = tickets.find((t) => t.name === "ticket_T123.md");
+    assert.equal(t123.state, "unknown");
+    assert.equal(t123.stateColor, "gray");
+    assert.equal(t123.externalOps, null);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("POST /api/chat/tickets/append-summary appends a Chat Summary section and rejects bad input", async () => {
+  const fx = setupFixture();
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      defaultWorkspaceDir: fx.workspaceDir,
+      env: {},
+    });
+
+    const ok = await invoke(handler, "POST", "/api/chat/tickets/append-summary", {
+      dir: fx.workspaceDir,
+      name: "ticket_T123.md",
+      title: "Debug session",
+      text: "Found the root cause in auth middleware.",
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json().appended, true);
+    const updated = fs.readFileSync(
+      path.join(fx.workspaceDir, "ticket_T123.md"),
+      "utf8"
+    );
+    assert.match(updated, /## Chat Summary \(.+Debug session\)/);
+    assert.match(updated, /Found the root cause in auth middleware\./);
+
+    const badName = await invoke(handler, "POST", "/api/chat/tickets/append-summary", {
+      dir: fx.workspaceDir,
+      name: "AGENTS.md",
+      text: "nope",
+    });
+    assert.equal(badName.status, 400);
+
+    const traversal = await invoke(handler, "POST", "/api/chat/tickets/append-summary", {
+      dir: fx.workspaceDir,
+      name: "../AGENTS.md",
+      text: "nope",
+    });
+    assert.equal(traversal.status, 400);
+
+    const missingText = await invoke(handler, "POST", "/api/chat/tickets/append-summary", {
+      dir: fx.workspaceDir,
+      name: "ticket_T123.md",
+      text: "   ",
+    });
+    assert.equal(missingText.status, 400);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("chat.js usage helpers normalize engine-specific fields and sum session totals", async () => {
+  const { normalizeUsage, formatUsageLine, sumSessionUsage } = await import(
+    "../js/chat.js"
+  );
+
+  assert.deepEqual(
+    normalizeUsage({
+      input_tokens: 1204,
+      output_tokens: 389,
+      thinking_tokens: 0,
+      cache_read_tokens: 50,
+    }),
+    { input: 1204, output: 389, cacheRead: 50 }
+  );
+  assert.equal(
+    formatUsageLine(normalizeUsage({ input_tokens: 1204, output_tokens: 389 })),
+    "1,204 in / 389 out"
+  );
+  assert.equal(formatUsageLine({}), "");
+  assert.equal(formatUsageLine(null), "");
+
+  // Claude's Anthropic API usage field names normalize onto the same shape.
+  assert.deepEqual(
+    normalizeUsage({
+      input_tokens: 10,
+      output_tokens: 5,
+      cache_creation_input_tokens: 2,
+      cache_read_input_tokens: 3,
+    }),
+    { input: 10, cacheWrite: 2, cacheRead: 3, output: 5 }
+  );
+
+  const totals = sumSessionUsage([
+    { who: "user" },
+    { who: "assistant", usage: { input_tokens: 10, output_tokens: 5 } },
+    { who: "assistant", usage: { input_tokens: 7, output_tokens: 3 } },
+  ]);
+  assert.deepEqual(totals, { input: 17, output: 8 });
 });

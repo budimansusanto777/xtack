@@ -1,4 +1,4 @@
-import { X509Certificate } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
 import os from "node:os";
@@ -40,6 +40,25 @@ export interface CreateTaskOptions {
   ownerPhid?: string;
   parentPhid?: string;
   allowDuplicate?: boolean;
+  confirmToken?: string;
+}
+
+export interface CreateTaskPreview {
+  created: false;
+  preview: true;
+  duplicateFound: boolean;
+  duplicate: CreateTaskResult | null;
+  task: {
+    title: string;
+    description: string;
+    priority: string | null;
+    ownerPhid: string | null;
+    projectPhids: string[];
+    parentPhid: string | null;
+    allowDuplicate: boolean;
+  };
+  confirmToken: string | null;
+  message: string;
 }
 
 export interface CreateTaskResult {
@@ -65,10 +84,24 @@ export function parsePhabId(raw: string, prefix: "T" | "D"): number {
   return id;
 }
 
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_TRANSACTION_PAGES = 10;
+
 export function normalizeApiUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, "");
   if (!trimmed) {
     throw new Error("Phabricator URL cannot be empty");
+  }
+  let protocol: string;
+  try {
+    protocol = new URL(trimmed).protocol;
+  } catch {
+    throw new Error(`Invalid Phabricator URL: "${trimmed}"`);
+  }
+  if (protocol !== "https:") {
+    throw new Error(
+      `Phabricator URL must use https:// (got ${protocol}); refusing to send the Conduit token in cleartext.`
+    );
   }
   return trimmed.endsWith("/api") ? `${trimmed}/` : `${trimmed}/api/`;
 }
@@ -235,10 +268,11 @@ export function createMtlsAgentProvider(
   return { getAgent, destroy };
 }
 
-function httpsPostForm(
+export function httpsPostForm(
   url: string,
   bodyString: string,
-  agent: https.Agent
+  agent: https.Agent,
+  timeoutMs = REQUEST_TIMEOUT_MS
 ): Promise<{ status: number; location?: string; body: string }> {
   return new Promise((resolve, reject) => {
     const req = https.request(
@@ -266,6 +300,9 @@ function httpsPostForm(
         });
       }
     );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`request timed out after ${timeoutMs}ms`));
+    });
     req.on("error", reject);
     req.write(bodyString);
     req.end();
@@ -328,6 +365,7 @@ export function createConduitClient(
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body,
         redirect: "manual",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       status = response.status;
       location = response.headers.get("location") ?? undefined;
@@ -373,6 +411,27 @@ export function createConduitClient(
     return payload.result as T;
   }
 
+  // Per-client random secret: confirm tokens are only valid within this server process.
+  const confirmSecret = randomBytes(32);
+
+  async function searchAllTransactions(objectIdentifier: string) {
+    const data: Array<Record<string, unknown>> = [];
+    let after: string | undefined;
+    for (let page = 0; page < MAX_TRANSACTION_PAGES; page++) {
+      const res = await call<SearchResult>("transaction.search", {
+        objectIdentifier,
+        ...(after ? { after } : {}),
+      });
+      data.push(...res.data);
+      const next = res.cursor?.after;
+      if (typeof next !== "string" && typeof next !== "number") {
+        return { data, truncated: false };
+      }
+      after = String(next);
+    }
+    return { data, truncated: true };
+  }
+
   async function getTask(id: string) {
     const numId = parsePhabId(id, "T");
     const tasks = await call<SearchResult<{ id: number; phid: string }>>(
@@ -388,11 +447,13 @@ export function createConduitClient(
       throw new Error(`Task T${numId} not found`);
     }
 
-    const transactions = await call<SearchResult>("transaction.search", {
-      objectIdentifier: task.phid,
-    });
+    const transactions = await searchAllTransactions(task.phid);
 
-    return { task, comments: transactions.data };
+    return {
+      task,
+      comments: transactions.data,
+      commentsTruncated: transactions.truncated,
+    };
   }
 
   async function searchTasks(options: {
@@ -430,9 +491,7 @@ export function createConduitClient(
       throw new Error(`Revision D${numId} not found`);
     }
 
-    const transactions = await call<SearchResult>("transaction.search", {
-      objectIdentifier: revision.phid,
-    });
+    const transactions = await searchAllTransactions(revision.phid);
 
     let diffId: number | null = null;
     let rawDiff: string | null = null;
@@ -452,12 +511,68 @@ export function createConduitClient(
       }
     }
 
-    return { revision, diffId, comments: transactions.data, rawDiff };
+    return {
+      revision,
+      diffId,
+      comments: transactions.data,
+      commentsTruncated: transactions.truncated,
+      rawDiff,
+    };
   }
 
+  function signPayload(task: CreateTaskPreview["task"]): string {
+    return createHmac("sha256", confirmSecret)
+      .update(JSON.stringify(task))
+      .digest("hex");
+  }
+
+  function tokenMatches(token: string, expected: string): boolean {
+    const a = Buffer.from(token.trim(), "utf8");
+    const b = Buffer.from(expected, "utf8");
+    return a.length === b.length && timingSafeEqual(a, b);
+  }
+
+  async function findOpenDuplicate(
+    title: string,
+    baseUrl: string
+  ): Promise<CreateTaskResult | null> {
+    const existing = await searchTasks({
+      query: title,
+      statuses: ["open"],
+      limit: 10,
+    });
+    const matched = existing.data.find((item) => {
+      const fields = item.fields as { name?: unknown } | undefined;
+      return (
+        typeof fields?.name === "string" &&
+        fields.name.trim().toLowerCase() === title.toLowerCase()
+      );
+    }) as
+      | { id?: unknown; phid?: unknown; fields?: { name?: unknown } }
+      | undefined;
+
+    if (typeof matched?.id !== "number") {
+      return null;
+    }
+    return {
+      created: false,
+      duplicateFound: true,
+      id: matched.id,
+      taskId: `T${matched.id}`,
+      phid: typeof matched.phid === "string" ? matched.phid : null,
+      title:
+        typeof matched.fields?.name === "string" ? matched.fields.name : title,
+      uri: `${baseUrl}/T${matched.id}`,
+    };
+  }
+
+  /**
+   * Two-phase create: without confirmToken returns a preview + token and writes nothing;
+   * with a token matching the exact same canonical payload, creates the task.
+   */
   async function createTask(
     options: CreateTaskOptions
-  ): Promise<CreateTaskResult> {
+  ): Promise<CreateTaskResult | CreateTaskPreview> {
     const title = options.title.trim();
     const description = options.description.trim();
     if (!title) {
@@ -467,37 +582,46 @@ export function createConduitClient(
       throw new Error("Task description cannot be empty");
     }
 
+    const task: CreateTaskPreview["task"] = {
+      title,
+      description,
+      priority: options.priority?.trim() || null,
+      ownerPhid: options.ownerPhid?.trim() || null,
+      projectPhids: [
+        ...new Set((options.projectPhids ?? []).map((p) => p.trim()).filter(Boolean)),
+      ].sort(),
+      parentPhid: options.parentPhid?.trim() || null,
+      allowDuplicate: options.allowDuplicate === true,
+    };
+    const expectedToken = signPayload(task);
     const baseUrl = apiUrl.replace(/\/api\/$/, "");
 
-    if (!options.allowDuplicate) {
-      const existing = await searchTasks({
-        query: title,
-        statuses: ["open"],
-        limit: 10,
-      });
-      const matched = existing.data.find((item) => {
-        const fields = item.fields as { name?: unknown } | undefined;
-        return (
-          typeof fields?.name === "string" &&
-          fields.name.trim().toLowerCase() === title.toLowerCase()
-        );
-      }) as
-        | { id?: unknown; phid?: unknown; fields?: { name?: unknown } }
-        | undefined;
+    if (options.confirmToken === undefined) {
+      const duplicate = await findOpenDuplicate(title, baseUrl);
+      const blocked = duplicate !== null && !task.allowDuplicate;
+      return {
+        created: false,
+        preview: true,
+        duplicateFound: duplicate !== null,
+        duplicate,
+        task,
+        confirmToken: blocked ? null : expectedToken,
+        message: blocked
+          ? `Open task ${duplicate!.taskId} already has this title; nothing created. Reuse it, or re-preview with allow_duplicate=true if the user explicitly wants a second task.`
+          : "Preview only; nothing created. Show this preview to the user and, after explicit approval, call again with identical fields plus confirm_token.",
+      };
+    }
 
-      if (typeof matched?.id === "number") {
-        return {
-          created: false,
-          duplicateFound: true,
-          id: matched.id,
-          taskId: `T${matched.id}`,
-          phid: typeof matched.phid === "string" ? matched.phid : null,
-          title:
-            typeof matched.fields?.name === "string"
-              ? matched.fields.name
-              : title,
-          uri: `${baseUrl}/T${matched.id}`,
-        };
+    if (!tokenMatches(options.confirmToken, expectedToken)) {
+      throw new Error(
+        "confirm_token does not match this exact task payload (or the server restarted). Nothing created. Call phab_create_task without confirm_token to get a fresh preview."
+      );
+    }
+
+    if (!task.allowDuplicate) {
+      const duplicate = await findOpenDuplicate(title, baseUrl);
+      if (duplicate) {
+        return duplicate;
       }
     }
 
@@ -505,20 +629,17 @@ export function createConduitClient(
       { type: "title", value: title },
       { type: "description", value: description },
     ];
-    if (options.priority?.trim()) {
-      transactions.push({ type: "priority", value: options.priority.trim() });
+    if (task.priority) {
+      transactions.push({ type: "priority", value: task.priority });
     }
-    if (options.ownerPhid?.trim()) {
-      transactions.push({ type: "owner", value: options.ownerPhid.trim() });
+    if (task.ownerPhid) {
+      transactions.push({ type: "owner", value: task.ownerPhid });
     }
-    if (options.projectPhids && options.projectPhids.length > 0) {
-      const cleaned = options.projectPhids.map((p) => p.trim()).filter(Boolean);
-      if (cleaned.length > 0) {
-        transactions.push({ type: "projects.add", value: cleaned });
-      }
+    if (task.projectPhids.length > 0) {
+      transactions.push({ type: "projects.add", value: task.projectPhids });
     }
-    if (options.parentPhid?.trim()) {
-      transactions.push({ type: "parent", value: options.parentPhid.trim() });
+    if (task.parentPhid) {
+      transactions.push({ type: "parent", value: task.parentPhid });
     }
 
     const result = await call<{

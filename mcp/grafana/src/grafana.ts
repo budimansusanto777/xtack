@@ -19,8 +19,41 @@ export interface OrgInfo {
 
 export interface DatasourceInfo {
   id: number;
+  uid?: string;
   name: string;
   type: string;
+}
+
+export interface ExploreUrlOptions {
+  datasourceUid: string;
+  datasourceType: string;
+  query: string;
+  rangeFrom: string;
+  rangeTo: string;
+}
+
+/** Builds a Grafana Explore deep link (left-pane state) for a single query. */
+export function buildExploreUrl(
+  baseUrl: string,
+  options: ExploreUrlOptions
+): string {
+  const queryModel: Record<string, unknown> = {
+    refId: "A",
+    datasource: { type: options.datasourceType, uid: options.datasourceUid },
+    expr: options.query,
+  };
+  if (options.datasourceType === "loki") {
+    // Grafana's Loki Explore panel tags range queries with queryType "range".
+    queryModel.queryType = "range";
+  }
+  const left = {
+    datasource: options.datasourceUid,
+    queries: [queryModel],
+    range: { from: options.rangeFrom, to: options.rangeTo },
+  };
+  return `${baseUrl.replace(/\/+$/, "")}/explore?left=${encodeURIComponent(
+    JSON.stringify(left)
+  )}`;
 }
 
 export type GrafanaRequestFn = (
@@ -126,9 +159,11 @@ export function createMtlsAgentProvider(
   return { getAgent, destroy };
 }
 
-function defaultHttpsRequest(
+const REQUEST_TIMEOUT_MS = 30_000;
+
+export function defaultHttpsRequest(
   url: string,
-  options: { headers: Record<string, string>; agent?: https.Agent }
+  options: { headers: Record<string, string>; agent?: https.Agent; timeoutMs?: number }
 ): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
     const req = https.request(
@@ -149,9 +184,25 @@ function defaultHttpsRequest(
         });
       }
     );
+    const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`Grafana request timed out after ${timeoutMs}ms`));
+    });
     req.on("error", reject);
     req.end();
   });
+}
+
+function toEpochMs(input: string): string {
+  const trimmed = input.trim();
+  if (/^\d{1,12}(\.\d+)?$/.test(trimmed)) {
+    return String(Math.round(Number(trimmed) * 1000));
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) {
+    throw new Error(`Invalid timestamp: "${input}"`);
+  }
+  return String(ms);
 }
 
 function toLokiNs(input: string): string {
@@ -299,10 +350,16 @@ export function createGrafanaClient(
       return parsed;
     }
 
-    const orgs = cachedOrgs ?? (await listOrgs());
-    const match = orgs.find(
-      (o) => o.name.toLowerCase() === trimmed.toLowerCase()
-    );
+    const findOrg = (list: OrgInfo[]) =>
+      list.find((o) => o.name.toLowerCase() === trimmed.toLowerCase());
+    const hadCache = cachedOrgs !== undefined;
+    let orgs = cachedOrgs ?? (await listOrgs());
+    let match = findOrg(orgs);
+    if (!match && hadCache) {
+      // Cached list may be stale (new org membership); refetch once.
+      orgs = await listOrgs();
+      match = findOrg(orgs);
+    }
     if (!match) {
       const available =
         orgs.map((o) => `${o.name} (${o.orgId})`).join(", ") || "none";
@@ -441,24 +498,38 @@ export function createGrafanaClient(
 
     return Object.values(settings.datasources ?? {})
       .filter(
-        (ds): ds is { id: number; name: string; type: string } =>
+        (ds): ds is { id: number; uid?: string; name: string; type: string } =>
           typeof ds.id === "number" &&
           typeof ds.name === "string" &&
           typeof ds.type === "string"
       )
-      .map((ds) => ({ id: ds.id, name: ds.name, type: ds.type }));
+      .map((ds) => ({
+        id: ds.id,
+        ...(typeof ds.uid === "string" ? { uid: ds.uid } : {}),
+        name: ds.name,
+        type: ds.type,
+      }));
   }
 
-  async function resolveDatasourceId(
+  async function resolveDatasource(
     explicitId: number | undefined,
     type: string,
     preferredName?: string,
     orgId?: number
-  ): Promise<number> {
-    if (typeof explicitId === "number") {
-      return explicitId;
-    }
+  ): Promise<DatasourceInfo> {
     const sources = await listDatasources(orgId);
+    if (typeof explicitId === "number") {
+      const explicit = sources.find((s) => s.id === explicitId);
+      if (!explicit) {
+        throw new Error(`Grafana datasource ${explicitId} not found`);
+      }
+      if (explicit.type !== type) {
+        throw new Error(
+          `Grafana datasource ${explicitId} ("${explicit.name}") has type "${explicit.type}", expected "${type}"`
+        );
+      }
+      return explicit;
+    }
     const matching = sources.filter((s) => s.type === type);
     if (matching.length === 0) {
       throw new Error(`No Grafana datasource of type "${type}" found`);
@@ -468,10 +539,10 @@ export function createGrafanaClient(
         (s) => s.name.toLowerCase() === preferredName.toLowerCase()
       );
       if (preferred) {
-        return preferred.id;
+        return preferred;
       }
     }
-    return matching[0].id;
+    return matching[0];
   }
 
   async function queryPrometheus(options: {
@@ -487,28 +558,40 @@ export function createGrafanaClient(
       throw new Error("PromQL query cannot be empty");
     }
     const orgId = await resolveOrgId(options.org);
-    const dsId = await resolveDatasourceId(
+    const ds = await resolveDatasource(
       options.datasourceId,
       "prometheus",
       "Thanos",
       orgId
     );
+    const dsId = ds.id;
+    const rangeFrom = options.start ? toEpochMs(options.start) : "now-1h";
+    const rangeTo = options.end ? toEpochMs(options.end) : "now";
+    const exploreUrl = buildExploreUrl(baseUrl, {
+      datasourceUid: ds.uid ?? String(ds.id),
+      datasourceType: ds.type,
+      query,
+      rangeFrom,
+      rangeTo,
+    });
 
     const params = new URLSearchParams({ query });
     if (options.start && options.end) {
       params.set("start", options.start);
       params.set("end", options.end);
       params.set("step", options.step?.trim() || "60s");
-      return getJson(
+      const result = await getJson(
         `/api/datasources/proxy/${dsId}/api/v1/query_range?${params.toString()}`,
         orgId
       );
+      return { ...(result as Record<string, unknown>), exploreUrl };
     }
 
-    return getJson(
+    const result = await getJson(
       `/api/datasources/proxy/${dsId}/api/v1/query?${params.toString()}`,
       orgId
     );
+    return { ...(result as Record<string, unknown>), exploreUrl };
   }
 
   async function queryLoki(options: {
@@ -525,12 +608,13 @@ export function createGrafanaClient(
       throw new Error("LogQL query cannot be empty");
     }
     const orgId = await resolveOrgId(options.org);
-    const dsId = await resolveDatasourceId(
+    const ds = await resolveDatasource(
       options.datasourceId,
       "loki",
       undefined,
       orgId
     );
+    const dsId = ds.id;
 
     const nowMs = Date.now();
     const endNs = options.end
@@ -549,10 +633,19 @@ export function createGrafanaClient(
       direction: options.direction ?? "backward",
     });
 
-    return getJson(
+    const exploreUrl = buildExploreUrl(baseUrl, {
+      datasourceUid: ds.uid ?? String(ds.id),
+      datasourceType: ds.type,
+      query,
+      rangeFrom: (BigInt(startNs) / 1_000_000n).toString(),
+      rangeTo: (BigInt(endNs) / 1_000_000n).toString(),
+    });
+
+    const result = await getJson(
       `/api/datasources/proxy/${dsId}/loki/api/v1/query_range?${params.toString()}`,
       orgId
     );
+    return { ...(result as Record<string, unknown>), exploreUrl };
   }
 
   function close() {

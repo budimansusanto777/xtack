@@ -2,6 +2,8 @@
 
 Use when a teammate has left review comments on your Phabricator Differential (`Dxxxx`) or GitHub PR (`#N`, URL) and you want to resolve them systematically.
 
+The Workbench UI's **Address Comments** button (PR Reviews tab) seeds a new chat turn as `/xtack-god-mode address-review <Dxxxx or owner/repo#N>` followed by a `Review findings summary:` block listing each saved finding's level, location, and comment text; treat that summary as a starting point and still re-fetch live comments in step 1.
+
 ## Steps
 
 1. **Fetch Review Feedback (`CONTEXT_LOADING`, `explorer`)**:

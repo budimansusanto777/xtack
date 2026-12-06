@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  buildExploreUrl,
   createGrafanaClient,
   createMtlsAgentProvider,
   GrafanaRequestFn,
@@ -346,4 +347,179 @@ test("multi-org resolution sends X-Grafana-Org-Id for org name and numeric ID", 
     () => client.listDatasources("unknown-org"),
     /Grafana organization "unknown-org" not found\. Available: org-a \(26\), org-b \(1032\)/
   );
+});
+
+test("explicit datasource_id is checked against the expected datasource type", async () => {
+  const requestedUrls: string[] = [];
+  const fakeRequest: GrafanaRequestFn = async (url) => {
+    requestedUrls.push(url);
+    if (url.endsWith("/api/frontend/settings")) {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          datasources: {
+            Thanos: { id: 8, name: "Thanos", type: "prometheus" },
+            Loki: { id: 11, name: "Loki", type: "loki" },
+          },
+        }),
+      };
+    }
+    return { status: 200, body: JSON.stringify({ status: "success", data: {} }) };
+  };
+  const client = createGrafanaClient(
+    { baseUrl: "https://grafana.internal", token: "tok" },
+    fakeRequest
+  );
+
+  await assert.rejects(
+    () => client.queryLoki({ query: '{a="b"}', datasourceId: 8 }),
+    /datasource 8 \("Thanos"\) has type "prometheus", expected "loki"/
+  );
+  await assert.rejects(
+    () => client.queryPrometheus({ query: "up", datasourceId: 11 }),
+    /has type "loki", expected "prometheus"/
+  );
+  await assert.rejects(
+    () => client.queryPrometheus({ query: "up", datasourceId: 999 }),
+    /datasource 999 not found/
+  );
+  assert.ok(requestedUrls.every((u) => !u.includes("/api/datasources/proxy/")));
+
+  await client.queryLoki({ query: '{a="b"}', datasourceId: 11 });
+  assert.match(requestedUrls.at(-1)!, /\/api\/datasources\/proxy\/11\/loki\//);
+});
+
+test("buildExploreUrl encodes a Prometheus query into Explore left-pane state", () => {
+  const url = buildExploreUrl("https://grafana.internal/", {
+    datasourceUid: "thanos-uid",
+    datasourceType: "prometheus",
+    query: 'rate(errors_total{service="api"}[5m])',
+    rangeFrom: "now-1h",
+    rangeTo: "now",
+  });
+
+  assert.equal(url.startsWith("https://grafana.internal/explore?left="), true);
+  // The JSON payload must be URL-encoded (quotes, braces, spaces escaped).
+  assert.ok(url.includes("%22") && !url.includes('"'));
+  const encoded = url.slice("https://grafana.internal/explore?left=".length);
+  const decoded = JSON.parse(decodeURIComponent(encoded));
+  assert.deepEqual(decoded, {
+    datasource: "thanos-uid",
+    queries: [
+      {
+        refId: "A",
+        datasource: { type: "prometheus", uid: "thanos-uid" },
+        expr: 'rate(errors_total{service="api"}[5m])',
+      },
+    ],
+    range: { from: "now-1h", to: "now" },
+  });
+});
+
+test("buildExploreUrl tags Loki queries with queryType range and strips a trailing slash from baseUrl", () => {
+  const url = buildExploreUrl("https://grafana.internal", {
+    datasourceUid: "loki-uid",
+    datasourceType: "loki",
+    query: '{service="api"} |= "error"',
+    rangeFrom: "1735689600000",
+    rangeTo: "1735693200000",
+  });
+
+  const encoded = url.slice("https://grafana.internal/explore?left=".length);
+  const decoded = JSON.parse(decodeURIComponent(encoded));
+  assert.deepEqual(decoded, {
+    datasource: "loki-uid",
+    queries: [
+      {
+        refId: "A",
+        datasource: { type: "loki", uid: "loki-uid" },
+        expr: '{service="api"} |= "error"',
+        queryType: "range",
+      },
+    ],
+    range: { from: "1735689600000", to: "1735693200000" },
+  });
+});
+
+test("queryPrometheus and queryLoki responses include an exploreUrl built from the resolved datasource", async () => {
+  const fakeRequest: GrafanaRequestFn = async (url) => {
+    if (url.endsWith("/api/frontend/settings")) {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          datasources: {
+            Thanos: { id: 8, uid: "thanos-uid", name: "Thanos", type: "prometheus" },
+            Loki: { id: 11, uid: "loki-uid", name: "Loki", type: "loki" },
+          },
+        }),
+      };
+    }
+    return { status: 200, body: JSON.stringify({ status: "success", data: {} }) };
+  };
+  const client = createGrafanaClient(
+    { baseUrl: "https://grafana.internal", token: "tok" },
+    fakeRequest
+  );
+
+  const promResult = (await client.queryPrometheus({ query: "up" })) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(
+    promResult.exploreUrl,
+    buildExploreUrl("https://grafana.internal", {
+      datasourceUid: "thanos-uid",
+      datasourceType: "prometheus",
+      query: "up",
+      rangeFrom: "now-1h",
+      rangeTo: "now",
+    })
+  );
+
+  const lokiResult = (await client.queryLoki({
+    query: '{service="api"}',
+    start: "2026-12-02T00:00:00.000Z",
+    end: "2026-12-02T01:00:00.000Z",
+  })) as Record<string, unknown>;
+  assert.equal(
+    lokiResult.exploreUrl,
+    buildExploreUrl("https://grafana.internal", {
+      datasourceUid: "loki-uid",
+      datasourceType: "loki",
+      query: '{service="api"}',
+      rangeFrom: String(Date.parse("2026-12-02T00:00:00.000Z")),
+      rangeTo: String(Date.parse("2026-12-02T01:00:00.000Z")),
+    })
+  );
+});
+
+test("org name cache refetches once on miss", async () => {
+  let orgFetches = 0;
+  let orgs = [{ orgId: 26, name: "org-a" }];
+  const fakeRequest: GrafanaRequestFn = async (url) => {
+    if (url.endsWith("/api/user/orgs")) {
+      orgFetches++;
+      return { status: 200, body: JSON.stringify(orgs) };
+    }
+    return { status: 200, body: JSON.stringify([]) };
+  };
+  const client = createGrafanaClient(
+    { baseUrl: "https://grafana.internal", token: "tok" },
+    fakeRequest
+  );
+
+  await client.searchDashboards({ org: "org-a" });
+  assert.equal(orgFetches, 1);
+  await client.searchDashboards({ org: "org-a" });
+  assert.equal(orgFetches, 1);
+
+  orgs = [...orgs, { orgId: 77, name: "org-new" }];
+  await client.searchDashboards({ org: "org-new" });
+  assert.equal(orgFetches, 2);
+
+  await assert.rejects(
+    () => client.searchDashboards({ org: "missing" }),
+    /organization "missing" not found/
+  );
+  assert.equal(orgFetches, 3);
 });

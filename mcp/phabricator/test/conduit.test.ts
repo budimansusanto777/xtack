@@ -342,38 +342,31 @@ test("createMtlsAgentProvider reloads on mtime change and rejects expired certs"
   }
 });
 
-test("createTask checks for open title duplicates and creates task via maniphest.edit", async () => {
+function fakeConduit(
+  handlers: Record<string, (params: Record<string, unknown>) => unknown>
+) {
   const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
-  let existingTasks: Array<Record<string, unknown>> = [];
-
   const fakeFetch: typeof fetch = async (input, init) => {
     const method = String(input).split("/api/")[1];
     const params = JSON.parse(
       new URLSearchParams(String(init?.body ?? "")).get("params") ?? "{}"
     ) as Record<string, unknown>;
     calls.push({ method, params });
-
-    if (method === "maniphest.search") {
-      return new Response(
-        JSON.stringify({
-          result: { data: existingTasks },
-          error_code: null,
-          error_info: null,
-        })
-      );
-    }
-    if (method === "maniphest.edit") {
-      return new Response(
-        JSON.stringify({
-          result: { object: { id: 5012, phid: "PHID-TASK-5012" } },
-          error_code: null,
-          error_info: null,
-        })
-      );
-    }
-    throw new Error(`Unexpected method ${method}`);
+    const handler = handlers[method];
+    if (!handler) throw new Error(`Unexpected method ${method}`);
+    return new Response(
+      JSON.stringify({ result: handler(params), error_code: null, error_info: null })
+    );
   };
+  return { calls, fakeFetch };
+}
 
+test("createTask is two-phase: preview without token never calls maniphest.edit", async () => {
+  let existingTasks: Array<Record<string, unknown>> = [];
+  const { calls, fakeFetch } = fakeConduit({
+    "maniphest.search": () => ({ data: existingTasks }),
+    "maniphest.edit": () => ({ object: { id: 5012, phid: "PHID-TASK-5012" } }),
+  });
   const client = createConduitClient(
     { apiUrl: "https://phab.internal/api/", token: "cli-test" },
     fakeFetch
@@ -388,12 +381,63 @@ test("createTask checks for open title duplicates and creates task via maniphest
     /Task description cannot be empty/
   );
 
-  const created = await client.createTask({
+  const draft = {
     title: "Fix checkout nil tax",
     description: "## Summary\nGuard missing tax row.",
     priority: "high",
     projectPhids: ["PHID-PROJ-1", " "],
     ownerPhid: "PHID-USER-2",
+  };
+
+  // Phase 1: preview only.
+  const preview = await client.createTask(draft);
+  assert.ok("preview" in preview && preview.preview);
+  assert.equal(preview.created, false);
+  assert.equal(preview.duplicateFound, false);
+  assert.deepEqual(preview.task, {
+    title: "Fix checkout nil tax",
+    description: "## Summary\nGuard missing tax row.",
+    priority: "high",
+    ownerPhid: "PHID-USER-2",
+    projectPhids: ["PHID-PROJ-1"],
+    parentPhid: null,
+    allowDuplicate: false,
+  });
+  assert.match(preview.confirmToken ?? "", /^[0-9a-f]{64}$/);
+  assert.deepEqual(calls.map((c) => c.method), ["maniphest.search"]);
+
+  // Tampered payload with the old token: refused, no write.
+  calls.length = 0;
+  await assert.rejects(
+    () =>
+      client.createTask({
+        ...draft,
+        title: "Fix checkout nil tax (edited)",
+        confirmToken: preview.confirmToken!,
+      }),
+    /confirm_token does not match/
+  );
+  await assert.rejects(
+    () => client.createTask({ ...draft, confirmToken: "deadbeef" }),
+    /confirm_token does not match/
+  );
+  assert.equal(calls.length, 0);
+
+  // A token from another server process (different secret) is refused.
+  const otherClient = createConduitClient(
+    { apiUrl: "https://phab.internal/api/", token: "cli-test" },
+    fakeFetch
+  );
+  await assert.rejects(
+    () => otherClient.createTask({ ...draft, confirmToken: preview.confirmToken! }),
+    /confirm_token does not match/
+  );
+  assert.equal(calls.length, 0);
+
+  // Phase 2: valid token, same payload -> created.
+  const created = await client.createTask({
+    ...draft,
+    confirmToken: preview.confirmToken!,
   });
   assert.deepEqual(created, {
     created: true,
@@ -404,10 +448,7 @@ test("createTask checks for open title duplicates and creates task via maniphest
     title: "Fix checkout nil tax",
     uri: "https://phab.internal/T5012",
   });
-  assert.deepEqual(
-    calls.map((c) => c.method),
-    ["maniphest.search", "maniphest.edit"]
-  );
+  assert.deepEqual(calls.map((c) => c.method), ["maniphest.search", "maniphest.edit"]);
   assert.deepEqual(calls[1].params.transactions, [
     { type: "title", value: "Fix checkout nil tax" },
     { type: "description", value: "## Summary\nGuard missing tax row." },
@@ -416,39 +457,87 @@ test("createTask checks for open title duplicates and creates task via maniphest
     { type: "projects.add", value: ["PHID-PROJ-1"] },
   ]);
 
+  // Duplicate found: preview withholds the token.
   calls.length = 0;
   existingTasks = [
-    {
-      id: 5012,
-      phid: "PHID-TASK-5012",
-      fields: { name: "fix checkout nil tax" },
-    },
+    { id: 5012, phid: "PHID-TASK-5012", fields: { name: "fix checkout nil tax" } },
   ];
-  const dup = await client.createTask({
+  const dupPreview = await client.createTask({
     title: "Fix checkout nil tax",
     description: "Retry after timeout",
   });
-  assert.deepEqual(dup, {
-    created: false,
-    duplicateFound: true,
-    id: 5012,
-    taskId: "T5012",
-    phid: "PHID-TASK-5012",
-    title: "fix checkout nil tax",
-    uri: "https://phab.internal/T5012",
-  });
-  assert.deepEqual(
-    calls.map((c) => c.method),
-    ["maniphest.search"]
-  );
+  assert.ok("preview" in dupPreview);
+  assert.equal(dupPreview.duplicateFound, true);
+  assert.equal(dupPreview.duplicate?.taskId, "T5012");
+  assert.equal(dupPreview.confirmToken, null);
+  assert.deepEqual(calls.map((c) => c.method), ["maniphest.search"]);
 
+  // allow_duplicate gets a token and creates on confirm.
   calls.length = 0;
-  const forced = await client.createTask({
+  const forcedDraft = {
     title: "Fix checkout nil tax",
     description: "Explicit second task",
     allowDuplicate: true,
+  };
+  const forcedPreview = await client.createTask(forcedDraft);
+  assert.ok("preview" in forcedPreview && forcedPreview.confirmToken);
+  const forced = await client.createTask({
+    ...forcedDraft,
+    confirmToken: forcedPreview.confirmToken,
   });
   assert.equal(forced.created, true);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].method, "maniphest.edit");
+  assert.deepEqual(calls.map((c) => c.method), ["maniphest.search", "maniphest.edit"]);
+});
+
+test("normalizeApiUrl rejects non-https URLs", () => {
+  assert.throws(() => normalizeApiUrl("http://phab.internal"), /must use https/);
+  assert.throws(() => normalizeApiUrl("phab.internal"), /Invalid Phabricator URL|must use https/);
+  assert.throws(
+    () =>
+      resolveConduitConfig(
+        { PHABRICATOR_URL: "http://phab.internal", PHABRICATOR_TOKEN: "tok" },
+        "/nonexistent/.arcrc"
+      ),
+    /must use https/
+  );
+  assert.throws(
+    () => createConduitClient({ apiUrl: "http://phab.internal", token: "tok" }),
+    /must use https/
+  );
+});
+
+test("getTask follows transaction.search cursor pages with a cap", async () => {
+  let pagesServed = 0;
+  let infinite = false;
+  const { calls, fakeFetch } = fakeConduit({
+    "maniphest.search": () => ({ data: [{ id: 7, phid: "PHID-TASK-7" }] }),
+    "transaction.search": (params) => {
+      pagesServed++;
+      const page = Number(params.after ?? 0);
+      const last = !infinite && page === 2;
+      return {
+        data: [{ id: page }],
+        cursor: { after: last ? null : String(page + 1) },
+      };
+    },
+  });
+  const client = createConduitClient(
+    { apiUrl: "https://phab.internal", token: "tok" },
+    fakeFetch
+  );
+
+  const result = await client.getTask("T7");
+  assert.deepEqual(result.comments, [{ id: 0 }, { id: 1 }, { id: 2 }]);
+  assert.equal(result.commentsTruncated, false);
+  const txCalls = calls.filter((c) => c.method === "transaction.search");
+  assert.equal(txCalls[0].params.after, undefined);
+  assert.equal(txCalls[1].params.after, "1");
+  assert.equal(txCalls[2].params.after, "2");
+
+  infinite = true;
+  pagesServed = 0;
+  const capped = await client.getTask("T7");
+  assert.equal(pagesServed, 10);
+  assert.equal(capped.comments.length, 10);
+  assert.equal(capped.commentsTruncated, true);
 });

@@ -25,6 +25,7 @@ Establish a proven root cause in English before writing any fix, with or without
    - Separate **Observed Evidence** (exact logs, metrics, timestamps, `file:line` traces, commits) from **Hypotheses**.
    - Apply **Explain the Number**: never report a latency, error-rate, or throughput metric as proof without checking baseline, denominator/sample size, and ruling out measurement noise or unrelated traffic shifts.
    - State the **Root Cause** (or explicit data gaps) and the **Smallest Scoped Fix** plus deterministic reproduction steps. Never edit production code during this phase.
+   - For each Grafana/Loki/GCP query used as root-cause evidence, append it to `ticket-*.md` `## Evidence` (query text, time range, tool/datasource, one-line result summary, `exploreUrl` if present). Append-only, same single-writer-per-section convention as `## Progress`.
 
 4. **Offer Next Stage (Reusable Handoff)**:
    - Update an existing `ticket-*.md` or offer to create `ticket-<slug>.md`, run `/xtack-create-ticket` (Phabricator), or transition straight into `/xtack-god-mode` (`playbooks/bug-fix.md`) to implement and verify the fix.
