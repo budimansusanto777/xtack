@@ -1195,12 +1195,29 @@ details.drawer[open] > summary {
 
 .preset-role-row {
   display: grid;
-  grid-template-columns: 140px minmax(0, 1fr) minmax(240px, 310px);
+  grid-template-columns: 120px minmax(0, 1fr) minmax(280px, 390px);
   gap: 0.65rem 0.9rem;
   align-items: start;
   padding: 0.7rem 1rem;
   border-bottom: 1px solid var(--border-subtle);
   min-width: 0;
+}
+
+.preset-model-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.preset-model-row > select:last-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.preset-model-col .preset-role-engine-select {
+  width: 112px;
+  flex: 0 0 112px;
 }
 
 .preset-role-row:last-child {

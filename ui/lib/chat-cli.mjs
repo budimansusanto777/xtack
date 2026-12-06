@@ -27,7 +27,71 @@ export const CLAUDE_MODEL_ALIASES = [
 export const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export const AGY_MODES = new Set(["plan", "accept-edits", "auto", "manual"]);
-export const ENGINES = new Set(["agy", "claude"]);
+export const ENGINES = new Set(["agy", "claude", "hybrid"]);
+
+const HYBRID_MCP_COMMAND_RE =
+  /^\/xtack-(?:investigate|create-ticket)\b|^\/xtack-review-pr\s+D\d+\b/i;
+const HYBRID_MCP_DOMAIN_RE =
+  /\b(?:phabricator|maniphest|conduit|differential|grafana|loki|promql|prometheus|alertmanager|bigquery|bq|cloud\s*sql|cloud\s*logging|cloud\s*monitoring|gcp)\b|\b[TD]\d{3,}\b/i;
+
+export const HYBRID_DEFAULT_ROLE_ENGINES = {
+  chief: "claude",
+  explorer: "agy",
+  investigator: "agy",
+  architect: "claude",
+  challenger: "claude",
+  developer: "claude",
+  verifier: "claude",
+  reviewer: "agy",
+};
+
+/**
+ * Pick the runtime engine for one turn under a `hybrid` preset:
+ * MCP-heavy turns (Phabricator, Grafana, GCP/BigQuery) run on `agy`;
+ * all other turns run on `claude` (with an `agy -p` bridge for mid-turn MCP queries).
+ * @param {string} prompt
+ * @returns {"agy" | "claude"}
+ */
+export function pickHybridEngine(prompt) {
+  const text = String(prompt || "").trim();
+  if (!text) return "claude";
+  if (HYBRID_MCP_COMMAND_RE.test(text) || HYBRID_MCP_DOMAIN_RE.test(text)) {
+    return "agy";
+  }
+  return "claude";
+}
+
+/**
+ * Pick the concrete model ID for a hybrid turn based on the routed engine and prompt intent.
+ * @param {Record<string, any>} preset
+ * @param {"agy" | "claude"} effectiveEngine
+ * @param {string} prompt
+ */
+export function pickHybridTurnModel(preset, effectiveEngine, prompt) {
+  const roleEngines = preset?.roleEngines || HYBRID_DEFAULT_ROLE_ENGINES;
+  const models = preset?.models || {};
+  const text = String(prompt || "");
+  if (effectiveEngine === "agy") {
+    let preferredRole = "investigator";
+    if (/^\/xtack-review-pr\s+D\d+|\bD\d{3,}\b|differential/i.test(text)) {
+      preferredRole = "reviewer";
+    } else if (/^\/xtack-create-ticket\b|\bT\d{3,}\b|maniphest/i.test(text)) {
+      preferredRole = "explorer";
+    }
+    if (roleEngines[preferredRole] === "agy" && models[preferredRole]) {
+      return models[preferredRole];
+    }
+    const firstAgyRole = CHAT_ROLES.find((r) => roleEngines[r] === "agy" && models[r]);
+    return (
+      (firstAgyRole ? models[firstAgyRole] : null) ||
+      preset?.mcpModel ||
+      "gemini-4-neon-high"
+    );
+  }
+  if (roleEngines.chief === "claude" && models.chief) return models.chief;
+  const firstClaudeRole = CHAT_ROLES.find((r) => roleEngines[r] === "claude" && models[r]);
+  return (firstClaudeRole ? models[firstClaudeRole] : null) || "sonnet";
+}
 
 export function stripAnsi(text) {
   return String(text || "")
@@ -259,6 +323,25 @@ export function buildDefaultPresets(agyModels = []) {
       },
       builtIn: true,
     },
+    {
+      id: "hybrid-balanced",
+      name: "Hybrid (Claude + AGY MCP)",
+      engine: "hybrid",
+      description:
+        "Assigns MCP roles (explorer, investigator, reviewer) to Antigravity CLI and planning/coding/audit roles (chief, architect, challenger, developer, verifier) to Claude Code CLI.",
+      roleEngines: { ...HYBRID_DEFAULT_ROLE_ENGINES },
+      models: {
+        chief: "sonnet",
+        explorer: agyFast,
+        investigator: agyDeep,
+        architect: "opus",
+        challenger: "opus",
+        developer: "sonnet",
+        verifier: "sonnet",
+        reviewer: agyDeep,
+      },
+      builtIn: true,
+    },
   ];
 }
 
@@ -283,23 +366,59 @@ export function sanitizePreset(raw, idOverride) {
   }
   const engine = String(raw.engine || "agy").trim().toLowerCase();
   if (!ENGINES.has(engine)) {
-    throw Object.assign(new Error('Preset engine must be "agy" or "claude".'), {
-      status: 400,
-    });
+    throw Object.assign(
+      new Error('Preset engine must be "agy", "claude", or "hybrid".'),
+      { status: 400 }
+    );
   }
+  /** @type {Record<string, string>} */
   const models = {};
   const rawModels = raw.models && typeof raw.models === "object" ? raw.models : {};
-  for (const role of CHAT_ROLES) {
-    const val = String(rawModels[role] || "").trim();
-    if (val) models[role] = val.slice(0, 120);
+  /** @type {Record<string, "agy" | "claude"> | undefined} */
+  let roleEngines;
+  if (engine === "hybrid") {
+    const rawRoleEngines =
+      raw.roleEngines && typeof raw.roleEngines === "object" ? raw.roleEngines : {};
+    roleEngines = {};
+    for (const role of CHAT_ROLES) {
+      const re = String(rawRoleEngines[role] || "").trim().toLowerCase();
+      roleEngines[role] =
+        re === "agy" || re === "claude"
+          ? re
+          : HYBRID_DEFAULT_ROLE_ENGINES[role] || "claude";
+    }
+    const claudeAliasIds = new Set(CLAUDE_MODEL_ALIASES.map((a) => a.id));
+    const fallbackAgy =
+      String(raw.mcpModel || "").trim().slice(0, 120) || "gemini-4-neon-high";
+    const fallbackClaude =
+      (roleEngines.chief === "claude" && String(rawModels.chief || "").trim()) || "sonnet";
+    for (const role of CHAT_ROLES) {
+      let val = String(rawModels[role] || "").trim().slice(0, 120);
+      // Bare Claude CLI aliases (haiku/sonnet/opus) are invalid on agy CLI; replace with an AGY model.
+      if (roleEngines[role] === "agy" && claudeAliasIds.has(val)) {
+        val = "";
+      }
+      models[role] =
+        val ||
+        (roleEngines[role] === "agy"
+          ? role === "explorer"
+            ? "gemini-4-hydrogen-low"
+            : fallbackAgy
+          : fallbackClaude);
+    }
+  } else {
+    for (const role of CHAT_ROLES) {
+      const val = String(rawModels[role] || "").trim();
+      if (val) models[role] = val.slice(0, 120);
+    }
+    if (!models.chief) {
+      models.chief = engine === "claude" ? "sonnet" : "gemini-4-hydrogen-medium";
+    }
+    for (const role of CHAT_ROLES) {
+      if (!models[role]) models[role] = models.chief;
+    }
   }
-  if (!models.chief) {
-    models.chief = engine === "claude" ? "sonnet" : "gemini-4-hydrogen-medium";
-  }
-  for (const role of CHAT_ROLES) {
-    if (!models[role]) models[role] = models.chief;
-  }
-  return {
+  const clean = {
     id,
     name,
     engine,
@@ -307,6 +426,10 @@ export function sanitizePreset(raw, idOverride) {
     models,
     builtIn: Boolean(raw.builtIn),
   };
+  if (engine === "hybrid") {
+    clean.roleEngines = roleEngines;
+  }
+  return clean;
 }
 
 /**
@@ -494,7 +617,13 @@ export function buildClaudeAgentsJson(pluginDir, preset) {
       }
       body = fm[2].trim();
     }
-    const model = preset?.models?.[role];
+    const isAgyRoleInHybrid =
+      preset?.engine === "hybrid" &&
+      (preset.roleEngines?.[role] || HYBRID_DEFAULT_ROLE_ENGINES[role]) === "agy";
+    // Claude --agents only accepts Claude model IDs/aliases; fall back for AGY-assigned roles.
+    const model = isAgyRoleInHybrid
+      ? pickHybridTurnModel(preset, "claude", "")
+      : preset?.models?.[role];
     result[role] = {
       description,
       prompt: body,

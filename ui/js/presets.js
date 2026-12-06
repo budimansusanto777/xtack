@@ -90,17 +90,35 @@ export function renderPresetsList() {
     btn.className = "role-item";
     btn.setAttribute("role", "option");
     btn.setAttribute("aria-selected", String(p.id === state.selectedPresetId));
+    const agyCount =
+      p.engine === "hybrid"
+        ? CHAT_ROLES.filter((r) => p.roleEngines?.[r] === "agy").length
+        : 0;
+    const claudeCount = p.engine === "hybrid" ? CHAT_ROLES.length - agyCount : 0;
     btn.innerHTML = `<div class="list-row-main"><div class="list-row-title">${escapeHtml(
       p.name
     )}</div><div class="list-row-sub mono">${escapeHtml(
-      p.models?.chief || "-"
+      p.engine === "hybrid"
+        ? `claude:${claudeCount} · agy:${agyCount}`
+        : p.models?.chief || "-"
     )}</div></div><span class="badge badge-neutral">${escapeHtml(
-      p.engine === "claude" ? "CLAUDE" : "AGY"
+      p.engine === "claude" ? "CLAUDE" : p.engine === "hybrid" ? "HYBRID" : "AGY"
     )}</span>`;
     btn.addEventListener("click", () => selectPreset(p.id));
     list.appendChild(btn);
   }
 }
+
+const HYBRID_DEFAULT_ROLE_ENGINES = {
+  chief: "claude",
+  explorer: "agy",
+  investigator: "agy",
+  architect: "claude",
+  challenger: "claude",
+  developer: "claude",
+  verifier: "claude",
+  reviewer: "agy",
+};
 
 export function selectPreset(id) {
   const found = state.presets.find((p) => p.id === id);
@@ -109,6 +127,7 @@ export function selectPreset(id) {
   state.presetDraft = {
     ...found,
     models: { ...(found.models || {}) },
+    ...(found.roleEngines ? { roleEngines: { ...found.roleEngines } } : {}),
   };
   $("preset-save-result").hidden = true;
   renderPresetsList();
@@ -136,14 +155,63 @@ export function modelOptionsForEngine(engine) {
   ];
 }
 
+export function defaultModelForRole(engine, role) {
+  if (engine === "claude") {
+    if (role === "explorer") return "haiku";
+    if (role === "architect" || role === "challenger" || role === "reviewer") return "opus";
+    return "sonnet";
+  }
+  const agyOpts = modelOptionsForEngine("agy");
+  const findOpt = (re) => agyOpts.find((o) => re.test(o.id))?.id;
+  if (role === "explorer") {
+    return (
+      findOpt(/gemini-4-hydrogen-low|low$/i) ||
+      agyOpts[0]?.id ||
+      "gemini-4-hydrogen-low"
+    );
+  }
+  return (
+    findOpt(/gemini-4-neon-high|gemini-4-carbon-high|high$/i) ||
+    agyOpts[0]?.id ||
+    "gemini-4-neon-high"
+  );
+}
+
+export function switchDraftEngine(nextEngine) {
+  const p = state.presetDraft;
+  if (!p) return;
+  p.engine = nextEngine;
+  if (nextEngine === "hybrid") {
+    p.roleEngines = { ...HYBRID_DEFAULT_ROLE_ENGINES };
+  } else {
+    delete p.roleEngines;
+  }
+  for (const role of CHAT_ROLES) {
+    const roleEng = nextEngine === "hybrid" ? p.roleEngines[role] : nextEngine;
+    const validIds = new Set(modelOptionsForEngine(roleEng).map((o) => o.id));
+    if (!validIds.has(p.models?.[role])) {
+      p.models[role] = defaultModelForRole(roleEng, role);
+    }
+  }
+  renderPresetDetail();
+}
+
 export function renderPresetDetail() {
   const p = state.presetDraft;
   if (!p) return;
   $("preset-editor-title").textContent = p.name;
-  $("preset-engine-badge").textContent = p.engine === "claude" ? "CLAUDE CLI" : "AGY CLI";
+  $("preset-engine-badge").textContent =
+    p.engine === "claude"
+      ? "CLAUDE CLI"
+      : p.engine === "hybrid"
+      ? "HYBRID (CLAUDE + AGY)"
+      : "AGY CLI";
   $("preset-name").value = p.name;
   $("preset-engine").value = p.engine;
   $("preset-desc").value = p.description || "";
+  if (p.engine === "hybrid" && !p.roleEngines) {
+    p.roleEngines = { ...HYBRID_DEFAULT_ROLE_ENGINES };
+  }
   renderPresetRoleRows();
 }
 
@@ -154,42 +222,71 @@ export function renderPresetRoleRows() {
     container.innerHTML = "";
     return;
   }
-  const opts = modelOptionsForEngine(p.engine);
-  const optIds = new Set(opts.map((o) => o.id));
+  const isHybrid = p.engine === "hybrid";
+  if (isHybrid && !p.roleEngines) {
+    p.roleEngines = { ...HYBRID_DEFAULT_ROLE_ENGINES };
+  }
   container.innerHTML = "";
 
   for (const role of CHAT_ROLES) {
     const roleInfo = state.roles.find((r) => r.name === role);
-    const currentVal = p.models?.[role] || opts[0]?.id || "";
+    const roleEngine = isHybrid
+      ? p.roleEngines[role] || HYBRID_DEFAULT_ROLE_ENGINES[role] || "claude"
+      : p.engine;
+    const opts = modelOptionsForEngine(roleEngine);
+    const optIds = new Set(opts.map((o) => o.id));
+    let currentVal = p.models?.[role] || opts[0]?.id || "";
     const isCustom = Boolean(currentVal && !optIds.has(currentVal));
 
     const row = document.createElement("div");
     row.className = "preset-role-row";
 
+    const engineId = `preset-role-engine-${role}`;
     const selectId = `preset-model-${role}`;
     const customId = `preset-custom-${role}`;
+    const engineSelectHtml = isHybrid
+      ? `<select id="${escapeHtml(engineId)}" class="preset-role-engine-select" aria-label="Engine for ${escapeHtml(role)}">
+          <option value="claude" ${roleEngine === "claude" ? "selected" : ""}>Claude</option>
+          <option value="agy" ${roleEngine === "agy" ? "selected" : ""}>AGY (MCP)</option>
+        </select>`
+      : "";
     row.innerHTML = `
       <span class="preset-role-name">${escapeHtml(role)}</span>
       <span class="preset-role-desc">${escapeHtml(
         roleInfo?.description || "Specialized workflow role."
       )}</span>
       <div class="preset-model-col">
-        <select id="${escapeHtml(selectId)}" aria-label="Model for ${escapeHtml(role)}">
-          ${opts
-            .map(
-              (o) =>
-                `<option value="${escapeHtml(o.id)}" ${
-                  o.id === currentVal ? "selected" : ""
-                }>${escapeHtml(o.label)}</option>`
-            )
-            .join("")}
-          <option value="__custom__" ${isCustom ? "selected" : ""}>Custom model ID...</option>
-        </select>
+        <div class="preset-model-row">
+          ${engineSelectHtml}
+          <select id="${escapeHtml(selectId)}" aria-label="Model for ${escapeHtml(role)}">
+            ${opts
+              .map(
+                (o) =>
+                  `<option value="${escapeHtml(o.id)}" ${
+                    o.id === currentVal ? "selected" : ""
+                  }>${escapeHtml(o.label)}</option>`
+              )
+              .join("")}
+            <option value="__custom__" ${isCustom ? "selected" : ""}>Custom model ID...</option>
+          </select>
+        </div>
         <input id="${escapeHtml(customId)}" type="text" value="${escapeHtml(
           isCustom ? currentVal : ""
         )}" placeholder="Enter model ID or alias" ${isCustom ? "" : "hidden"} />
       </div>
     `;
+
+    if (isHybrid) {
+      const engSel = /** @type {HTMLSelectElement} */ (
+        row.querySelector(`#${CSS.escape(engineId)}`)
+      );
+      engSel.addEventListener("change", () => {
+        const nextEng = engSel.value === "agy" ? "agy" : "claude";
+        p.roleEngines[role] = nextEng;
+        p.models[role] = defaultModelForRole(nextEng, role);
+        renderPresetRoleRows();
+      });
+    }
 
     const sel = /** @type {HTMLSelectElement} */ (row.querySelector(`#${CSS.escape(selectId)}`));
     const customInput = /** @type {HTMLInputElement} */ (row.querySelector(`#${CSS.escape(customId)}`));

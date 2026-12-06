@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import {
   normalizeCliStreamLine,
   parseAgyModels,
+  pickHybridEngine,
 } from "../chat.mjs";
 import {
   createMemoryStore,
@@ -2585,4 +2586,200 @@ test("chat.js usage helpers normalize engine-specific fields and sum session tot
     { who: "assistant", usage: { input_tokens: 7, output_tokens: 3 } },
   ]);
   assert.deepEqual(totals, { input: 17, output: 8 });
+});
+
+test("pickHybridEngine routes MCP turns to agy and non-MCP turns to claude", () => {
+  assert.equal(pickHybridEngine("/xtack-investigate checkout 500"), "agy");
+  assert.equal(pickHybridEngine("/xtack-review-pr D12345"), "agy");
+  assert.equal(pickHybridEngine("/xtack-create-ticket timeout bug"), "agy");
+  assert.equal(pickHybridEngine("cek alert grafana untuk T12345"), "agy");
+  assert.equal(pickHybridEngine("query bigquery table orders"), "agy");
+  assert.equal(pickHybridEngine("review D98765 please"), "agy");
+
+  assert.equal(pickHybridEngine("/xtack-review-pr #123"), "claude");
+  assert.equal(pickHybridEngine("refactor retry logic in service"), "claude");
+  assert.equal(pickHybridEngine("explain how auth middleware works"), "claude");
+  assert.equal(pickHybridEngine("add unit test for parser"), "claude");
+});
+
+test("hybrid preset routes turns across agy and claude, preserves per-engine resume, hands off context, and exposes agy bridge", async () => {
+  const fx = setupFixture();
+  try {
+    fs.writeFileSync(
+      path.join(fx.repoDir, "agents/architect.md"),
+      "---\nname: architect\ndescription: System architect.\n---\n# Role: Architect"
+    );
+    // Seed a legacy schema v1 presets file to verify one-time upgrade adds hybrid-balanced.
+    fs.writeFileSync(
+      path.join(fx.installDir, "presets.local.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          presets: [
+            {
+              id: "custom-only",
+              name: "Custom Only",
+              engine: "claude",
+              models: { chief: "sonnet" },
+            },
+          ],
+        },
+        null,
+        2
+      )
+    );
+
+    const spawned = [];
+    const cleanedConvs = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async (bin, args) => {
+        if (bin.endsWith("agy") && args[0] === "conversations" && args[1] === "clean") {
+          cleanedConvs.push(...args.slice(3));
+          return { ok: true, stdout: "", stderr: "" };
+        }
+        if (bin.endsWith("agy") && args[0] === "models") {
+          return {
+            ok: true,
+            stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\n",
+            stderr: "",
+          };
+        }
+        return { ok: true, stdout: "1.0.0\n", stderr: "" };
+      },
+      chatSpawnRunner: (bin, args) => {
+        spawned.push({ bin, args });
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+        };
+        setImmediate(() => {
+          if (bin.endsWith("agy")) {
+            child.stdout.write(
+              JSON.stringify({
+                event: "init",
+                conversation_id: "conv-agy-hybrid-1",
+                init: { model: "gemini-4-neon-high" },
+              }) + "\n"
+            );
+            child.stdout.write(
+              JSON.stringify({
+                event: "result",
+                result: {
+                  conversation_id: "conv-agy-hybrid-1",
+                  status: "SUCCESS",
+                  response: "Grafana shows 502 spike on T12345.",
+                },
+              }) + "\n"
+            );
+          } else {
+            child.stdout.write(
+              JSON.stringify({
+                type: "system",
+                subtype: "init",
+                session_id: "conv-claude-hybrid-1",
+                model: "claude-sonnet-4-6",
+              }) + "\n"
+            );
+            child.stdout.write(
+              JSON.stringify({
+                type: "result",
+                session_id: "conv-claude-hybrid-1",
+                result: "Refactored retry guard cleanly.",
+              }) + "\n"
+            );
+          }
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+
+    const presetsRes = await invoke(handler, "GET", "/api/presets");
+    assert.equal(presetsRes.status, 200);
+    const hybrid = presetsRes.json().presets.find((p) => p.id === "hybrid-balanced");
+    assert.ok(hybrid, "legacy v1 presets should auto-receive hybrid-balanced");
+    assert.equal(hybrid.engine, "hybrid");
+    assert.equal(hybrid.roleEngines.explorer, "agy");
+    assert.equal(hybrid.roleEngines.investigator, "agy");
+    assert.equal(hybrid.roleEngines.reviewer, "agy");
+    assert.equal(hybrid.roleEngines.chief, "claude");
+    assert.equal(hybrid.roleEngines.architect, "claude");
+    assert.equal(hybrid.models.investigator, "gemini-4-neon-high");
+    assert.equal(hybrid.models.architect, "opus");
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      title: "Hybrid Flow",
+      presetId: "hybrid-balanced",
+      mode: "auto",
+    });
+    assert.equal(sessRes.status, 201);
+    const sessId = sessRes.json().id;
+
+    // Turn 1: MCP-focused prompt routes to agy with the AGY role model.
+    const t1 = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "Cek Grafana alert untuk T12345",
+      presetId: "hybrid-balanced",
+      mode: "auto",
+    });
+    assert.equal(t1.status, 200);
+    assert.equal(spawned[0].bin, "/mock/bin/agy");
+    assert.equal(
+      spawned[0].args[spawned[0].args.indexOf("--model") + 1],
+      "gemini-4-neon-high"
+    );
+
+    // Turn 2: Coding prompt routes to claude, injects prior agy handoff + agy MCP bridge,
+    // and ensures --agents JSON only contains valid Claude model aliases.
+    const t2 = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "Refactor retry guard di service",
+      presetId: "hybrid-balanced",
+      mode: "auto",
+    });
+    assert.equal(t2.status, 200);
+    assert.equal(spawned[1].bin, "/mock/bin/claude");
+    const sysPrompt =
+      spawned[1].args[spawned[1].args.indexOf("--append-system-prompt") + 1];
+    assert.match(sysPrompt, /Hybrid MCP bridge/);
+    assert.match(sysPrompt, /\/mock\/bin\/agy/);
+    assert.match(sysPrompt, /<prior-turns>/);
+    assert.match(sysPrompt, /Grafana shows 502 spike on T12345/);
+    const agentsFile = spawned[1].args[spawned[1].args.indexOf("--agents") + 1];
+    const agentsJson = JSON.parse(fs.readFileSync(agentsFile, "utf8"));
+    assert.equal(agentsJson.architect.model, "opus");
+    assert.equal(agentsJson.reviewer.model, "sonnet");
+
+    // Turn 3: MCP prompt again resumes existing agy conversation and carries claude handoff.
+    const t3 = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "Bandingkan hasil refactor dengan D54321",
+      presetId: "hybrid-balanced",
+      mode: "auto",
+    });
+    assert.equal(t3.status, 200);
+    assert.equal(spawned[2].bin, "/mock/bin/agy");
+    assert.equal(
+      spawned[2].args[spawned[2].args.indexOf("--resume") + 1],
+      "conv-agy-hybrid-1"
+    );
+    const t3Prompt = spawned[2].args[spawned[2].args.indexOf("-p") + 1];
+    assert.match(t3Prompt, /Refactored retry guard cleanly/);
+
+    // Deleting the hybrid session cleans its linked agy conversation.
+    const delRes = await invoke(handler, "DELETE", `/api/chat/sessions/${sessId}`);
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(cleanedConvs, ["conv-agy-hybrid-1"]);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
 });

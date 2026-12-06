@@ -13,7 +13,7 @@ export function syncChatPresetOptions() {
     .map(
       (p) =>
         `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(
-          p.engine === "claude" ? "claude" : "agy"
+          p.engine === "claude" ? "claude" : p.engine === "hybrid" ? "hybrid" : "agy"
         )})</option>`
     )
     .join("");
@@ -44,8 +44,20 @@ export function renderChatHeader() {
   $("chat-meta").textContent = `${sess.workspaceDir}${
     sess.externalConvId ? ` | Conv ${sess.externalConvId.slice(0, 8)}` : ""
   }`;
-  $("chat-engine-badge").textContent = preset?.engine === "claude" ? "CLAUDE CLI" : "AGY CLI";
-  $("chat-model-badge").textContent = model;
+  $("chat-engine-badge").textContent =
+    preset?.engine === "claude"
+      ? "CLAUDE CLI"
+      : preset?.engine === "hybrid"
+      ? "HYBRID"
+      : "AGY CLI";
+  const agyModelPreview =
+    preset?.engine === "hybrid"
+      ? preset.models?.investigator || preset.models?.reviewer || "agy"
+      : "";
+  $("chat-model-badge").textContent =
+    preset?.engine === "hybrid"
+      ? `${model} + ${agyModelPreview}`
+      : model;
   syncChatModeControl(preset);
   updateChatRuntimeBanner(preset);
   const usageEl = $("chat-usage-total");
@@ -63,6 +75,10 @@ export function syncChatModeControl(preset) {
     sel.value = "auto";
     sel.disabled = true;
     sel.title = "Antigravity CLI runs in Auto mode.";
+  } else if (active.engine === "hybrid") {
+    sel.disabled = false;
+    sel.title =
+      "Permission mode for Claude turns (Antigravity MCP turns run in Auto mode).";
   } else {
     sel.disabled = false;
     sel.title = "Select permission mode for Claude Code CLI.";
@@ -75,8 +91,9 @@ export function updateChatRuntimeBanner(preset) {
   const active = preset || activeChatPreset();
   if (!active) return;
 
-  if (active.engine === "claude") {
+  if (active.engine === "claude" || active.engine === "hybrid") {
     const c = state.cliCatalog.claude || {};
+    const a = state.cliCatalog.agy || {};
     if (!c.installed) {
       banner.dataset.kind = "runtime-warn";
       setResultBox(banner, "err", "Claude CLI was not found in PATH or ~/.local/bin.");
@@ -88,6 +105,15 @@ export function updateChatRuntimeBanner(preset) {
         banner,
         "info",
         "Claude Code CLI is not logged in. Run 'claude auth login' in Terminal, or switch Preset to Antigravity Claude Tier."
+      );
+      return;
+    }
+    if (active.engine === "hybrid" && a.error && !a.installed) {
+      banner.dataset.kind = "runtime-warn";
+      setResultBox(
+        banner,
+        "err",
+        `Hybrid preset needs agy CLI for MCP turns: ${a.error}`
       );
       return;
     }
@@ -602,9 +628,10 @@ export function renderChatTurns() {
   container.innerHTML = turns
     .map((t, idx) => {
       const isUser = t.who === "user";
+      const engineTag = t.engine === "agy" ? "AGY" : t.engine === "claude" ? "Claude" : "";
       const badgeText = isUser
         ? "YOU"
-        : `${t.presetName || t.engine} · ${t.model}`;
+        : `${t.presetName || t.engine}${engineTag ? ` · ${engineTag}` : ""} · ${t.model}`;
       const badgeCls = isUser ? "badge-neutral" : "badge-ok";
       const turnCls = isUser ? "is-user-turn" : "is-assistant-turn";
       const bodyHtml = isUser
@@ -839,6 +866,13 @@ export async function consumeChatSse(res, { sessionId, container, resultBox, pre
         liveText = payload.text;
         $("live-body").innerHTML = renderSafeMarkdown(liveText);
         scrollChatToBottom(true);
+      }
+    } else if (evName === "turn_start") {
+      if (payload.model) liveModel = payload.model;
+      const engTag = payload.engine === "agy" ? "AGY" : payload.engine === "claude" ? "Claude" : "";
+      const badge = $("live-model-badge");
+      if (badge) {
+        badge.textContent = `${presetName}${engTag ? ` · ${engTag}` : ""} · ${liveModel}`;
       }
     } else if (evName === "permission_request") {
       renderPermissionCard(sessionId, payload);

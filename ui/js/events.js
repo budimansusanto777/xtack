@@ -6,7 +6,7 @@ import { loadGrafanaInspect, loadStatus, renderStatus } from "./setup.js";
 import { selectRole } from "./roles.js";
 import { loadTickets } from "./tickets.js";
 import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
-import { createNewPreset, deleteSelectedPreset, loadCliModels, renderPresetDetail, saveSelectedPreset, selectPreset } from "./presets.js";
+import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
 import { clearProjectsRoot, pickProjectsRoot } from "./projects.js";
 import { compactWorkspaceMemory, loadWorkspaceMemory, saveWorkspaceMemory } from "./memory.js";
 import { closeSaveSummaryPanel, createNewChatSession, deleteCurrentChatSession, executePruneChats, openChatRenameBar, openSaveSummaryPanel, queueChatAttachments, refreshPrunePreview, renderChatHeader, saveChatRename, saveSummaryToMemory, saveSummaryToTicket, sendChatTurn, syncChatPresetOptions, togglePruneBar } from "./chat.js";
@@ -361,8 +361,7 @@ export function wireEvents() {
   });
   $("preset-engine").addEventListener("change", () => {
     if (!state.presetDraft) return;
-    state.presetDraft.engine = $("preset-engine").value;
-    renderPresetDetail();
+    switchDraftEngine($("preset-engine").value);
   });
   $("btn-save-preset").addEventListener("click", saveSelectedPreset);
   $("btn-delete-preset").addEventListener("click", deleteSelectedPreset);
