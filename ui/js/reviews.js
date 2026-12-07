@@ -283,17 +283,16 @@ export function renderReviewDetail() {
   }
   $("review-post-heading").textContent = isGithub
     ? "Post to GitHub PR"
-    : "Post to Phabricator";
+    : "Send Drafts to Phabricator";
   $("review-post-help").textContent = isGithub
     ? "Pending Review saves a private draft review on GitHub (requires no existing pending review on this PR). Publish submits the review publicly via gh CLI."
-    : "Inline Drafts attach comments to code lines privately on Phabricator so you can verify placement before submitting. Publish sends inline comments and attaches them publicly.";
+    : "Phabricator Conduit creates inline comments as private drafts only (the API cannot publish inlines directly). Send drafts here, then open Phabricator and click Submit.";
   $("review-gh-event-wrap").hidden = !isGithub;
   $("btn-post-drafts").textContent = isGithub
     ? "Save as GitHub Pending Review"
-    : "Save as Phabricator Inline Drafts";
-  $("btn-post-publish").textContent = isGithub
-    ? "Post & Publish to GitHub"
-    : "Post & Publish to Phabricator";
+    : "Send Inline Drafts to Phabricator";
+  $("btn-post-publish").hidden = !isGithub;
+  $("btn-post-publish").textContent = "Post & Publish to GitHub";
   $("review-overview").value = rev.overview || "";
   const notice = $("review-rereview-notice");
   if (rev.reviewStatus?.stale) {
@@ -475,13 +474,35 @@ export async function postReview(mode) {
       await loadReviews();
     }
 
-    setResultBox(
-      box,
-      "ok",
-      isGithub
-        ? `Saved GitHub pending review with ${res.inlinePosted.length} inline comment(s). Open GitHub to verify and submit.`
-        : `Saved ${res.inlinePosted.length} inline draft(s) to ${revId}. Open Phabricator to review line placement and submit.`
-    );
+    if (isGithub) {
+      setResultBox(
+        box,
+        "ok",
+        `Saved GitHub pending review with ${res.inlinePosted.length} inline comment(s). Open GitHub to verify and submit.`
+      );
+    } else {
+      const newlySent = (res.inlinePosted || []).filter((x) => !x.alreadyPosted).length;
+      const skipped = (res.inlinePosted || []).length - newlySent;
+      const summary =
+        skipped > 0
+          ? `Sent ${newlySent} new inline draft(s) (${skipped} already drafted) to ${revId}. Open Phabricator to review line placement and click Submit.`
+          : `Sent ${newlySent} inline draft(s) to ${revId}. Open Phabricator to review line placement and click Submit.`;
+      setResultBox(box, "ok", summary);
+      const safeUri =
+        typeof rev.uri === "string" && /^https?:\/\//i.test(rev.uri.trim())
+          ? rev.uri.trim()
+          : "";
+      if (safeUri) {
+        const openLink = document.createElement("a");
+        openLink.href = safeUri;
+        openLink.target = "_blank";
+        openLink.rel = "noopener noreferrer";
+        openLink.className = "btn btn-secondary btn-sm";
+        openLink.style.marginLeft = "0.65rem";
+        openLink.textContent = `Open ${revId} in Phabricator`;
+        box.appendChild(openLink);
+      }
+    }
     if (res.generalText) {
       $("review-general-text").textContent = res.generalText;
       generalWrap.hidden = false;
