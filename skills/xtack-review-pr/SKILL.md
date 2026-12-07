@@ -1,6 +1,6 @@
 ---
 name: xtack-review-pr
-description: Fetches another author's Phabricator Differential (Dxxxx) or GitHub PR (#123, owner/repo#123, URL) and produces structured, severity-filtered peer review findings in English using the reviewer role (plus challenger on Large/High-Risk diffs) saved for Workbench UI posting. Use when reviewing someone else's Differential or GitHub PR (e.g., /xtack-review-pr D12345 or /xtack-review-pr owner/repo#123).
+description: Fetches another author's Phabricator Differential (Dxxxx) or GitHub PR (#123, owner/repo#123, URL) and produces structured, severity-filtered peer review findings in English using the reviewer role (plus optional challenger via --deep) saved for Workbench UI posting. Use when reviewing someone else's Differential or GitHub PR (e.g., /xtack-review-pr D12345 or /xtack-review-pr owner/repo#123 --deep).
 ---
 
 # xtack-review-pr
@@ -12,7 +12,7 @@ Review a teammate's Phabricator Differential (`Dxxxx`) or GitHub PR, scale revie
 1. **Parse Target & Severity Levels**:
    - **Phabricator Differential**: `D<num>`, numeric ID when in Phabricator context, or Phabricator `.../D<num>` URL.
    - **GitHub PR**: `#<num>`, `<owner>/<repo>#<num>`, or `https://github.com/<owner>/<repo>/pull/<num>`.
-   - Parse optional `--level=...` filter (`high`, `medium`, `low`; aliases: `blocking` -> `high`, `design` -> `medium`, `nit` -> `low`; default `high,medium,low` unless overridden in `personas.local/reviewer.md`).
+   - Parse optional `--level=...` filter (`high`, `medium`, `low`; aliases: `blocking` -> `high`, `design` -> `medium`, `nit` -> `low`; default `high,medium,low` unless overridden in `personas.local/reviewer.md`) and optional `--deep` flag (explicitly pairs `challenger` alongside `reviewer`).
 
 2. **Fetch Diff & Metadata (Read-Only)**:
    - **Phabricator**: call `phab_get_diff` (`include_raw_diff: true`), plus `phab_get_task` if a `Txxxx` task is linked.
@@ -21,13 +21,14 @@ Review a teammate's Phabricator Differential (`Dxxxx`) or GitHub PR, scale revie
 
 3. **Assess Complexity & Risk (Automatic Agent Sizing)**:
    - Exclude lockfiles and build outputs (`dist/`) when sizing; keep test snapshots counted when checking behavior changes.
-   - **Small (`<= 8` code files AND `<= 400` changed lines AND 1 module)**: run **1 `reviewer`**.
-   - **Large (`>= 9` code files OR `> 400` changed lines OR `>= 2` independent modules where splitting adds real value)**: split read-only by disjoint module across **2-3 parallel `reviewer` tracks**, then merge and deduplicate. Never split mechanical changes like renames unnecessarily.
-   - **High-Risk (any size touching auth/mTLS/secrets/trust boundaries, migrations/data loss, billing/idempotency, concurrency/state machines, or public API/MCP contracts)**: automatically pair `challenger` alongside `reviewer` to hunt worst-case failure modes.
+   - **Small / Medium (`<= 8` code files AND `<= 400` changed lines, or 1 module)**: run **1 `reviewer`**.
+   - **Large (`>= 9` code files OR `> 400` changed lines across `>= 2` independent modules where splitting adds real value)**: split read-only by disjoint module across **at most 2 parallel `reviewer` tracks**, then merge and deduplicate. Never split mechanical changes like renames or repetitive env configs unnecessarily.
+   - **High-Risk focus (no automatic `challenger`)**: when a diff touches auth/mTLS/secrets/trust boundaries, migrations/data loss, billing/idempotency, concurrency/state machines, or public API/K8s/MCP contracts, have `reviewer` explicitly audit rollout and worst-case failure modes inside its own pass. Pair `challenger` **only when `--deep` is explicitly requested** by the user.
+   - **Bounded parallel handoff**: when spawning parallel `reviewer` or `challenger` subagents, pass each track the exact diff slice, verified local repository root, and existing file list so subagents never waste turns guessing non-existent paths or running broad web searches.
    - **Strict grounding rule**: never post or emit speculative comments; every finding must trace to verified diff lines or local callers/tests.
 
 4. **Save Structured Review (`schemaVersion: 1`)**:
-   - Save JSON under `$XTACK_INSTALL_DIR/reviews/<reviewKey>.json` (default `~/.gemini/config/plugins/xtack/reviews/<reviewKey>.json`) (fallback `reviews.local/<reviewKey>.json`):
+   - Save JSON under `<xtack-repo>/reviews.local/<reviewKey>.json` (or the directory specified by `[xtack reviews dir: ...]` when running in Workbench UI; fallback `$XTACK_INSTALL_DIR/reviews/<reviewKey>.json` when writable). Workbench UI loads both directories automatically, while `reviews.local/` avoids protected `~/.gemini/` write denials in headless CLI runs:
      - Phabricator: `<reviewKey>` = `D<num>`.
      - GitHub: `<reviewKey>` = `gh-<owner>-<repo>-<prNum>` (using only `[A-Za-z0-9_.-]`).
    - JSON shape:
@@ -65,4 +66,4 @@ Review a teammate's Phabricator Differential (`Dxxxx`) or GitHub PR, scale revie
      ```
    - For GitHub PRs, set `provider: "github"`, `diffId: null`, `repo: "owner/repo"`, `prNumber: <num>`, `commitId: "<headRefOid>"`, `side: "RIGHT"` (new/post-patch line) or `"LEFT"` (deleted/old line), and optional `startLine` + `startSide` for multiline comments.
    - For general/test-plan comments not anchored to a single diff line, set `filePath: null` and `lineNumber: null`.
-   - Never submit comments automatically; report the saved file path and tell the user they can edit, filter, save as draft/pending review, or publish via `./scripts/ui.sh` (**PR Reviews** tab).
+   - Never submit comments automatically; always print the full structured review summary in chat even if saving the JSON file is blocked, and report the saved file path when saved so the user can edit, filter, save as draft/pending review, or publish via `./scripts/ui.sh` (**PR Reviews** tab).

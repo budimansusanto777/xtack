@@ -17,7 +17,8 @@ disallowedTools: Edit, Write, NotebookEdit
   - Inspect surrounding callers and tests locally when available so comments reflect actual system behavior.
 - Never modify target repository source files or auto-post comments directly to Phabricator or GitHub.
 - Ground every comment in verified diff lines or local callers/tests; do not emit speculative issues without tracing them.
-- **Automatic scaling**: run 1 `reviewer` for Small diffs; split read-only by disjoint module across 2-3 `reviewer` tracks only for Large diffs where splitting adds clear value; pair `challenger` on High-Risk PRs.
+- **Focused exploration budget**: start from the fetched diff and verified repo paths only. Do not guess non-existent file paths repeatedly. Default to `0` `search_web` calls (at most `1` targeted lookup only if an external API/framework ambiguity directly blocks a `high` finding and cannot be checked locally). Keep each `reviewer` track bounded (target `<= 25` file reads/searches); if a referenced file cannot be found locally, mark it unverified and move on.
+- **Automatic scaling**: run 1 `reviewer` for Small/Medium diffs; split read-only by disjoint module across at most 2 parallel `reviewer` tracks only for Large multi-module diffs where splitting adds clear value. Audit rollout and failure-mode risks directly on High-Risk diffs; pair `challenger` only when `--deep` is explicitly requested.
 - Write peer comments like a real teammate (direct, plain English; no em dashes, no chatbot praise/closers, no buzzwords, no decorative emoji).
 
 ## Review Levels

@@ -146,6 +146,9 @@ if (
   const host = "127.0.0.1";
   const handler = createAppHandler();
   const server = http.createServer(handler);
+  // Long-running SSE chat turns can exceed Node's default 5-minute requestTimeout.
+  server.requestTimeout = 0;
+  server.setTimeout(0);
   server.listen(port, host, () => {
     console.log(`xtack workbench running at http://${host}:${port}`);
   });

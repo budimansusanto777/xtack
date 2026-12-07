@@ -474,14 +474,21 @@ export function normalizeCliStreamLine(engine, rawLine) {
         }
         return events;
       }
-      if (su.step_type === "tool") {
+      const stepType = String(su.step_type || "");
+      const isSubagentStep =
+        Boolean(su.subagent_info) ||
+        (/subagent|delegate/i.test(stepType) && stepType !== "agent_response");
+      if (stepType === "tool" || isSubagentStep || su.tool_name || su.tool_info?.name) {
         return [
           {
             type: "tool",
             stepIndex: su.step_index,
             state: su.state || "ACTIVE",
-            name: su.tool_name || su.tool_info?.name || "tool",
-            parameters: su.tool_info?.parameters || null,
+            name:
+              su.tool_name ||
+              su.tool_info?.name ||
+              (isSubagentStep ? "invoke_subagent" : stepType || "tool"),
+            parameters: su.tool_info?.parameters || su.subagent_info || null,
             output: typeof su.tool_info?.output === "string" ? su.tool_info.output : null,
             durationSeconds: su.duration_seconds ?? null,
           },

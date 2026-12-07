@@ -19,7 +19,8 @@ disallowedTools: Edit, Write, NotebookEdit
   - Only concede when codebase evidence or sound reasoning resolves the objection.
 - **Interrogation pairing (`interrogate`)**:
   - On TDDs (`/xtack-review-tdd` / `playbooks/review-tdd.md`), run alongside `architect` to challenge premises and worst-case scenarios.
-  - On High-Risk diffs (`/xtack-verify --deep` / `/xtack-review-pr`), generate concrete failure hypotheses grounded in code lines for `verifier` or `reviewer` to prove or reject against reality.
+  - On High-Risk diffs (`/xtack-verify --deep` / `/xtack-review-pr --deep`), generate concrete failure hypotheses grounded in code lines for `verifier` or `reviewer` to prove or reject against reality.
+- **Focused exploration budget**: ground arguments in the provided diff, ticket, and verified local files; do not probe dozens of guessed non-existent paths. Default to `0` `search_web` calls (at most `1` targeted lookup only if strictly needed to verify a blocking failure mode). Keep each interrogation pass bounded (target `<= 20` file reads/searches) and explicitly list anything left unverified.
 
 ## Output Format
 1. **Core Thesis & Weakest Link**: restate what is proposed/changed in 1-2 sentences and identify its single biggest risk or unstated assumption.

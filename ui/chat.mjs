@@ -617,6 +617,7 @@ export function createChatController(options) {
       presetName: turn.presetName,
       engine: turn.engine,
       model: turn.actualModel,
+      startedAt: turn.startedAt || null,
       prompt: turn.prompt,
       attachments: turn.attachments || [],
       text: turn.fullText,
@@ -794,6 +795,10 @@ export function createChatController(options) {
       attachmentBlock;
     const attachDirForCli =
       attachments.length > 0 ? sessionAttachmentsDir(session.id) : null;
+    // Save PR reviews inside repoDir/reviews.local (gitignored, outside protected ~/.gemini)
+    // so headless agy/claude turns can write review JSON without hitting config-dir denials.
+    const reviewsWriteDir = path.join(repoDir, "reviews.local");
+    fs.mkdirSync(reviewsWriteDir, { recursive: true });
 
     // When a hybrid session switches engines mid-conversation, pass recent turns from the other engine.
     const priorTurns = Array.isArray(session.turns) ? session.turns : [];
@@ -820,6 +825,7 @@ export function createChatController(options) {
         });
         parts.push(
           `[xtack preset "${preset.name}" (${preset.engine} -> ${effectiveEngine}): ${roleSummary}]`,
+          `[xtack reviews dir: when saving /xtack-review-pr JSON, write to "${reviewsWriteDir}/<reviewKey>.json" (not inside ~/.gemini) and always print the full review summary in chat.]`,
           effectiveEngine === "claude"
             ? `[xtack routing rule: when delegating via the Agent tool, always pass the matching "model" argument from this preset for that role (e.g. model: "${preset.models.explorer}" for explorer, "${preset.models.architect}" for architect).]`
             : `[xtack routing rule: when delegating via invoke_subagent, pick the closest Model tier for the role's preset model (low/lightweight -> "flash", high/opus -> "pro", otherwise "inherit").]`
@@ -840,17 +846,35 @@ export function createChatController(options) {
       const effectivePrompt = contextBlock
         ? `${commandPrompt}\n\n${contextBlock}`
         : commandPrompt;
+      const realReviewsDir = fs.realpathSync(reviewsWriteDir);
+      const agyAllowRules = [
+        `write_file(${realReviewsDir}/**)`,
+        `edit_file(${realReviewsDir}/**)`,
+      ];
+      if (mode !== "plan" && isExistingDir(session.workspaceDir)) {
+        const realWorkspaceDir = fs.realpathSync(session.workspaceDir);
+        agyAllowRules.push(
+          `write_file(${realWorkspaceDir}/**)`,
+          `edit_file(${realWorkspaceDir}/**)`
+        );
+      }
       // Omit `--agent chief` on agy CLI because custom agent mode strips search/shell/subagent tools;
       // `/xtack-god-mode` already activates chief orchestration with full workspace tools.
+      // Pass scoped `--settings` permissions.allow so headless `agy -p` can save review JSON and
+      // workspace edits even on accounts where `--mode auto` falls back to default mode.
       args.push(
         "-p",
         effectivePrompt,
         "--add-dir",
         session.workspaceDir,
+        "--add-dir",
+        reviewsWriteDir,
         "--model",
         targetModel,
         "--mode",
         mode,
+        "--settings",
+        JSON.stringify({ permissions: { allow: agyAllowRules } }),
         "--output-format",
         "stream-json",
         "--print-timeout",
@@ -889,6 +913,7 @@ export function createChatController(options) {
       if (pluginDir && fs.existsSync(pluginDir)) {
         args.push("--add-dir", pluginDir);
       }
+      args.push("--add-dir", reviewsWriteDir);
       if (attachDirForCli) {
         args.push("--add-dir", attachDirForCli);
       }
@@ -953,6 +978,7 @@ export function createChatController(options) {
       Connection: "keep-alive",
     });
 
+    const startedAt = nowFn();
     sendSse(res, "turn_start", {
       sessionId: session.id,
       presetId: preset.id,
@@ -961,6 +987,7 @@ export function createChatController(options) {
       model: targetModel,
       role,
       mode,
+      startedAt,
     });
 
     const child = (spawnRunner || spawn)(binary, args, {
@@ -988,6 +1015,7 @@ export function createChatController(options) {
       presetName: preset.name,
       engine: effectiveEngine,
       actualModel: targetModel,
+      startedAt,
       prompt,
       attachments: turnUser.attachments,
       fullText: "",

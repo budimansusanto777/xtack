@@ -2727,7 +2727,7 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
     assert.equal(sessRes.status, 201);
     const sessId = sessRes.json().id;
 
-    // Turn 1: MCP-focused prompt routes to agy with the AGY role model.
+    // Turn 1: MCP-focused prompt routes to agy with the AGY role model and scoped --settings allow-rules.
     const t1 = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
       prompt: "Cek Grafana alert untuk T12345",
       presetId: "hybrid-balanced",
@@ -2738,6 +2738,13 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
     assert.equal(
       spawned[0].args[spawned[0].args.indexOf("--model") + 1],
       "gemini-4-neon-high"
+    );
+    const agySettings = JSON.parse(
+      spawned[0].args[spawned[0].args.indexOf("--settings") + 1]
+    );
+    assert.ok(
+      agySettings.permissions.allow.some((r) => /write_file\(.*reviews\.local\/\*\*\)/.test(r)),
+      "agy --settings should allow write_file inside reviews.local"
     );
 
     // Turn 2: Coding prompt routes to claude, injects prior agy handoff + agy MCP bridge,
@@ -2782,4 +2789,42 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
+});
+
+test("agy stream normalizes subagent step_updates and live tool summary distinguishes waiting from active", async () => {
+  const subEv = normalizeCliStreamLine(
+    "agy",
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 57,
+        state: "ACTIVE",
+        step_type: "subagent",
+        subagent_info: { TypeName: "reviewer", Role: "Java Worker Reviewer", Model: "pro" },
+      },
+    })
+  );
+  assert.equal(subEv.length, 1);
+  assert.equal(subEv[0].type, "tool");
+  assert.equal(subEv[0].name, "invoke_subagent");
+  assert.equal(subEv[0].parameters.TypeName, "reviewer");
+
+  const { formatToolSummary } = await import("../js/chat.js");
+  assert.match(
+    formatToolSummary(
+      [{ stepIndex: 1, name: "update_steps", state: "DONE" }],
+      { running: true, preset: { engine: "agy", models: { chief: "gemini-4-neon-high" } } }
+    ),
+    /^Waiting for model \/ subagents \(1 step done\)/
+  );
+  assert.match(
+    formatToolSummary(
+      [
+        { stepIndex: 1, name: "update_steps", state: "DONE" },
+        { stepIndex: 2, name: "invoke_subagent", state: "ACTIVE", parameters: { TypeName: "reviewer", Model: "pro" } },
+      ],
+      { running: true, preset: { engine: "agy", models: { chief: "gemini-4-neon-high" } } }
+    ),
+    /^Running: invoke_subagent: reviewer/
+  );
 });

@@ -372,12 +372,19 @@ export function formatToolSummary(tools = [], { running = false, preset = null, 
   const agentSuffix =
     agentTags.length > 0 ? ` · ${Array.from(new Set(agentTags)).join(", ")}` : "";
   if (running) {
-    const latest = tools[count - 1];
-    const latestMeta = extractAgentMeta(latest, activePreset, parentModel);
-    const label = latestMeta
-      ? `${latest.name}: ${latestMeta.role} (${latestMeta.model})`
-      : latest?.name || "tool";
-    return `Running: ${label} (${count} step${count === 1 ? "" : "s"})`;
+    const active = [...tools]
+      .reverse()
+      .find((t) => t.state !== "DONE" && t.state !== "ERROR");
+    if (active) {
+      const activeMeta = extractAgentMeta(active, activePreset, parentModel);
+      const label = activeMeta
+        ? `${active.name}: ${activeMeta.role} (${activeMeta.model})`
+        : active.name || "tool";
+      return `Running: ${label} (${count} step${count === 1 ? "" : "s"})`;
+    }
+    return `Waiting for model / subagents (${count} step${
+      count === 1 ? "" : "s"
+    } done)${agentSuffix}`;
   }
   const doneCount = tools.filter((t) => t.state === "DONE").length;
   const errCount = tools.filter((t) => t.state === "ERROR").length;
@@ -687,14 +694,48 @@ export function renderChatTurns() {
   scrollChatToBottom(true);
 }
 
+let liveTimerHandle = null;
+let liveStartedAt = 0;
+
+function formatElapsed(ms) {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m ${String(rem).padStart(2, "0")}s`;
+}
+
+function stopLiveElapsedTimer() {
+  if (liveTimerHandle) {
+    clearInterval(liveTimerHandle);
+    liveTimerHandle = null;
+  }
+}
+
+function startLiveElapsedTimer(startedAtMs) {
+  stopLiveElapsedTimer();
+  liveStartedAt = Number(startedAtMs) || Date.now();
+  const tick = () => {
+    const el = $("live-elapsed-badge");
+    if (!el) return;
+    el.textContent = formatElapsed(Date.now() - liveStartedAt);
+  };
+  tick();
+  liveTimerHandle = setInterval(tick, 1000);
+}
+
 export function setChatBusy(busy) {
   state.chatStreaming = busy;
+  if (!busy) stopLiveElapsedTimer();
   $("btn-send-chat").disabled = busy;
   if ($("btn-attach-chat")) $("btn-attach-chat").disabled = busy;
   $("btn-stop-chat").hidden = !busy;
 }
 
-export function mountLiveTurnCards(container, { prompt, attachments = [], presetName, modelLabel }) {
+export function mountLiveTurnCards(
+  container,
+  { prompt, attachments = [], presetName, modelLabel, startedAt = Date.now() }
+) {
   const userEl = document.createElement("article");
   userEl.className = "chat-turn is-user-turn";
   userEl.innerHTML = `<div class="chat-turn-head"><span class="chat-turn-who">You</span><span class="badge badge-neutral">YOU</span></div>${buildAttachmentsHtml(
@@ -706,9 +747,12 @@ export function mountLiveTurnCards(container, { prompt, attachments = [], preset
   liveEl.innerHTML = `
     <div class="chat-turn-head">
       <span class="chat-turn-who">Chief</span>
-      <span class="badge badge-warn" id="live-model-badge">${escapeHtml(
-        `${presetName || "Running"} · ${modelLabel || ""}`
-      )}</span>
+      <div class="badge-group">
+        <span class="badge badge-warn" id="live-model-badge">${escapeHtml(
+          `${presetName || "Running"} · ${modelLabel || ""}`
+        )}</span>
+        <span class="badge badge-neutral num" id="live-elapsed-badge">0s</span>
+      </div>
     </div>
     <details class="chat-tools-drawer" id="live-tools-drawer" hidden>
       <summary id="live-tools-summary">Running...</summary>
@@ -718,6 +762,7 @@ export function mountLiveTurnCards(container, { prompt, attachments = [], preset
     <div class="chat-turn-body chat-markdown" id="live-body">Running turn...</div>
   `;
   container.append(userEl, liveEl);
+  startLiveElapsedTimer(startedAt);
   scrollChatToBottom(true);
 }
 
@@ -852,6 +897,7 @@ export async function consumeChatSse(res, { sessionId, container, resultBox, pre
         attachments: payload.attachments || [],
         presetName,
         modelLabel: liveModel,
+        startedAt: payload.startedAt || Date.now(),
       });
       if (Array.isArray(payload.tools)) {
         for (const t of payload.tools) liveTools.set(t.stepIndex, t);
@@ -869,6 +915,7 @@ export async function consumeChatSse(res, { sessionId, container, resultBox, pre
       }
     } else if (evName === "turn_start") {
       if (payload.model) liveModel = payload.model;
+      if (payload.startedAt) startLiveElapsedTimer(payload.startedAt);
       const engTag = payload.engine === "agy" ? "AGY" : payload.engine === "claude" ? "Claude" : "";
       const badge = $("live-model-badge");
       if (badge) {
