@@ -66,11 +66,16 @@ server.tool(
 
 server.tool(
   "phab_get_diff",
-  "Fetch a Phabricator Differential revision (metadata, comments, and optional raw diff) by ID such as D12345.",
+  "Fetch a Phabricator Differential revision (metadata, comments, and optional raw diff, file summary, or filtered file diffs) by ID such as D12345.",
   getDiffShape,
-  async ({ id, include_raw_diff }) => {
+  async ({ id, include_raw_diff, summary_only, files }) => {
     try {
-      return toTextResult(await getClient().getDiff(id, include_raw_diff));
+      return toTextResult(
+        await getClient().getDiff(id, include_raw_diff, {
+          summaryOnly: summary_only,
+          files,
+        })
+      );
     } catch (err) {
       return toErrorResult(err);
     }

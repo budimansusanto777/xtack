@@ -5,7 +5,10 @@ import { apiJson } from "./api.js";
 
 export async function loadWorkspaceMemory() {
   const dir =
-    $("workspace-dir")?.value?.trim() || state.status?.defaultWorkspaceDir || "";
+    state.workspaceMemory?.workspaceDir ||
+    state.projectsRoot ||
+    state.status?.defaultWorkspaceDir ||
+    "";
   const data = await apiJson(
     `/api/memory?workspaceDir=${encodeURIComponent(dir)}`
   );
@@ -29,7 +32,7 @@ export async function saveWorkspaceMemory() {
   const box = $("memory-save-result");
   const dir =
     state.workspaceMemory?.workspaceDir ||
-    $("workspace-dir")?.value?.trim() ||
+    state.projectsRoot ||
     "";
   try {
     const res = await apiJson("/api/memory", {
@@ -52,7 +55,7 @@ export async function compactWorkspaceMemory() {
   const box = $("memory-save-result");
   const dir =
     state.workspaceMemory?.workspaceDir ||
-    $("workspace-dir")?.value?.trim() ||
+    state.projectsRoot ||
     "";
   try {
     const res = await apiJson("/api/memory/compact", {

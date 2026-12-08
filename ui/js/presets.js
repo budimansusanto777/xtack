@@ -209,6 +209,9 @@ export function renderPresetDetail() {
   $("preset-name").value = p.name;
   $("preset-engine").value = p.engine;
   $("preset-desc").value = p.description || "";
+  if ($("preset-diff-mode")) {
+    $("preset-diff-mode").value = p.diffMode === "summary" ? "summary" : "full";
+  }
   if (p.engine === "hybrid" && !p.roleEngines) {
     p.roleEngines = { ...HYBRID_DEFAULT_ROLE_ENGINES };
   }
@@ -316,6 +319,7 @@ export function createNewPreset() {
     id,
     name: `Custom Preset ${state.presets.length + 1}`,
     engine: "agy",
+    diffMode: "full",
     description: "Custom role-to-model routing preset.",
     models: Object.fromEntries(CHAT_ROLES.map((r) => [r, fallback])),
     builtIn: false,

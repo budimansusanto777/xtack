@@ -2496,6 +2496,56 @@ test("GET /api/tickets includes parsed board summary fields", async () => {
   }
 });
 
+test("GET /api/tickets without ?dir= auto-scans configured Projects Root and nested repo subfolders", async () => {
+  const fx = setupFixture();
+  try {
+    const projectsRoot = path.join(fx.root, "projects");
+    const repoA = path.join(projectsRoot, "chermes");
+    const repoB = path.join(projectsRoot, "midas", "paymentout-impl");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+    fs.mkdirSync(path.join(projectsRoot, "node_modules", "ignored-pkg"), { recursive: true });
+
+    fs.writeFileSync(
+      path.join(repoA, "ticket-T101.md"),
+      "# T101: Fix chermes\n\n## Progress\nCurrent State: IMPLEMENTING\n"
+    );
+    fs.writeFileSync(
+      path.join(repoB, "ticket-T202.md"),
+      "# T202: Retry guard\n\n## Progress\nCurrent State: VERIFYING\n"
+    );
+    fs.writeFileSync(
+      path.join(projectsRoot, "node_modules", "ignored-pkg", "ticket-T999.md"),
+      "# T999: Should be ignored\n"
+    );
+
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      defaultWorkspaceDir: fx.workspaceDir,
+      env: {},
+    });
+
+    await invoke(handler, "PUT", "/api/projects/roots", {
+      rootPath: projectsRoot,
+    });
+
+    const listRes = await invoke(handler, "GET", "/api/tickets");
+    assert.equal(listRes.status, 200);
+    const body = listRes.json();
+    assert.equal(body.rootPath, path.resolve(projectsRoot));
+    const names = body.tickets.map((t) => t.name).sort();
+    assert.deepEqual(names, ["ticket-T101.md", "ticket-T202.md"]);
+    const t202 = body.tickets.find((t) => t.name === "ticket-T202.md");
+    assert.equal(t202.project, path.join("midas", "paymentout-impl"));
+    assert.equal(t202.dir, path.resolve(repoB));
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
 test("POST /api/chat/tickets/append-summary appends a Chat Summary section and rejects bad input", async () => {
   const fx = setupFixture();
   try {
@@ -2827,4 +2877,81 @@ test("agy stream normalizes subagent step_updates and live tool summary distingu
     ),
     /^Running: invoke_subagent: reviewer/
   );
+});
+
+test("preset diffMode defaults cleanly and injects summary-first instructions unless --full overrides", async () => {
+  const fx = setupFixture();
+  try {
+    const spawned = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: true, stdout: "1.0.0\n", stderr: "" }),
+      chatSpawnRunner: (_bin, args) => {
+        spawned.push(args);
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {};
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              event: "result",
+              result: { conversation_id: "conv-diff-1", status: "SUCCESS", response: "OK" },
+            }) + "\n"
+          );
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+
+    const presetsRes = await invoke(handler, "GET", "/api/presets");
+    assert.equal(presetsRes.status, 200);
+    const fast = presetsRes.json().presets.find((p) => p.id === "agy-fast");
+    const balanced = presetsRes.json().presets.find((p) => p.id === "agy-balanced");
+    assert.equal(fast.diffMode, "summary");
+    assert.equal(balanced.diffMode, "full");
+
+    // Save balanced preset with summary diffMode via PUT /api/presets/:id
+    const saveRes = await invoke(handler, "PUT", "/api/presets/agy-balanced", {
+      ...balanced,
+      diffMode: "summary",
+    });
+    assert.equal(saveRes.status, 200);
+    assert.equal(saveRes.json().preset.diffMode, "summary");
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      title: "Diff Mode Test",
+      presetId: "agy-balanced",
+    });
+    const sessId = sessRes.json().id;
+
+    // Turn 1: preset diffMode=summary injects summary-first hint
+    await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "review D123",
+      presetId: "agy-balanced",
+    });
+    assert.match(spawned[0][spawned[0].indexOf("-p") + 1], /\[xtack diff mode: summary-first/);
+
+    // Turn 2: explicit --full overrides preset summary mode
+    await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "review D123 --full",
+      presetId: "agy-balanced",
+    });
+    assert.doesNotMatch(
+      spawned[1][spawned[1].indexOf("-p") + 1],
+      /\[xtack diff mode: summary-first/
+    );
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
 });

@@ -101,12 +101,26 @@ const STATE_COLOR = {
   unknown: "gray",
 };
 
+const SKIP_SCAN_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "target",
+  "build",
+  ".next",
+  ".turbo",
+]);
+
 /** ticket-*.md listing and reading inside a workspace directory. */
 export function createTicketsRoutes(ctx) {
-  const { defaultWorkspaceDir } = ctx;
+  const { defaultWorkspaceDir, projects } = ctx;
 
   function resolveWorkspaceDir(rawDir) {
-    const target = path.resolve((rawDir || "").trim() || defaultWorkspaceDir);
+    const fallback =
+      (rawDir || "").trim() ||
+      projects?.readProjectsRootPath?.() ||
+      defaultWorkspaceDir;
+    const target = path.resolve(fallback);
     if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
       throw Object.assign(new Error(`Workspace directory not found: ${target}`), {
         status: 400,
@@ -115,38 +129,70 @@ export function createTicketsRoutes(ctx) {
     return target;
   }
 
+  function readTicketsInDir(scanDir, rootDir) {
+    const rel = path.relative(rootDir, scanDir);
+    const projectLabel = rel || path.basename(scanDir);
+    return fs
+      .readdirSync(scanDir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && TICKET_FILE_RE.test(entry.name))
+      .map((entry) => {
+        const full = path.join(scanDir, entry.name);
+        const st = fs.statSync(full);
+        let summary = { title: entry.name, state: "unknown", nextStep: null, externalOps: null };
+        try {
+          summary = parseTicketSummary(fs.readFileSync(full, "utf8"), entry.name);
+        } catch {
+          // fail soft: keep defaults above
+        }
+        return {
+          name: entry.name,
+          dir: scanDir,
+          project: projectLabel,
+          size: st.size,
+          mtimeIso: st.mtime.toISOString(),
+          title: summary.title,
+          state: summary.state,
+          stateColor: STATE_COLOR[summary.state] || "gray",
+          nextStep: summary.nextStep,
+          externalOps: summary.externalOps,
+        };
+      });
+  }
+
+  function scanTicketsTree(rootDir, maxDepth) {
+    const out = [];
+    const visit = (dir, depth) => {
+      out.push(...readTicketsInDir(dir, rootDir));
+      if (depth >= maxDepth) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        if (ent.name.startsWith(".") || SKIP_SCAN_DIRS.has(ent.name)) continue;
+        visit(path.join(dir, ent.name), depth + 1);
+      }
+    };
+    visit(rootDir, 0);
+    return out.sort((a, b) => b.mtimeIso.localeCompare(a.mtimeIso));
+  }
+
   /** @returns {Promise<boolean>} true when the request was handled. */
   return async function handle(req, res, { method, pathname, reqUrl }) {
     if (method === "GET" && pathname === "/api/tickets") {
-      const dir = resolveWorkspaceDir(reqUrl.searchParams.get("dir"));
-      const files = fs
-        .readdirSync(dir, { withFileTypes: true })
-        .filter(
-          (entry) =>
-            entry.isFile() && TICKET_FILE_RE.test(entry.name)
-        )
-        .map((entry) => {
-          const full = path.join(dir, entry.name);
-          const st = fs.statSync(full);
-          let summary = { title: entry.name, state: "unknown", nextStep: null, externalOps: null };
-          try {
-            summary = parseTicketSummary(fs.readFileSync(full, "utf8"), entry.name);
-          } catch {
-            // fail soft: keep defaults above
-          }
-          return {
-            name: entry.name,
-            size: st.size,
-            mtimeIso: st.mtime.toISOString(),
-            title: summary.title,
-            state: summary.state,
-            stateColor: STATE_COLOR[summary.state] || "gray",
-            nextStep: summary.nextStep,
-            externalOps: summary.externalOps,
-          };
-        })
-        .sort((a, b) => b.mtimeIso.localeCompare(a.mtimeIso));
-      return sendJson(res, 200, { dir, tickets: files });
+      const explicitDir = (reqUrl.searchParams.get("dir") || "").trim();
+      const configuredRoot = projects?.readProjectsRootPath?.() || "";
+      const dir = resolveWorkspaceDir(explicitDir);
+      const scanMultiRepo = !explicitDir && Boolean(configuredRoot);
+      const files = scanTicketsTree(dir, scanMultiRepo ? 2 : 0);
+      return sendJson(res, 200, {
+        dir,
+        rootPath: configuredRoot,
+        tickets: files,
+      });
     }
 
     if (method === "GET" && pathname === "/api/tickets/file") {

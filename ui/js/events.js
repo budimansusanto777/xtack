@@ -4,7 +4,7 @@ import { $, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { loadGrafanaInspect, loadStatus, renderStatus } from "./setup.js";
 import { selectRole } from "./roles.js";
-import { loadTickets } from "./tickets.js";
+import { loadTickets, openSelectedTicketInChat } from "./tickets.js";
 import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
 import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
 import { clearProjectsRoot, pickProjectsRoot } from "./projects.js";
@@ -12,6 +12,111 @@ import { compactWorkspaceMemory, loadWorkspaceMemory, saveWorkspaceMemory } from
 import { closeSaveSummaryPanel, createNewChatSession, deleteCurrentChatSession, executePruneChats, openChatRenameBar, openSaveSummaryPanel, queueChatAttachments, refreshPrunePreview, renderChatHeader, saveChatRename, saveSummaryToMemory, saveSummaryToTicket, sendChatTurn, syncChatPresetOptions, togglePruneBar } from "./chat.js";
 
 export function wireEvents() {
+  const appShell = document.querySelector(".app-shell");
+  const setNavCollapsed = (collapsed) => {
+    appShell?.classList.toggle("is-nav-collapsed", collapsed);
+    if ($("btn-expand-nav")) $("btn-expand-nav").hidden = !collapsed;
+    try {
+      localStorage.setItem("xtack-nav-collapsed", collapsed ? "1" : "0");
+    } catch {
+      // Ignore storage errors in private mode.
+    }
+  };
+  try {
+    if (localStorage.getItem("xtack-nav-collapsed") === "1") {
+      setNavCollapsed(true);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  $("btn-collapse-nav")?.addEventListener("click", () => setNavCollapsed(true));
+  $("btn-expand-nav")?.addEventListener("click", () => setNavCollapsed(false));
+
+  const chatLayout = $("chat-layout");
+  const setSessionsCollapsed = (collapsed) => {
+    chatLayout?.classList.toggle("is-sessions-collapsed", collapsed);
+    try {
+      localStorage.setItem("xtack-sessions-collapsed", collapsed ? "1" : "0");
+    } catch {
+      // Ignore storage errors.
+    }
+  };
+  try {
+    if (localStorage.getItem("xtack-sessions-collapsed") === "1") {
+      setSessionsCollapsed(true);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  $("btn-toggle-sessions")?.addEventListener("click", () => {
+    setSessionsCollapsed(!chatLayout?.classList.contains("is-sessions-collapsed"));
+  });
+  $("btn-hide-sessions")?.addEventListener("click", () => setSessionsCollapsed(true));
+
+  const reviewsLayout = $("reviews-layout");
+  const setReviewsCollapsed = (collapsed) => {
+    reviewsLayout?.classList.toggle("is-reviews-collapsed", collapsed);
+    try {
+      localStorage.setItem("xtack-reviews-collapsed", collapsed ? "1" : "0");
+    } catch {
+      // Ignore storage errors.
+    }
+  };
+  try {
+    if (localStorage.getItem("xtack-reviews-collapsed") === "1") {
+      setReviewsCollapsed(true);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  $("btn-toggle-reviews")?.addEventListener("click", () => {
+    setReviewsCollapsed(!reviewsLayout?.classList.contains("is-reviews-collapsed"));
+  });
+  $("btn-hide-reviews")?.addEventListener("click", () => setReviewsCollapsed(true));
+
+  document.addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
+      event.preventDefault();
+      setNavCollapsed(!appShell?.classList.contains("is-nav-collapsed"));
+    }
+  });
+
+  $("btn-chat-info")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const pop = $("chat-info-popover");
+    if (!pop) return;
+    const nextOpen = pop.hidden;
+    pop.hidden = !nextOpen;
+    $("btn-chat-info")?.setAttribute("aria-expanded", String(nextOpen));
+    if ($("chat-more-menu")) $("chat-more-menu").hidden = true;
+  });
+
+  $("btn-chat-more")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const menu = $("chat-more-menu");
+    if (!menu) return;
+    const nextOpen = menu.hidden;
+    menu.hidden = !nextOpen;
+    $("btn-chat-more")?.setAttribute("aria-expanded", String(nextOpen));
+    if ($("chat-info-popover")) $("chat-info-popover").hidden = true;
+  });
+
+  document.addEventListener("click", (event) => {
+    const target = /** @type {Node | null} */ (event.target);
+    const infoPop = $("chat-info-popover");
+    if (infoPop && !infoPop.hidden && !infoPop.contains(target) && event.target !== $("btn-chat-info")) {
+      infoPop.hidden = true;
+      $("btn-chat-info")?.setAttribute("aria-expanded", "false");
+    }
+    const moreMenu = $("chat-more-menu");
+    if (moreMenu && !moreMenu.hidden && !moreMenu.contains(target) && event.target !== $("btn-chat-more")) {
+      moreMenu.hidden = true;
+      $("btn-chat-more")?.setAttribute("aria-expanded", "false");
+    }
+  });
+
+  $("btn-ticket-open-chat")?.addEventListener("click", openSelectedTicketInChat);
+
   $("btn-refresh-status").addEventListener("click", () => {
     loadStatus().catch((err) =>
       setResultBox($("grafana-test-result"), "err", err.message)
@@ -266,10 +371,7 @@ export function wireEvents() {
     $("persona-dirty-badge").hidden = false;
   });
 
-  $("tickets-scan-form").addEventListener("submit", (event) => {
-    event.preventDefault();
-    loadTickets();
-  });
+  $("btn-refresh-tickets")?.addEventListener("click", loadTickets);
 
   $("grafana-inspect-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -363,6 +465,11 @@ export function wireEvents() {
     if (!state.presetDraft) return;
     switchDraftEngine($("preset-engine").value);
   });
+  $("preset-diff-mode")?.addEventListener("change", () => {
+    if (!state.presetDraft) return;
+    state.presetDraft.diffMode =
+      $("preset-diff-mode").value === "summary" ? "summary" : "full";
+  });
   $("btn-save-preset").addEventListener("click", saveSelectedPreset);
   $("btn-delete-preset").addEventListener("click", deleteSelectedPreset);
   $("btn-use-preset-chat").addEventListener("click", () => {
@@ -383,7 +490,10 @@ export function wireEvents() {
     if (chosenId) selectPreset(chosenId);
     state.activateTab?.("tab-presets");
   });
-  $("btn-rename-chat").addEventListener("click", openChatRenameBar);
+  $("btn-rename-chat").addEventListener("click", () => {
+    if ($("chat-more-menu")) $("chat-more-menu").hidden = true;
+    openChatRenameBar();
+  });
   $("btn-cancel-rename-chat").addEventListener("click", () => {
     $("chat-rename-bar").hidden = true;
   });
@@ -396,7 +506,10 @@ export function wireEvents() {
       $("chat-rename-bar").hidden = true;
     }
   });
-  $("btn-delete-chat").addEventListener("click", deleteCurrentChatSession);
+  $("btn-delete-chat").addEventListener("click", () => {
+    if ($("chat-more-menu")) $("chat-more-menu").hidden = true;
+    deleteCurrentChatSession();
+  });
   $("btn-save-chat-summary").addEventListener("click", openSaveSummaryPanel);
   $("btn-summary-cancel").addEventListener("click", closeSaveSummaryPanel);
   $("btn-summary-save-memory").addEventListener("click", saveSummaryToMemory);

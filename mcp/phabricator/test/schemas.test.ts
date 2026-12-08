@@ -58,6 +58,15 @@ test("task/diff/search shapes: ids are strings (format checked by parsePhabId), 
   assert.ok(z.object(getTaskShape).safeParse({ id: "T123" }).success);
   assert.equal(z.object(getTaskShape).safeParse({ id: 123 }).success, false);
   assert.equal(z.object(getDiffShape).parse({ id: "D42" }).include_raw_diff, true);
+  assert.equal(z.object(getDiffShape).parse({ id: "D42" }).summary_only, false);
+  assert.deepEqual(
+    z.object(getDiffShape).parse({ id: "D42", summary_only: true, files: ["a.ts"] }).files,
+    ["a.ts"]
+  );
+  assert.equal(
+    z.object(getDiffShape).safeParse({ id: "D42", files: [""] }).success,
+    false
+  );
   const search = z.object(searchTasksShape);
   assert.ok(search.safeParse({ limit: 50 }).success);
   for (const limit of [0, 51, 1.5]) {

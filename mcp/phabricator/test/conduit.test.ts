@@ -7,9 +7,11 @@ import test from "node:test";
 import {
   createConduitClient,
   createMtlsAgentProvider,
+  filterRawDiffByFiles,
   normalizeApiUrl,
   parsePhabId,
   resolveConduitConfig,
+  summarizeRawDiff,
 } from "../src/conduit.js";
 
 test("parsePhabId handles prefixed and numeric IDs and rejects invalid values", () => {
@@ -540,4 +542,78 @@ test("getTask follows transaction.search cursor pages with a cap", async () => {
   assert.equal(pagesServed, 10);
   assert.equal(capped.comments.length, 10);
   assert.equal(capped.commentsTruncated, true);
+});
+
+const SAMPLE_MULTI_DIFF = [
+  "diff --git a/src/Worker.java b/src/Worker.java",
+  "index 111..222 100644",
+  "--- a/src/Worker.java",
+  "+++ b/src/Worker.java",
+  "@@ -10,2 +10,3 @@ class Worker {",
+  "   void run() {}",
+  "+  void stop() {}",
+  " }",
+  "diff --git a/package-lock.json b/package-lock.json",
+  "index 333..444 100644",
+  "--- a/package-lock.json",
+  "+++ b/package-lock.json",
+  "@@ -1,2 +1,1 @@",
+  "-old1",
+  "-old2",
+  "+new1",
+  "diff --git a/old/obsolete.txt b/old/obsolete.txt",
+  "deleted file mode 100644",
+  "--- a/old/obsolete.txt",
+  "+++ /dev/null",
+  "@@ -1,2 +0,0 @@",
+  "-bye",
+  "-world",
+].join("\n");
+
+test("summarizeRawDiff and filterRawDiffByFiles preserve paths, counts, and exact diff hunks", () => {
+  const summary = summarizeRawDiff(SAMPLE_MULTI_DIFF);
+  assert.deepEqual(summary, [
+    { path: "src/Worker.java", additions: 1, deletions: 0 },
+    { path: "package-lock.json", additions: 1, deletions: 2 },
+    { path: "old/obsolete.txt", additions: 0, deletions: 2 },
+  ]);
+
+  const filtered = filterRawDiffByFiles(SAMPLE_MULTI_DIFF, [
+    "b/src/Worker.java",
+    "old/obsolete.txt",
+  ]);
+  assert.deepEqual(filtered.matchedFiles, ["src/Worker.java", "old/obsolete.txt"]);
+  assert.match(filtered.rawDiff, /\+  void stop\(\) \{\}/);
+  assert.match(filtered.rawDiff, /-bye/);
+  assert.doesNotMatch(filtered.rawDiff, /package-lock\.json/);
+});
+
+test("getDiff supports summaryOnly and files filter without breaking full rawDiff default", async () => {
+  const { fakeFetch } = fakeConduit({
+    "differential.revision.search": () => ({
+      data: [{ id: 123, phid: "PHID-DREV-123", fields: { diffPHID: "PHID-DIFF-9" } }],
+    }),
+    "transaction.search": () => ({ data: [], cursor: { after: null } }),
+    "differential.diff.search": () => ({ data: [{ id: 9, phid: "PHID-DIFF-9" }] }),
+    "differential.getrawdiff": () => SAMPLE_MULTI_DIFF,
+  });
+  const client = createConduitClient(
+    { apiUrl: "https://phab.internal", token: "tok" },
+    fakeFetch
+  );
+
+  const full = await client.getDiff("D123", true);
+  assert.equal(full.rawDiff, SAMPLE_MULTI_DIFF);
+
+  const summaryRes = await client.getDiff("D123", true, { summaryOnly: true });
+  assert.equal(summaryRes.rawDiff, null);
+  assert.equal(summaryRes.totalFiles, 3);
+  assert.equal(summaryRes.fileSummary?.[0].path, "src/Worker.java");
+
+  const filteredRes = await client.getDiff("D123", true, {
+    files: ["src/Worker.java"],
+  });
+  assert.deepEqual(filteredRes.matchedFiles, ["src/Worker.java"]);
+  assert.match(filteredRes.rawDiff || "", /void stop/);
+  assert.doesNotMatch(filteredRes.rawDiff || "", /package-lock/);
 });

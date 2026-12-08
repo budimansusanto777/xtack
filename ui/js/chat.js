@@ -61,9 +61,25 @@ export function renderChatHeader() {
   syncChatModeControl(preset);
   updateChatRuntimeBanner(preset);
   const usageEl = $("chat-usage-total");
+  const totals = sumSessionUsage(sess.turns || []);
+  const totalLine = formatUsageLine(totals);
   if (usageEl) {
-    const totalLine = formatUsageLine(sumSessionUsage(sess.turns || []));
-    usageEl.textContent = totalLine ? `Token usage this session: ${totalLine}` : "";
+    usageEl.textContent = totalLine || "No token usage recorded yet";
+  }
+  const pillLabel = $("chat-info-pill-label");
+  if (pillLabel) {
+    const engShort =
+      preset?.engine === "claude"
+        ? "CLAUDE"
+        : preset?.engine === "hybrid"
+        ? "HYBRID"
+        : "AGY";
+    const fmtK = (n) => (n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
+    const usageShort =
+      totals.input || totals.output
+        ? ` · ${fmtK(totals.input || 0)}/${fmtK(totals.output || 0)}`
+        : "";
+    pillLabel.textContent = `${engShort}${usageShort}`;
   }
 }
 
@@ -192,6 +208,8 @@ export async function selectChatSession(id) {
   }
   $("chat-banner").hidden = true;
   $("chat-rename-bar").hidden = true;
+  if ($("chat-info-popover")) $("chat-info-popover").hidden = true;
+  if ($("chat-more-menu")) $("chat-more-menu").hidden = true;
   const sess = await apiJson(`/api/chat/sessions/${encodeURIComponent(id)}`);
   state.currentSession = sess;
   $("chat-mode-select").value = sess.mode || "auto";
@@ -1159,7 +1177,7 @@ export async function saveSummaryToTicket() {
   const text = $("chat-summary-text")?.value.trim();
   if (!sess || !text || !state.selectedTicket) return;
   const resultBox = $("chat-summary-result");
-  const dir = $("workspace-dir")?.value.trim() || sess.workspaceDir;
+  const dir = sess.workspaceDir || state.projectsRoot;
   try {
     await apiJson("/api/chat/tickets/append-summary", {
       method: "POST",

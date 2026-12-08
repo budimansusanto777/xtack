@@ -12,11 +12,12 @@ Review a teammate's Phabricator Differential (`Dxxxx`) or GitHub PR, scale revie
 1. **Parse Target & Severity Levels**:
    - **Phabricator Differential**: `D<num>`, numeric ID when in Phabricator context, or Phabricator `.../D<num>` URL.
    - **GitHub PR**: `#<num>`, `<owner>/<repo>#<num>`, or `https://github.com/<owner>/<repo>/pull/<num>`.
-   - Parse optional `--level=...` filter (`high`, `medium`, `low`; aliases: `blocking` -> `high`, `design` -> `medium`, `nit` -> `low`; default `high,medium,low` unless overridden in `personas.local/reviewer.md`) and optional `--deep` flag (explicitly pairs `challenger` alongside `reviewer`).
+   - Parse optional `--level=...` filter (`high`, `medium`, `low`; aliases: `blocking` -> `high`, `design` -> `medium`, `nit` -> `low`; default `high,medium,low` unless overridden in `personas.local/reviewer.md`), optional `--deep` flag (explicitly pairs `challenger` alongside `reviewer`), and optional `--summary` / `--full` diff loading flags.
 
 2. **Fetch Diff & Metadata (Read-Only)**:
-   - **Phabricator**: call `phab_get_diff` (`include_raw_diff: true`), plus `phab_get_task` if a `Txxxx` task is linked.
-   - **GitHub**: discover `gh` via `PATH` (`command -v gh`) and verify auth (`gh auth status`) first. Fetch PR metadata (`gh pr view <ref> --json number,title,body,url,headRefOid,baseRefName,headRefName,files,comments,reviews`) and unified diff (`gh pr diff <ref>`). Resolve `owner/repo` via `gh repo view` if `#<num>` omitted it. Stop with an actionable error if `gh` is missing or unauthenticated.
+   - **Phabricator (`--full`, default unless `--summary` or preset `summary` mode is active)**: call `phab_get_diff` (`include_raw_diff: true`), plus `phab_get_task` if a `Txxxx` task is linked.
+   - **Phabricator (`--summary` or preset `diffMode=summary`)**: call `phab_get_diff` with `include_raw_diff: true, summary_only: true` first to inspect `fileSummary` (`path`, `additions`, `deletions`), then call `phab_get_diff` with `files: [...]` only for relevant code/config files (skipping lockfiles, generated files, and repetitive boilerplate). Original hunk line numbers remain intact for accurate inline comments.
+   - **GitHub**: discover `gh` via `PATH` (`command -v gh`) and verify auth (`gh auth status`) first. Fetch PR metadata (`gh pr view <ref> --json number,title,body,url,headRefOid,baseRefName,headRefName,files,comments,reviews`) and unified diff (`gh pr diff <ref>`, or in `summary` mode inspect `files` / `gh pr diff <ref> --stat` first and fetch `gh pr diff <ref> -- <paths>`). Resolve `owner/repo` via `gh repo view` if `#<num>` omitted it. Stop with an actionable error if `gh` is missing or unauthenticated.
    - Also inspect surrounding functions, callers, and tests locally when the target repository is checked out.
 
 3. **Assess Complexity & Risk (Automatic Agent Sizing)**:

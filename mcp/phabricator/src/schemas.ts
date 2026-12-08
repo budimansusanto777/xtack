@@ -29,6 +29,15 @@ export const getDiffShape = {
     .boolean()
     .default(true)
     .describe("Whether to also fetch the raw unified diff"),
+  summary_only: z
+    .boolean()
+    .default(false)
+    .describe("When true, omit rawDiff and return per-file path and line-change counts only"),
+  files: z
+    .array(z.string().min(1))
+    .max(100)
+    .optional()
+    .describe("Optional repo-relative file paths to filter rawDiff to specific files only"),
 };
 
 export const createTaskShape = {

@@ -309,6 +309,121 @@ export function httpsPostForm(
   });
 }
 
+export interface DiffFileSummary {
+  path: string;
+  additions: number;
+  deletions: number;
+  binary?: boolean;
+}
+
+interface ParsedDiffSection {
+  path: string;
+  oldPath: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  text: string;
+}
+
+function stripDiffPrefix(rawPath: string): string {
+  return rawPath.trim().replace(/^(?:a|b)\//, "").replace(/^\.\//, "");
+}
+
+function parseUnifiedDiffSections(rawDiff: string): ParsedDiffSection[] {
+  const text = String(rawDiff || "");
+  if (!text.trim()) return [];
+  const lines = text.split(/\r?\n/);
+  const chunks: string[][] = [];
+  let current: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ") && current.length > 0) {
+      chunks.push(current);
+      current = [line];
+      continue;
+    }
+    current.push(line);
+  }
+  if (current.length > 0) chunks.push(current);
+
+  return chunks.map((chunkLines) => {
+    let oldPath = "";
+    let newPath = "";
+    let additions = 0;
+    let deletions = 0;
+    let binary = false;
+    let inHunk = false;
+
+    for (const line of chunkLines) {
+      if (line.startsWith("diff --git ")) {
+        const match = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+        if (match) {
+          oldPath = match[1];
+          newPath = match[2];
+        }
+        inHunk = false;
+      } else if (line.startsWith("--- ")) {
+        const p = line.slice(4).trim();
+        if (p !== "/dev/null") oldPath = stripDiffPrefix(p);
+      } else if (line.startsWith("+++ ")) {
+        const p = line.slice(4).trim();
+        newPath = p === "/dev/null" ? "" : stripDiffPrefix(p);
+      } else if (line.startsWith("Binary files ") || line === "GIT binary patch") {
+        binary = true;
+      } else if (line.startsWith("@@ ")) {
+        inHunk = true;
+      } else if (inHunk) {
+        if (line.startsWith("+") && !line.startsWith("+++ ")) additions++;
+        else if (line.startsWith("-") && !line.startsWith("--- ")) deletions++;
+      }
+    }
+
+    const filePath = newPath || oldPath || "(unknown)";
+    return {
+      path: filePath,
+      oldPath: oldPath || filePath,
+      additions,
+      deletions,
+      binary,
+      text: chunkLines.join("\n"),
+    };
+  });
+}
+
+/**
+ * Summarize a unified rawDiff into per-file path and +/- line counts.
+ */
+export function summarizeRawDiff(rawDiff: string): DiffFileSummary[] {
+  return parseUnifiedDiffSections(rawDiff).map((s) => ({
+    path: s.path,
+    additions: s.additions,
+    deletions: s.deletions,
+    ...(s.binary ? { binary: true } : {}),
+  }));
+}
+
+/**
+ * Filter a unified rawDiff to only sections matching the requested file paths.
+ */
+export function filterRawDiffByFiles(
+  rawDiff: string,
+  requestedFiles: string[]
+): { rawDiff: string; matchedFiles: string[] } {
+  const wanted = new Set(
+    requestedFiles.map((f) => stripDiffPrefix(String(f || ""))).filter(Boolean)
+  );
+  if (wanted.size === 0) {
+    return { rawDiff, matchedFiles: [] };
+  }
+  const sections = parseUnifiedDiffSections(rawDiff).filter(
+    (s) => wanted.has(s.path) || wanted.has(s.oldPath)
+  );
+  return {
+    rawDiff: sections.map((s) => s.text).join("\n"),
+    matchedFiles: sections.map((s) => s.path),
+  };
+}
+
 export function createConduitClient(
   config: ConduitConfig,
   fetchImpl?: typeof fetch
@@ -473,7 +588,11 @@ export function createConduitClient(
     return call<SearchResult>("maniphest.search", { constraints, limit });
   }
 
-  async function getDiff(id: string, includeRawDiff: boolean = true) {
+  async function getDiff(
+    id: string,
+    includeRawDiff: boolean = true,
+    diffOptions: { summaryOnly?: boolean; files?: string[] } = {}
+  ) {
     const numId = parsePhabId(id, "D");
     const revisions = await call<
       SearchResult<{
@@ -509,6 +628,34 @@ export function createConduitClient(
           diffID: diffId,
         });
       }
+    }
+
+    const requestedFiles = Array.isArray(diffOptions.files)
+      ? diffOptions.files.map((f) => String(f || "").trim()).filter(Boolean)
+      : [];
+    if (rawDiff && requestedFiles.length > 0) {
+      const filtered = filterRawDiffByFiles(rawDiff, requestedFiles);
+      return {
+        revision,
+        diffId,
+        comments: transactions.data,
+        commentsTruncated: transactions.truncated,
+        rawDiff: filtered.rawDiff,
+        matchedFiles: filtered.matchedFiles,
+      };
+    }
+
+    if (rawDiff && diffOptions.summaryOnly) {
+      const fileSummary = summarizeRawDiff(rawDiff);
+      return {
+        revision,
+        diffId,
+        comments: transactions.data,
+        commentsTruncated: transactions.truncated,
+        rawDiff: null,
+        fileSummary,
+        totalFiles: fileSummary.length,
+      };
     }
 
     return {

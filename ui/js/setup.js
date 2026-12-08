@@ -215,7 +215,7 @@ export function renderStatus(data) {
   $("exports-preview").textContent =
     g.exportsText || "# Save or configure Grafana settings to generate exports.";
 
-  if (!$("workspace-dir").value) {
+  if ($("workspace-dir") && !$("workspace-dir").value) {
     $("workspace-dir").value = data.defaultWorkspaceDir || data.repoDir;
   }
 

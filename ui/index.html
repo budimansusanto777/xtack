@@ -14,14 +14,25 @@
             <h1 class="brand-title">xtack</h1>
             <span class="brand-sub">Local Workbench</span>
           </div>
-          <button
-            type="button"
-            class="btn btn-secondary btn-sm"
-            id="theme-toggle"
-            aria-pressed="false"
-          >
-            Dark mode
-          </button>
+          <div class="brand-actions">
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              id="theme-toggle"
+              aria-pressed="false"
+            >
+              Dark mode
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              id="btn-collapse-nav"
+              title="Hide menu (Cmd+B)"
+              aria-label="Hide navigation sidebar"
+            >
+              &laquo;
+            </button>
+          </div>
         </div>
 
         <nav class="tabs" role="tablist" aria-label="Workbench sections">
@@ -61,6 +72,25 @@
               <span>Agent Chat</span>
             </span>
             <span id="nav-chat-badge" class="badge badge-neutral num">0</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
+            id="tab-tickets"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-tickets"
+            tabindex="-1"
+            data-tab="tickets"
+          >
+            <span class="nav-label">
+              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M3 2.5h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z" />
+                <path d="M5 6h6M5 9h6M5 12h3.5" />
+              </svg>
+              <span>Tickets</span>
+            </span>
+            <span id="nav-tickets-badge" class="badge badge-neutral num">0</span>
           </button>
           <button
             type="button"
@@ -118,7 +148,6 @@
               </svg>
               <span>Workspace</span>
             </span>
-            <span id="nav-tickets-badge" class="badge badge-neutral num">0</span>
           </button>
           <button
             type="button"
@@ -151,6 +180,15 @@
 
       <div class="main-shell">
         <div class="readiness-strip" aria-label="Environment readiness">
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            id="btn-expand-nav"
+            hidden
+            title="Show menu (Cmd+B)"
+          >
+            &#9776; Menu
+          </button>
           <div id="readiness-pills" class="strip-pills">
             <span class="service-pill">Loading environment status...</span>
           </div>
@@ -436,24 +474,27 @@
             aria-labelledby="tab-reviews"
             hidden
           >
-            <div class="page-head">
-              <div>
+            <div class="chat-topbar">
+              <div class="chat-topbar-left">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-reviews" title="Toggle Saved Queue panel">
+                  Queue
+                </button>
                 <h2>PR Reviews</h2>
-                <p class="helper-text">
-                  Scan saved findings, toggle checkboxes, expand only comments you want to adjust, and post drafts or publish.
-                </p>
               </div>
               <div class="head-actions">
-                <button type="button" class="btn btn-secondary" id="btn-refresh-reviews">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-reviews">
                   Refresh
                 </button>
               </div>
             </div>
 
-            <div class="roles-layout">
-              <aside class="panel rail-panel" aria-label="Saved PR reviews">
+            <div class="roles-layout reviews-layout" id="reviews-layout">
+              <aside class="panel rail-panel" id="reviews-rail" aria-label="Saved PR reviews">
                 <div class="panel-head">
                   <h3>Saved Queue</h3>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-hide-reviews" title="Hide Saved Queue panel" aria-label="Hide Saved Queue panel">
+                    &laquo;
+                  </button>
                 </div>
                 <div id="reviews-list" class="roles-list" role="listbox" aria-label="Select a PR review">
                   <p class="state-msg pad-msg">Loading saved reviews...</p>
@@ -637,45 +678,11 @@
               </div>
             </div>
 
-            <div class="panel-grid two-col">
-              <article class="panel">
-                <div class="panel-head">
-                  <h3>Local Tickets (ticket-*.md / ticket_*.md)</h3>
-                </div>
-                <div class="pad-box">
-                  <form id="tickets-scan-form" class="inline-form">
-                    <div class="field grow">
-                      <label for="workspace-dir">Workspace Directory</label>
-                      <input
-                        id="workspace-dir"
-                        type="text"
-                        placeholder="/path/to/your/repo"
-                      />
-                    </div>
-                    <button type="submit" class="btn btn-primary align-end">
-                      Scan Tickets
-                    </button>
-                  </form>
-
-                  <div id="tickets-list" class="item-list">
-                    <p class="state-msg">Loading tickets...</p>
-                  </div>
-
-                  <div id="ticket-preview-wrap" class="preview-wrap" hidden>
-                    <div class="preview-head">
-                      <h4 id="ticket-preview-title" class="mono"></h4>
-                      <span id="ticket-preview-meta" class="helper-text"></span>
-                    </div>
-                    <div id="ticket-preview-body" class="markdown-view"></div>
-                  </div>
-                </div>
-              </article>
-
-              <article class="panel">
-                <div class="panel-head">
-                  <h3>Grafana Multi-Org Inspector</h3>
-                </div>
-                <div class="pad-box">
+            <div class="panel">
+              <div class="panel-head">
+                <h3>Grafana Multi-Org Inspector</h3>
+              </div>
+              <div class="pad-box">
                   <form id="grafana-inspect-form" class="inline-form">
                     <div class="field">
                       <label for="inspect-org">Organization</label>
@@ -712,7 +719,6 @@
                     </div>
                   </div>
                 </div>
-              </article>
             </div>
 
             <article class="panel memory-card" id="workspace-memory-panel">
@@ -846,19 +852,19 @@
             aria-labelledby="tab-chat"
             hidden
           >
-            <div class="page-head">
-              <div>
+            <div class="chat-topbar">
+              <div class="chat-topbar-left">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-sessions" title="Toggle Sessions panel">
+                  Sessions
+                </button>
                 <h2>Agent Chat</h2>
-                <p class="helper-text">
-                  Runs through Chief (/xtack-god-mode) automatically. Pick a project and preset below, then describe what you need.
-                </p>
               </div>
               <div class="head-actions">
-                <button type="button" class="btn btn-secondary" id="btn-prune-chats">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-prune-chats">
                   Clean Outdated
                 </button>
-                <button type="button" class="btn btn-primary" id="btn-new-chat">
-                  New Session
+                <button type="button" class="btn btn-primary btn-sm" id="btn-new-chat">
+                  + New Session
                 </button>
               </div>
             </div>
@@ -884,10 +890,13 @@
               </div>
             </div>
 
-            <div class="roles-layout">
-              <aside class="panel rail-panel" aria-label="Chat sessions">
+            <div class="roles-layout chat-layout" id="chat-layout">
+              <aside class="panel rail-panel" id="chat-sessions-rail" aria-label="Chat sessions">
                 <div class="panel-head">
                   <h3>Sessions</h3>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-hide-sessions" title="Hide Sessions panel" aria-label="Hide Sessions panel">
+                    &laquo;
+                  </button>
                 </div>
                 <div id="chat-sessions-list" class="roles-list" role="listbox" aria-label="Select a chat session">
                   <p class="state-msg pad-msg">Loading sessions...</p>
@@ -913,27 +922,64 @@
                 </article>
 
                 <div id="chat-detail" class="panel chat-panel" hidden>
-                  <div class="panel-head">
-                    <div>
-                      <h3 id="chat-title">New Chat</h3>
-                      <p id="chat-meta" class="helper-text"></p>
-                      <p id="chat-usage-total" class="helper-text mono"></p>
-                    </div>
-                    <div class="badge-group">
-                      <span id="chat-engine-badge" class="badge badge-neutral">AGY</span>
-                      <span id="chat-model-badge" class="badge badge-neutral mono">-</span>
-                      <button type="button" class="btn btn-secondary btn-sm" id="btn-rename-chat">
-                        Rename
+                  <div class="panel-head chat-head-bar">
+                    <div class="chat-head-left">
+                      <h3 id="chat-title" class="chat-title-compact">New Chat</h3>
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-sm chat-info-pill"
+                        id="btn-chat-info"
+                        aria-expanded="false"
+                        title="Show workspace, model, and token details"
+                      >
+                        <span id="chat-info-pill-label">AGY</span>
+                        <span aria-hidden="true">&#9662;</span>
                       </button>
+                    </div>
+                    <div class="chat-head-actions">
                       <button type="button" class="btn btn-secondary btn-sm" id="btn-save-chat-summary">
                         Save Summary
                       </button>
                       <button type="button" class="btn btn-secondary btn-sm" id="btn-goto-memory">
                         Memory
                       </button>
-                      <button type="button" class="btn btn-secondary btn-sm" id="btn-delete-chat">
-                        Delete
-                      </button>
+                      <div class="chat-more-wrap">
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm"
+                          id="btn-chat-more"
+                          aria-expanded="false"
+                          title="Session actions"
+                        >
+                          &middot;&middot;&middot;
+                        </button>
+                        <div id="chat-more-menu" class="chat-more-menu" hidden>
+                          <button type="button" class="chat-more-item" id="btn-rename-chat">
+                            Rename Session
+                          </button>
+                          <button type="button" class="chat-more-item is-danger" id="btn-delete-chat">
+                            Delete Session
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div id="chat-info-popover" class="chat-info-popover" hidden>
+                    <div class="chat-info-row">
+                      <span class="chat-info-key">Engine &amp; Model</span>
+                      <span class="badge-group">
+                        <span id="chat-engine-badge" class="badge badge-neutral">AGY</span>
+                        <span id="chat-model-badge" class="badge badge-neutral mono">-</span>
+                      </span>
+                    </div>
+                    <div class="chat-info-row">
+                      <span class="chat-info-key">Workspace</span>
+                      <span id="chat-meta" class="helper-text mono"></span>
+                    </div>
+                    <div class="chat-info-row" id="chat-usage-row">
+                      <span class="chat-info-key">Token Usage</span>
+                      <span id="chat-usage-total" class="helper-text mono"></span>
                     </div>
                   </div>
 
@@ -1040,6 +1086,59 @@
           </section>
 
           <section
+            id="panel-tickets"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-tickets"
+            hidden
+          >
+            <div class="chat-topbar">
+              <div class="chat-topbar-left">
+                <h2>Tickets</h2>
+                <span id="tickets-root-label" class="helper-text mono"></span>
+              </div>
+              <div class="head-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-tickets">
+                  Refresh
+                </button>
+              </div>
+            </div>
+
+            <div class="roles-layout">
+              <aside class="panel rail-panel" aria-label="Local tickets">
+                <div class="panel-head">
+                  <h3>Tickets</h3>
+                </div>
+                <div id="tickets-list" class="item-list pad-box-sm">
+                  <p class="state-msg">Loading tickets...</p>
+                </div>
+              </aside>
+
+              <div class="stack-col roles-detail">
+                <article id="ticket-empty-panel" class="panel pad-box">
+                  <h3>Select a Ticket</h3>
+                  <p class="state-msg">
+                    Choose a ticket on the left to inspect its progress checklist, implementation plan, and saved chat summaries.
+                  </p>
+                </article>
+
+                <article id="ticket-preview-wrap" class="panel pad-box" hidden>
+                  <div class="preview-head">
+                    <div>
+                      <h3 id="ticket-preview-title" class="mono"></h3>
+                      <span id="ticket-preview-meta" class="helper-text"></span>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-ticket-open-chat">
+                      Continue in Agent Chat
+                    </button>
+                  </div>
+                  <div id="ticket-preview-body" class="markdown-view"></div>
+                </article>
+              </div>
+            </div>
+          </section>
+
+          <section
             id="panel-presets"
             class="tab-panel"
             role="tabpanel"
@@ -1123,9 +1222,16 @@
                         <option value="hybrid">Hybrid (Claude + AGY MCP)</option>
                       </select>
                     </div>
-                    <div class="field form-span-2">
+                    <div class="field">
                       <label for="preset-desc">Description</label>
                       <input id="preset-desc" type="text" placeholder="Optional note explaining when to pick this preset" />
+                    </div>
+                    <div class="field">
+                      <label for="preset-diff-mode">Default PR Diff Loading</label>
+                      <select id="preset-diff-mode">
+                        <option value="full">Full Diff (load all files at once)</option>
+                        <option value="summary">Summary First (file stats first, then key files)</option>
+                      </select>
                     </div>
                   </div>
                 </div>

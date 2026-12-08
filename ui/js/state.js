@@ -24,6 +24,7 @@ export const state = {
   dirtyPersona: false,
   tickets: [],
   selectedTicket: null,
+  selectedTicketDir: "",
   reviews: [],
   currentReview: null,
   visibleLevels: new Set(["high", "medium", "low"]),

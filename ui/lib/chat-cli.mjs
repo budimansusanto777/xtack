@@ -255,6 +255,7 @@ export function buildDefaultPresets(agyModels = []) {
       id: "agy-balanced",
       name: "Antigravity Balanced",
       engine: "agy",
+      diffMode: "full",
       description:
         "Balanced Antigravity routing: lightweight model for scouting and deeper reasoning for architecture, coding, and audit.",
       models: {
@@ -273,6 +274,7 @@ export function buildDefaultPresets(agyModels = []) {
       id: "agy-fast",
       name: "Antigravity Fast",
       engine: "agy",
+      diffMode: "summary",
       description:
         "Low-latency, low-quota preset across all roles for /xtack-explain, quick diffs, and log lookup.",
       models: {
@@ -291,6 +293,7 @@ export function buildDefaultPresets(agyModels = []) {
       id: "agy-claude",
       name: "Antigravity Claude Tier",
       engine: "agy",
+      diffMode: "full",
       description:
         "Runs Claude models provisioned inside your Antigravity account via agy CLI.",
       models: {
@@ -309,6 +312,7 @@ export function buildDefaultPresets(agyModels = []) {
       id: "claude-balanced",
       name: "Claude Code CLI",
       engine: "claude",
+      diffMode: "full",
       description:
         "Uses Claude CLI tier aliases (sonnet, haiku, opus) that automatically track your latest active Anthropic subscription models.",
       models: {
@@ -327,6 +331,7 @@ export function buildDefaultPresets(agyModels = []) {
       id: "hybrid-balanced",
       name: "Hybrid (Claude + AGY MCP)",
       engine: "hybrid",
+      diffMode: "full",
       description:
         "Assigns MCP roles (explorer, investigator, reviewer) to Antigravity CLI and planning/coding/audit roles (chief, architect, challenger, developer, verifier) to Claude Code CLI.",
       roleEngines: { ...HYBRID_DEFAULT_ROLE_ENGINES },
@@ -371,6 +376,10 @@ export function sanitizePreset(raw, idOverride) {
       { status: 400 }
     );
   }
+  const diffMode =
+    String(raw.diffMode || "full").trim().toLowerCase() === "summary"
+      ? "summary"
+      : "full";
   /** @type {Record<string, string>} */
   const models = {};
   const rawModels = raw.models && typeof raw.models === "object" ? raw.models : {};
@@ -422,6 +431,7 @@ export function sanitizePreset(raw, idOverride) {
     id,
     name,
     engine,
+    diffMode,
     description: String(raw.description || "").trim().slice(0, 300),
     models,
     builtIn: Boolean(raw.builtIn),
