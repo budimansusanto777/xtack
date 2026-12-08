@@ -2657,6 +2657,7 @@ test("chat.js usage helpers normalize engine-specific fields and sum session tot
 
 test("pickHybridEngine routes MCP turns to agy and non-MCP turns to claude", () => {
   assert.equal(pickHybridEngine("/xtack-investigate checkout 500"), "agy");
+  assert.equal(pickHybridEngine("/xtack-post-deploy service=bureau old=v1 new=v2"), "agy");
   assert.equal(pickHybridEngine("/xtack-review-pr D12345"), "agy");
   assert.equal(pickHybridEngine("/xtack-create-ticket timeout bug"), "agy");
   assert.equal(pickHybridEngine("cek alert grafana untuk T12345"), "agy");

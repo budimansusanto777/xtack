@@ -2151,3 +2151,38 @@ details.drawer[open] > summary {
   background: var(--err-bg);
   color: var(--err-fg);
 }
+
+.pd-extra-details summary,
+.pd-params-summary {
+  cursor: pointer;
+}
+
+.pd-params-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-weight: 600;
+}
+
+.pd-params-summary::-webkit-details-marker {
+  display: none;
+}
+
+.pd-params-title::before {
+  content: "▸ ";
+  color: var(--muted);
+}
+
+.pd-params-drawer[open] .pd-params-title::before {
+  content: "▾ ";
+}
+
+.pd-params-form {
+  margin-top: 0.85rem;
+}
+
+.pd-output-panel {
+  height: calc(100vh - 210px);
+  min-height: 380px;
+}

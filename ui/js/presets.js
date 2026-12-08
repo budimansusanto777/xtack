@@ -3,6 +3,7 @@ import { CHAT_ROLES, state } from "./state.js";
 import { $, escapeHtml, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { syncChatPresetOptions } from "./chat.js";
+import { syncPostDeployPresetOptions } from "./post-deploy.js";
 
 export async function loadCliModels(refresh = false) {
   const url = refresh ? "/api/chat/models?refresh=1" : "/api/chat/models";
@@ -16,6 +17,7 @@ export async function loadCliModels(refresh = false) {
     renderPresetRoleRows();
   }
   syncChatPresetOptions();
+  syncPostDeployPresetOptions();
 }
 
 export function renderCliCatalog() {
@@ -74,6 +76,7 @@ export async function loadPresets() {
   }
   renderPresetsList();
   syncChatPresetOptions();
+  syncPostDeployPresetOptions();
 }
 
 export function renderPresetsList() {
@@ -345,6 +348,7 @@ export async function saveSelectedPreset() {
     state.presets = res.presets || [];
     selectPreset(res.preset.id);
     syncChatPresetOptions();
+    syncPostDeployPresetOptions();
     setResultBox(box, "ok", `Saved preset "${res.preset.name}".`);
   } catch (err) {
     setResultBox(box, "err", err.message);
@@ -364,6 +368,7 @@ export async function deleteSelectedPreset() {
     if (state.selectedPresetId) selectPreset(state.selectedPresetId);
     renderPresetsList();
     syncChatPresetOptions();
+    syncPostDeployPresetOptions();
     setResultBox(box, "ok", "Preset deleted.");
   } catch (err) {
     setResultBox(box, "err", err.message);

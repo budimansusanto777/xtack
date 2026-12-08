@@ -300,6 +300,10 @@ export const SKILL_USAGE_HINTS = {
     usage: "/xtack-investigate <symptom | Txxxx | ticket.md> [org=] [since=]",
     example: "/xtack-investigate checkout 500 org=payments since=2h",
   },
+  "xtack-post-deploy": {
+    usage: "/xtack-post-deploy service=<name> old=<ver> new=<ver> [window=30m] [env=prod] [org=] [query=]",
+    example: "/xtack-post-deploy service=orders-api old=v2.4.18 new=v2.4.19 window=30m env=prod",
+  },
   "xtack-explain": {
     usage: "/xtack-explain <file, symbol, or question>",
     example: "/xtack-explain how Grafana mTLS reload works",

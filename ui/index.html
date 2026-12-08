@@ -95,6 +95,23 @@
           <button
             type="button"
             class="tab-btn"
+            id="tab-post-deploy"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-post-deploy"
+            tabindex="-1"
+            data-tab="post-deploy"
+          >
+            <span class="nav-label">
+              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M2 10.5h2.5l2-5 3 7 2-4.5H14" />
+              </svg>
+              <span>Post-Deploy</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
             id="tab-presets"
             role="tab"
             aria-selected="false"
@@ -1150,6 +1167,106 @@
                   </div>
                   <div id="ticket-preview-body" class="markdown-view"></div>
                 </article>
+              </div>
+            </div>
+          </section>
+
+          <section
+            id="panel-post-deploy"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-post-deploy"
+            hidden
+          >
+            <div class="chat-topbar">
+              <div class="chat-topbar-left">
+                <h2>Post-Deploy Analysis</h2>
+                <span class="helper-text">Compare old vs new production versions via Grafana MCP</span>
+              </div>
+              <div class="head-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-post-deploy-open-chat" hidden>
+                  Continue in Agent Chat &rarr;
+                </button>
+              </div>
+            </div>
+
+            <div class="stack-col">
+              <details class="panel pad-box pd-params-drawer" id="pd-params-drawer" open>
+                <summary class="pd-params-summary">
+                  <span class="pd-params-title">Parameters</span>
+                  <span id="pd-params-summary-text" class="helper-text mono"></span>
+                </summary>
+                <form id="post-deploy-form" class="stack-col pd-params-form">
+                  <div class="form-grid">
+                    <div class="field">
+                      <label for="pd-service">Service</label>
+                      <input id="pd-service" type="text" placeholder="e.g. orders-api" required />
+                    </div>
+                    <div class="field">
+                      <label for="pd-old-version">Old Version</label>
+                      <input id="pd-old-version" type="text" placeholder="e.g. v2.4.18" required />
+                    </div>
+                    <div class="field">
+                      <label for="pd-new-version">New Version</label>
+                      <input id="pd-new-version" type="text" placeholder="e.g. v2.4.19" required />
+                    </div>
+                    <div class="field">
+                      <label for="pd-env">Environment</label>
+                      <input id="pd-env" type="text" value="prod" placeholder="prod" />
+                    </div>
+                    <div class="field">
+                      <label for="pd-window">Window</label>
+                      <select id="pd-window">
+                        <option value="15m">Last 15 min</option>
+                        <option value="30m" selected>Last 30 min</option>
+                      </select>
+                    </div>
+                    <div class="field">
+                      <label for="pd-org">Grafana Org (optional)</label>
+                      <input id="pd-org" type="text" placeholder="Default from Setup" />
+                    </div>
+                    <div class="field">
+                      <label for="pd-preset">Preset</label>
+                      <select id="pd-preset"></select>
+                    </div>
+                  </div>
+
+                  <details class="pd-extra-details">
+                    <summary class="helper-text">Extra Labels / Loki Query (optional)</summary>
+                    <div class="field" style="margin-top: 0.65rem;">
+                      <label for="pd-extra-query">Loki selector, full query, or key=value labels</label>
+                      <input
+                        id="pd-extra-query"
+                        type="text"
+                        class="mono"
+                        placeholder='e.g. {environment="prod",product="payments",service="orders-api",team="core"} or product=payments team=core'
+                      />
+                    </div>
+                  </details>
+
+                  <div class="card-actions no-top-margin">
+                    <button type="submit" class="btn btn-primary" id="btn-run-post-deploy">
+                      Run Post-Deploy Check
+                    </button>
+                  </div>
+                </form>
+              </details>
+
+              <div id="post-deploy-result" class="result-box" aria-live="polite" hidden></div>
+
+              <div class="panel chat-panel pd-output-panel" id="post-deploy-output-panel" hidden>
+                <div class="panel-head chat-head-bar">
+                  <div class="chat-head-left">
+                    <h3 id="post-deploy-output-title" class="chat-title-compact">Analysis Output</h3>
+                  </div>
+                  <div class="chat-head-actions">
+                    <span id="post-deploy-output-meta" class="helper-text mono"></span>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-stop-post-deploy" hidden>
+                      Stop
+                    </button>
+                  </div>
+                </div>
+                <div id="post-deploy-messages" class="chat-stream"></div>
               </div>
             </div>
           </section>

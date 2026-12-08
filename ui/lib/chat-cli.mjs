@@ -30,7 +30,7 @@ export const AGY_MODES = new Set(["plan", "accept-edits", "auto", "manual"]);
 export const ENGINES = new Set(["agy", "claude", "hybrid"]);
 
 const HYBRID_MCP_COMMAND_RE =
-  /^\/xtack-(?:investigate|create-ticket)\b|^\/xtack-review-pr\s+D\d+\b/i;
+  /^\/xtack-(?:investigate|post-deploy|create-ticket)\b|^\/xtack-review-pr\s+D\d+\b/i;
 const HYBRID_MCP_DOMAIN_RE =
   /\b(?:phabricator|maniphest|conduit|differential|grafana|loki|promql|prometheus|alertmanager|bigquery|bq|cloud\s*sql|cloud\s*logging|cloud\s*monitoring|gcp)\b|\b[TD]\d{3,}\b/i;
 

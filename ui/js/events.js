@@ -8,6 +8,7 @@ import { deleteSelectedTicket, loadTickets, openSelectedTicketInChat } from "./t
 import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
 import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
 import { clearProjectsRoot, pickProjectsRoot } from "./projects.js";
+import { openPostDeployInChat, runPostDeployCheck, stopPostDeployCheck } from "./post-deploy.js";
 import { compactWorkspaceMemory, loadWorkspaceMemory, saveWorkspaceMemory } from "./memory.js";
 import { closeSaveSummaryPanel, createNewChatSession, deleteCurrentChatSession, executePruneChats, openChatRenameBar, openSaveSummaryPanel, queueChatAttachments, refreshPrunePreview, renderChatHeader, saveChatRename, saveSummaryToMemory, saveSummaryToTicket, sendChatTurn, syncChatPresetOptions, togglePruneBar } from "./chat.js";
 
@@ -629,4 +630,11 @@ export function wireEvents() {
     }
     state.chatAbort?.abort();
   });
+
+  $("post-deploy-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    runPostDeployCheck();
+  });
+  $("btn-stop-post-deploy")?.addEventListener("click", stopPostDeployCheck);
+  $("btn-post-deploy-open-chat")?.addEventListener("click", openPostDeployInChat);
 }

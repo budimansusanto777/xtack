@@ -537,8 +537,8 @@ export function isNearChatBottom(el) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 90;
 }
 
-export function scrollChatToBottom(force = false) {
-  const el = $("chat-messages");
+export function scrollChatToBottom(force = false, container = $("chat-messages")) {
+  const el = container;
   if (!el) return;
   if (force || isNearChatBottom(el)) {
     el.scrollTop = el.scrollHeight;
@@ -638,9 +638,12 @@ export function buildAttachmentsHtml(attachments = []) {
     .join("")}</div>`;
 }
 
-export function renderChatTurns() {
-  const container = $("chat-messages");
-  const sess = state.currentSession;
+export function renderChatTurns(
+  container = $("chat-messages"),
+  sess = state.currentSession,
+  { includeUserTurns = true } = {}
+) {
+  if (!container) return;
   if (!sess) {
     container.innerHTML = "";
     return;
@@ -653,6 +656,7 @@ export function renderChatTurns() {
   container.innerHTML = turns
     .map((t, idx) => {
       const isUser = t.who === "user";
+      if (isUser && !includeUserTurns) return "";
       const engineTag = t.engine === "agy" ? "AGY" : t.engine === "claude" ? "Claude" : "";
       const badgeText = isUser
         ? "YOU"
@@ -674,7 +678,7 @@ export function renderChatTurns() {
       return `
         <article class="chat-turn ${turnCls}">
           <div class="chat-turn-head">
-            <span class="chat-turn-who">${isUser ? "You" : "Chief"}</span>
+            <span class="chat-turn-who">${isUser ? "You" : t.role === "investigator" ? "Investigator" : "Chief"}</span>
             <div class="badge-group">
               <span class="badge ${badgeCls}">${escapeHtml(badgeText)}</span>
               ${copyBtn}
@@ -752,7 +756,7 @@ export function setChatBusy(busy) {
 
 export function mountLiveTurnCards(
   container,
-  { prompt, attachments = [], presetName, modelLabel, startedAt = Date.now() }
+  { prompt, attachments = [], presetName, modelLabel, startedAt = Date.now(), roleLabel = "Chief", showUserTurn = true }
 ) {
   const userEl = document.createElement("article");
   userEl.className = "chat-turn is-user-turn";
@@ -764,7 +768,7 @@ export function mountLiveTurnCards(
   liveEl.className = "chat-turn is-assistant-turn";
   liveEl.innerHTML = `
     <div class="chat-turn-head">
-      <span class="chat-turn-who">Chief</span>
+      <span class="chat-turn-who">${escapeHtml(roleLabel)}</span>
       <div class="badge-group">
         <span class="badge badge-warn" id="live-model-badge">${escapeHtml(
           `${presetName || "Running"} · ${modelLabel || ""}`
@@ -779,9 +783,13 @@ export function mountLiveTurnCards(
     <div class="chat-perm-list" id="live-permissions"></div>
     <div class="chat-turn-body chat-markdown" id="live-body">Running turn...</div>
   `;
-  container.append(userEl, liveEl);
+  if (showUserTurn) {
+    container.append(userEl, liveEl);
+  } else {
+    container.append(liveEl);
+  }
   startLiveElapsedTimer(startedAt);
-  scrollChatToBottom(true);
+  scrollChatToBottom(true, container);
 }
 
 export function renderPermissionCard(sessionId, perm) {
@@ -866,7 +874,10 @@ export function markPermissionResolved(requestId, decision) {
   if (actions) actions.remove();
 }
 
-export async function consumeChatSse(res, { sessionId, container, resultBox, preset, initialModel }) {
+export async function consumeChatSse(
+  res,
+  { sessionId, container, resultBox, preset, initialModel, onDone = null }
+) {
   const liveTools = new Map();
   let liveText = "";
   let liveModel = initialModel || preset?.models?.chief || "";
@@ -929,7 +940,7 @@ export async function consumeChatSse(res, { sessionId, container, resultBox, pre
       if (payload.text) {
         liveText = payload.text;
         $("live-body").innerHTML = renderSafeMarkdown(liveText);
-        scrollChatToBottom(true);
+        scrollChatToBottom(true, container);
       }
     } else if (evName === "turn_start") {
       if (payload.model) liveModel = payload.model;
@@ -952,12 +963,12 @@ export async function consumeChatSse(res, { sessionId, container, resultBox, pre
       const shouldScroll = isNearChatBottom(container);
       liveText += payload.text;
       $("live-body").innerHTML = renderSafeMarkdown(liveText);
-      if (shouldScroll) scrollChatToBottom(true);
+      if (shouldScroll) scrollChatToBottom(true, container);
     } else if (evName === "tool") {
       const shouldScroll = isNearChatBottom(container);
       liveTools.set(payload.stepIndex, payload);
       syncLiveToolsUi();
-      if (shouldScroll) scrollChatToBottom(true);
+      if (shouldScroll) scrollChatToBottom(true, container);
     } else if (evName === "error") {
       setResultBox(resultBox, "err", payload.error || "CLI turn error.");
     } else if (evName === "done" && payload.session) {
@@ -978,6 +989,7 @@ export async function consumeChatSse(res, { sessionId, container, resultBox, pre
       renderChatSessionsList();
       renderChatHeader();
       renderChatTurns();
+      if (typeof onDone === "function") onDone(payload.session);
       loadWorkspaceMemory().catch(() => {});
     }
   };
