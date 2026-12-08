@@ -2,6 +2,7 @@
   "name": "xtack",
   "displayName": "xtack",
   "version": "0.2.0",
+  "license": "MIT",
   "description": "Verification-driven engineering workflow plugin for Phabricator (arc diff), GitHub PRs, Grafana, GCP/BigQuery, and 8 non-redundant roles.",
   "suggestedPrompts": [
     "/xtack-god-mode T12345",

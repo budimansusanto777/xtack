@@ -4,6 +4,7 @@ import { $, escapeHtml, renderSafeMarkdown } from "./util.js";
 import { apiJson } from "./api.js";
 import { loadWorkspaceMemory } from "./memory.js";
 import { createNewChatSession } from "./chat.js";
+import { setSelectedProjectDirs } from "./projects.js";
 
 export async function loadTickets() {
   const list = $("tickets-list");
@@ -97,10 +98,8 @@ export async function deleteSelectedTicket() {
 export async function openSelectedTicketInChat() {
   if (!state.selectedTicket) return;
   await createNewChatSession();
-  if (state.selectedTicketDir && $("chat-project-select")) {
-    const sel = /** @type {HTMLSelectElement} */ ($("chat-project-select"));
-    const match = Array.from(sel.options).find((o) => o.value === state.selectedTicketDir);
-    if (match) sel.value = state.selectedTicketDir;
+  if (state.selectedTicketDir) {
+    setSelectedProjectDirs([state.selectedTicketDir]);
   }
   const promptEl = /** @type {HTMLTextAreaElement | null} */ ($("chat-prompt"));
   if (promptEl) {

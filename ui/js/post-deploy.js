@@ -2,6 +2,7 @@
 import { state } from "./state.js";
 import { $, escapeHtml, setResultBox } from "./util.js";
 import { CSRF_HEADER, apiJson } from "./api.js";
+import { getPrimaryProjectDir } from "./projects.js";
 import {
   consumeChatSse,
   loadChatSessions,
@@ -15,6 +16,8 @@ import {
 let lastSessionId = null;
 /** @type {AbortController | null} */
 let activeAbort = null;
+/** @type {any[]} */
+let savedProfiles = [];
 
 /**
  * Build the structured `/xtack-post-deploy` prompt from form fields.
@@ -82,6 +85,124 @@ export function syncPostDeployDefaults() {
     : "Default from Setup";
 }
 
+function renderPostDeployProfiles(selectedId) {
+  const sel = /** @type {HTMLSelectElement | null} */ ($("pd-profile-select"));
+  const delBtn = $("btn-delete-pd-profile");
+  if (!sel) return;
+  const prev = selectedId !== undefined ? selectedId : sel.value;
+  sel.innerHTML = [
+    `<option value="">-- Select saved service --</option>`,
+    ...savedProfiles.map(
+      (p) =>
+        `<option value="${escapeHtml(p.id)}">${escapeHtml(p.service)} (${escapeHtml(
+          p.env || "prod"
+        )}${p.org ? ` · org ${escapeHtml(p.org)}` : ""})</option>`
+    ),
+  ].join("");
+  if (prev && savedProfiles.some((p) => p.id === prev)) {
+    sel.value = prev;
+  } else {
+    sel.value = "";
+  }
+  if (delBtn) delBtn.hidden = !sel.value;
+}
+
+export async function loadPostDeployProfiles() {
+  try {
+    const data = await apiJson("/api/post-deploy/profiles");
+    savedProfiles = Array.isArray(data.profiles) ? data.profiles : [];
+    renderPostDeployProfiles();
+  } catch {
+    // Keep empty profile dropdown if settings fetch fails.
+  }
+}
+
+export function applySelectedPostDeployProfile() {
+  const sel = /** @type {HTMLSelectElement | null} */ ($("pd-profile-select"));
+  const delBtn = $("btn-delete-pd-profile");
+  if (!sel) return;
+  if (delBtn) delBtn.hidden = !sel.value;
+  const profile = savedProfiles.find((p) => p.id === sel.value);
+  if (!profile) return;
+
+  const svcEl = /** @type {HTMLInputElement | null} */ ($("pd-service"));
+  const envEl = /** @type {HTMLInputElement | null} */ ($("pd-env"));
+  const winEl = /** @type {HTMLSelectElement | null} */ ($("pd-window"));
+  const orgEl = /** @type {HTMLInputElement | null} */ ($("pd-org"));
+  const extraEl = /** @type {HTMLInputElement | null} */ ($("pd-extra-query"));
+  const presetEl = /** @type {HTMLSelectElement | null} */ ($("pd-preset"));
+  if (svcEl) svcEl.value = profile.service || "";
+  if (envEl) envEl.value = profile.env || "prod";
+  if (winEl && (profile.window === "15m" || profile.window === "30m")) {
+    winEl.value = profile.window;
+  }
+  if (orgEl) orgEl.value = profile.org || "";
+  if (extraEl) extraEl.value = profile.extraQuery || "";
+  if (presetEl && profile.presetId) {
+    const hasOpt = Array.from(presetEl.options).some((o) => o.value === profile.presetId);
+    if (hasOpt) presetEl.value = profile.presetId;
+  }
+  const extraDetails = /** @type {HTMLDetailsElement | null} */ (
+    document.querySelector(".pd-extra-details")
+  );
+  if (extraDetails && profile.extraQuery) {
+    extraDetails.open = true;
+  }
+  /** @type {HTMLInputElement | null} */ ($("pd-old-version"))?.focus();
+}
+
+export async function savePostDeployProfile({ silent = false } = {}) {
+  const resultBox = $("post-deploy-result");
+  const service = /** @type {HTMLInputElement | null} */ ($("pd-service"))?.value.trim() || "";
+  if (!service) {
+    if (!silent) {
+      setResultBox(resultBox, "err", "Enter a Service name before saving a profile.");
+    }
+    return;
+  }
+  const env = /** @type {HTMLInputElement | null} */ ($("pd-env"))?.value.trim() || "prod";
+  const win = /** @type {HTMLSelectElement | null} */ ($("pd-window"))?.value || "30m";
+  const org = /** @type {HTMLInputElement | null} */ ($("pd-org"))?.value.trim() || "";
+  const extraQuery =
+    /** @type {HTMLInputElement | null} */ ($("pd-extra-query"))?.value.trim() || "";
+  const presetId = /** @type {HTMLSelectElement | null} */ ($("pd-preset"))?.value || "";
+
+  try {
+    const res = await apiJson("/api/post-deploy/profiles", {
+      method: "PUT",
+      body: JSON.stringify({ service, env, window: win, org, extraQuery, presetId }),
+    });
+    savedProfiles = Array.isArray(res.profiles) ? res.profiles : [];
+    renderPostDeployProfiles(res.profile?.id || "");
+    if (!silent) {
+      setResultBox(
+        resultBox,
+        "ok",
+        `Saved profile "${res.profile.service} (${res.profile.env})".`
+      );
+    }
+  } catch (err) {
+    if (!silent) setResultBox(resultBox, "err", err.message);
+  }
+}
+
+export async function deleteSelectedPostDeployProfile() {
+  const sel = /** @type {HTMLSelectElement | null} */ ($("pd-profile-select"));
+  const resultBox = $("post-deploy-result");
+  const id = sel?.value || "";
+  if (!id) return;
+  try {
+    const res = await apiJson(`/api/post-deploy/profiles/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    savedProfiles = Array.isArray(res.profiles) ? res.profiles : [];
+    renderPostDeployProfiles("");
+    setResultBox(resultBox, "ok", "Profile deleted.");
+  } catch (err) {
+    setResultBox(resultBox, "err", err.message);
+  }
+}
+
 function setPostDeployBusy(busy) {
   const runBtn = /** @type {HTMLButtonElement | null} */ ($("btn-run-post-deploy"));
   const stopBtn = $("btn-stop-post-deploy");
@@ -143,6 +264,8 @@ export async function runPostDeployCheck() {
     return;
   }
 
+  savePostDeployProfile({ silent: true }).catch(() => {});
+
   const prompt = buildPostDeployPrompt({
     service,
     oldVersion,
@@ -173,13 +296,12 @@ export async function runPostDeployCheck() {
   setPostDeployBusy(true);
 
   try {
-    const workspaceSelect = /** @type {HTMLSelectElement | null} */ ($("chat-project-select"));
     const created = await apiJson("/api/chat/sessions", {
       method: "POST",
       body: JSON.stringify({
         title: `Post-Deploy: ${service} ${oldVersion} -> ${newVersion}`,
         presetId: preset.id,
-        workspaceDir: workspaceSelect?.value || undefined,
+        workspaceDir: getPrimaryProjectDir() || undefined,
       }),
     });
     lastSessionId = created.id;

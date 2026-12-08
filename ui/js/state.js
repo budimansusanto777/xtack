@@ -48,4 +48,5 @@ export const state = {
   dirtyMemory: false,
   projects: [],
   projectsRoot: "",
+  selectedProjectDirs: /** @type {string[]} */ ([]),
 };

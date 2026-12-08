@@ -604,6 +604,25 @@ export function resolveRequestedWorkspaceDir(raw) {
   return path.resolve(requested);
 }
 
+/**
+ * Resolve and deduplicate an optional list of workspace directories.
+ * @param {unknown} rawList
+ * @returns {string[]}
+ */
+export function resolveRequestedWorkspaceDirs(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList) {
+    const resolved = resolveRequestedWorkspaceDir(item);
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
 export function sendSse(res, eventName, payload) {
   if (res.writableEnded) return;
   res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);

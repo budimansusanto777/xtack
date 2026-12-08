@@ -1060,9 +1060,28 @@
 
                     <div class="chat-composer-bar">
                       <div class="chat-picker-group">
-                        <div class="field inline-select-field">
-                          <label for="chat-project-select">Project</label>
-                          <select id="chat-project-select"></select>
+                        <div class="field inline-select-field project-picker" id="chat-project-picker">
+                          <label for="btn-chat-projects">Projects</label>
+                          <button
+                            type="button"
+                            class="project-picker-trigger"
+                            id="btn-chat-projects"
+                            aria-haspopup="true"
+                            aria-expanded="false"
+                          >
+                            All Projects
+                          </button>
+                          <div id="chat-project-popover" class="project-picker-popover" hidden>
+                            <input
+                              type="search"
+                              id="chat-project-filter"
+                              class="project-picker-filter"
+                              placeholder="Filter repos..."
+                              aria-label="Filter repositories"
+                              hidden
+                            />
+                            <div id="chat-project-checklist" class="project-picker-list"></div>
+                          </div>
                         </div>
                         <div class="field inline-select-field">
                           <label for="chat-preset-select">Preset</label>
@@ -1197,6 +1216,22 @@
                   <span id="pd-params-summary-text" class="helper-text mono"></span>
                 </summary>
                 <form id="post-deploy-form" class="stack-col pd-params-form">
+                  <div class="pd-profile-bar">
+                    <div class="field pd-profile-select-wrap">
+                      <label for="pd-profile-select">Saved Service Profile</label>
+                      <select id="pd-profile-select">
+                        <option value="">-- Select saved service --</option>
+                      </select>
+                    </div>
+                    <div class="card-actions no-top-margin">
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-save-pd-profile">
+                        Save Profile
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-delete-pd-profile" hidden>
+                        Delete
+                      </button>
+                    </div>
+                  </div>
                   <div class="form-grid">
                     <div class="field">
                       <label for="pd-service">Service</label>

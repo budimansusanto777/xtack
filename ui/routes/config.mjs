@@ -7,6 +7,30 @@ import { readJsonBody, sendJson } from "../lib/http.mjs";
 /** Setup routes: status, Grafana config, connection tests, plugin sync, Grafana inspect. */
 export function createConfigRoutes(ctx) {
   const { options, repoDir, env, homeDir, installDir, clients } = ctx;
+  const settingsPath = path.join(installDir, "settings.local.json");
+
+  function readSettingsJson() {
+    if (!fs.existsSync(settingsPath)) return {};
+    try {
+      const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function writeSettingsJson(next) {
+    fs.mkdirSync(installDir, { recursive: true });
+    fs.writeFileSync(settingsPath, JSON.stringify(next, null, 2) + "\n", "utf8");
+  }
+
+  function makeProfileId(service, envName) {
+    return `${service}:${envName}`
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80);
+  }
 
   const {
     buildStatusPayload,
@@ -226,6 +250,71 @@ export function createConfigRoutes(ctx) {
       } finally {
         client?.close?.();
       }
+    }
+
+    if (method === "GET" && pathname === "/api/post-deploy/profiles") {
+      const data = readSettingsJson();
+      const profiles = Array.isArray(data.postDeployProfiles)
+        ? data.postDeployProfiles
+        : [];
+      return sendJson(res, 200, { profiles });
+    }
+
+    if (method === "PUT" && pathname === "/api/post-deploy/profiles") {
+      const body = await readJsonBody(req);
+      const service = String(body?.service || "").trim();
+      if (!service) {
+        return sendJson(res, 400, { error: "Service name is required." });
+      }
+      const envName = String(body?.env || "prod").trim() || "prod";
+      const win = body?.window === "15m" ? "15m" : "30m";
+      const org = String(body?.org || "").trim();
+      const extraQuery = String(body?.extraQuery || "").trim();
+      const presetId = String(body?.presetId || "").trim();
+      const id = makeProfileId(service, envName);
+      const profile = {
+        id,
+        service,
+        env: envName,
+        window: win,
+        org,
+        extraQuery,
+        presetId,
+        updatedAt: new Date().toISOString(),
+      };
+      const existing = readSettingsJson();
+      const list = Array.isArray(existing.postDeployProfiles)
+        ? existing.postDeployProfiles
+        : [];
+      const nextProfiles = [
+        profile,
+        ...list.filter((p) => p && p.id !== id),
+      ];
+      writeSettingsJson({
+        ...existing,
+        schemaVersion: existing.schemaVersion || 1,
+        postDeployProfiles: nextProfiles,
+      });
+      return sendJson(res, 200, { profile, profiles: nextProfiles });
+    }
+
+    const delMatch =
+      method === "DELETE"
+        ? pathname.match(/^\/api\/post-deploy\/profiles\/([^/]+)$/)
+        : null;
+    if (delMatch) {
+      const targetId = decodeURIComponent(delMatch[1]);
+      const existing = readSettingsJson();
+      const list = Array.isArray(existing.postDeployProfiles)
+        ? existing.postDeployProfiles
+        : [];
+      const nextProfiles = list.filter((p) => p && p.id !== targetId);
+      writeSettingsJson({
+        ...existing,
+        schemaVersion: existing.schemaVersion || 1,
+        postDeployProfiles: nextProfiles,
+      });
+      return sendJson(res, 200, { profiles: nextProfiles });
     }
 
     return false;

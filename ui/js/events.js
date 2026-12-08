@@ -7,8 +7,8 @@ import { selectRole } from "./roles.js";
 import { deleteSelectedTicket, loadTickets, openSelectedTicketInChat } from "./tickets.js";
 import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
 import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
-import { clearProjectsRoot, pickProjectsRoot } from "./projects.js";
-import { openPostDeployInChat, runPostDeployCheck, stopPostDeployCheck } from "./post-deploy.js";
+import { clearProjectsRoot, handleProjectChecklistChange, pickProjectsRoot, renderProjectChecklist, toggleProjectPopover } from "./projects.js";
+import { applySelectedPostDeployProfile, deleteSelectedPostDeployProfile, openPostDeployInChat, runPostDeployCheck, savePostDeployProfile, stopPostDeployCheck } from "./post-deploy.js";
 import { compactWorkspaceMemory, loadWorkspaceMemory, saveWorkspaceMemory } from "./memory.js";
 import { closeSaveSummaryPanel, createNewChatSession, deleteCurrentChatSession, executePruneChats, openChatRenameBar, openSaveSummaryPanel, queueChatAttachments, refreshPrunePreview, renderChatHeader, saveChatRename, saveSummaryToMemory, saveSummaryToTicket, sendChatTurn, syncChatPresetOptions, togglePruneBar } from "./chat.js";
 
@@ -79,6 +79,8 @@ export function wireEvents() {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "b") {
       event.preventDefault();
       setNavCollapsed(!appShell?.classList.contains("is-nav-collapsed"));
+    } else if (event.key === "Escape") {
+      toggleProjectPopover(false);
     }
   });
 
@@ -113,6 +115,11 @@ export function wireEvents() {
     if (moreMenu && !moreMenu.hidden && !moreMenu.contains(target) && event.target !== $("btn-chat-more")) {
       moreMenu.hidden = true;
       $("btn-chat-more")?.setAttribute("aria-expanded", "false");
+    }
+    const projPicker = $("chat-project-picker");
+    const projPop = $("chat-project-popover");
+    if (projPop && !projPop.hidden && projPicker && !projPicker.contains(target)) {
+      toggleProjectPopover(false);
     }
   });
 
@@ -552,11 +559,13 @@ export function wireEvents() {
   });
   $("btn-pick-projects-root").addEventListener("click", pickProjectsRoot);
   $("btn-clear-projects-root").addEventListener("click", clearProjectsRoot);
-  $("chat-project-select").addEventListener("change", () => {
-    if (state.currentSession) {
-      state.currentSession.workspaceDir = $("chat-project-select").value;
-    }
-    renderChatHeader();
+  $("btn-chat-projects")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleProjectPopover();
+  });
+  $("chat-project-filter")?.addEventListener("input", renderProjectChecklist);
+  $("chat-project-checklist")?.addEventListener("change", (event) => {
+    handleProjectChecklistChange(event.target);
   });
   $("chat-preset-select").addEventListener("change", () => {
     if (state.currentSession) {
@@ -635,6 +644,9 @@ export function wireEvents() {
     event.preventDefault();
     runPostDeployCheck();
   });
+  $("pd-profile-select")?.addEventListener("change", applySelectedPostDeployProfile);
+  $("btn-save-pd-profile")?.addEventListener("click", () => savePostDeployProfile());
+  $("btn-delete-pd-profile")?.addEventListener("click", deleteSelectedPostDeployProfile);
   $("btn-stop-post-deploy")?.addEventListener("click", stopPostDeployCheck);
   $("btn-post-deploy-open-chat")?.addEventListener("click", openPostDeployInChat);
 }

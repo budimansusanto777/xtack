@@ -8,7 +8,7 @@ import { loadCliModels, loadPresets } from "./presets.js";
 import { loadProjects } from "./projects.js";
 import { loadWorkspaceMemory } from "./memory.js";
 import { loadChatSessions } from "./chat.js";
-import { syncPostDeployDefaults } from "./post-deploy.js";
+import { loadPostDeployProfiles, syncPostDeployDefaults } from "./post-deploy.js";
 import { wireEvents } from "./events.js";
 
 async function boot() {
@@ -23,6 +23,7 @@ async function boot() {
       loadReviews(),
       loadWorkspaceMemory(),
       loadProjects(),
+      loadPostDeployProfiles(),
     ]);
   } catch (err) {
     setResultBox($("grafana-test-result"), "err", err.message);

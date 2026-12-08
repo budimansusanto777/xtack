@@ -2,7 +2,7 @@
 import { state } from "./state.js";
 import { $, escapeHtml, renderSafeMarkdown, setResultBox } from "./util.js";
 import { CSRF_HEADER, apiJson } from "./api.js";
-import { syncChatProjectOptions } from "./projects.js";
+import { getSelectedProjectDirs, syncChatProjectOptions } from "./projects.js";
 import { loadWorkspaceMemory } from "./memory.js";
 
 export function syncChatPresetOptions() {
@@ -40,8 +40,18 @@ export function renderChatHeader() {
 
   const preset = activeChatPreset();
   const model = preset?.models?.chief || "-";
+  const dirs =
+    Array.isArray(sess.workspaceDirs) && sess.workspaceDirs.length > 0
+      ? sess.workspaceDirs
+      : [sess.workspaceDir].filter(Boolean);
+  const workspaceSummary =
+    dirs.length > 1
+      ? `${dirs
+          .map((d) => state.projects.find((p) => p.path === d)?.name || d.split("/").filter(Boolean).pop() || d)
+          .join(", ")}`
+      : dirs[0] || "";
   $("chat-title").textContent = sess.title || "New Chat";
-  $("chat-meta").textContent = `${sess.workspaceDir}${
+  $("chat-meta").textContent = `${workspaceSummary}${
     sess.externalConvId ? ` | Conv ${sess.externalConvId.slice(0, 8)}` : ""
   }`;
   $("chat-engine-badge").textContent =
@@ -175,14 +185,20 @@ export function renderChatSessionsList() {
     btn.setAttribute("role", "option");
     btn.setAttribute("aria-selected", String(state.currentSession?.id === s.id));
     const p = state.presets.find((x) => x.id === s.presetId);
-    const proj = state.projects.find((x) => x.path === s.workspaceDir);
-    const projLabel =
+    const dirs =
+      Array.isArray(s.workspaceDirs) && s.workspaceDirs.length > 0
+        ? s.workspaceDirs
+        : [s.workspaceDir].filter(Boolean);
+    const firstDir = dirs[0] || "";
+    const proj = state.projects.find((x) => x.path === firstDir);
+    const baseName =
       proj?.name ||
-      String(s.workspaceDir || "")
+      String(firstDir)
         .split("/")
         .filter(Boolean)
         .pop() ||
       "workspace";
+    const projLabel = dirs.length > 1 ? `${baseName} +${dirs.length - 1}` : baseName;
     const badgeText = s.running
       ? "LIVE"
       : `${Math.floor((s.turnCount || 0) / 2)}t`;
@@ -225,16 +241,19 @@ export async function selectChatSession(id) {
 
 export async function createNewChatSession() {
   $("chat-banner").hidden = true;
+  const selectedDirs = getSelectedProjectDirs();
   const workspaceDir =
+    selectedDirs[0] ||
     state.projects[0]?.path ||
-    $("chat-project-select")?.value ||
     state.status?.defaultWorkspaceDir ||
     "";
+  const workspaceDirs = selectedDirs.length > 0 ? selectedDirs : workspaceDir ? [workspaceDir] : [];
   const presetId = $("chat-preset-select")?.value || state.presets[0]?.id;
   const created = await apiJson("/api/chat/sessions", {
     method: "POST",
     body: JSON.stringify({
       workspaceDir,
+      workspaceDirs,
       presetId,
       role: "chief",
       mode: $("chat-mode-select")?.value || "auto",
@@ -1052,8 +1071,14 @@ export async function sendChatTurn() {
   const sess = state.currentSession;
   const preset = activeChatPreset();
   const mode = $("chat-mode-select").value;
-  const selectedWorkspaceDir =
-    $("chat-project-select")?.value || sess.workspaceDir || "";
+  const selectedDirs = getSelectedProjectDirs();
+  const selectedWorkspaceDir = selectedDirs[0] || sess.workspaceDir || "";
+  const selectedWorkspaceDirs =
+    selectedDirs.length > 0
+      ? selectedDirs
+      : selectedWorkspaceDir
+      ? [selectedWorkspaceDir]
+      : [];
   const resultBox = $("chat-turn-result");
   resultBox.hidden = true;
 
@@ -1113,6 +1138,7 @@ export async function sendChatTurn() {
           role: "chief",
           mode,
           workspaceDir: selectedWorkspaceDir,
+          workspaceDirs: selectedWorkspaceDirs,
         }),
       }
     );

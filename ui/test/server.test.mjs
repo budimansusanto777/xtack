@@ -2983,3 +2983,170 @@ test("preset diffMode defaults cleanly and injects summary-first instructions un
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
 });
+
+test("multi-workspace chat sessions persist workspaceDirs and pass all selected repos to agy and claude", async () => {
+  const fx = setupFixture();
+  try {
+    const repoA = path.join(fx.root, "repo-a");
+    const repoB = path.join(fx.root, "repo-b");
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+
+    const spawned = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: true, stdout: "1.0.0\n", stderr: "" }),
+      chatSpawnRunner: (bin, args, opts) => {
+        spawned.push({ bin, args, cwd: opts?.cwd });
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {};
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              event: "result",
+              result: { conversation_id: "conv-multi-1", status: "SUCCESS", response: "OK" },
+            }) + "\n"
+          );
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+
+    const badRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      title: "Bad Multi",
+      presetId: "agy-balanced",
+      workspaceDirs: [repoA, path.join(fx.root, "missing-repo")],
+    });
+    assert.equal(badRes.status, 400);
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      title: "Multi Repo Chat",
+      presetId: "agy-balanced",
+      workspaceDirs: [repoA, repoB, repoA],
+    });
+    assert.equal(sessRes.status, 201);
+    assert.deepEqual(sessRes.json().workspaceDirs, [
+      path.resolve(repoA),
+      path.resolve(repoB),
+    ]);
+    assert.equal(sessRes.json().workspaceDir, path.resolve(repoA));
+
+    const sessId = sessRes.json().id;
+    await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "check caller across both repos",
+      presetId: "agy-balanced",
+      workspaceDirs: [repoA, repoB],
+    });
+    const agyArgs = spawned[0].args;
+    assert.equal(agyArgs.includes(path.resolve(repoA)), true);
+    assert.equal(agyArgs.includes(path.resolve(repoB)), true);
+    const agyPrompt = agyArgs[agyArgs.indexOf("-p") + 1];
+    assert.match(agyPrompt, /\[xtack selected repositories \(2\):/);
+    const settingsObj = JSON.parse(agyArgs[agyArgs.indexOf("--settings") + 1]);
+    assert.equal(
+      settingsObj.permissions.allow.includes(`write_file(${fs.realpathSync(repoA)}/**)`),
+      true
+    );
+    assert.equal(
+      settingsObj.permissions.allow.includes(`write_file(${fs.realpathSync(repoB)}/**)`),
+      true
+    );
+
+    const presetsRes = await invoke(handler, "GET", "/api/presets");
+    const claudePreset = presetsRes.json().presets.find((p) => p.engine === "claude");
+    if (claudePreset) {
+      await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+        prompt: "implement shared fix",
+        presetId: claudePreset.id,
+        workspaceDirs: [repoA, repoB],
+      });
+      const claudeCall = spawned[1];
+      assert.equal(claudeCall.cwd, path.resolve(repoA));
+      assert.equal(claudeCall.args.includes(path.resolve(repoB)), true);
+    }
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("post-deploy service profiles persist in settings.local.json alongside projectsRootPath", async () => {
+  const fx = setupFixture();
+  try {
+    fs.mkdirSync(fx.installDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(fx.installDir, "settings.local.json"),
+      JSON.stringify({ schemaVersion: 1, projectsRootPath: fx.root }, null, 2) + "\n"
+    );
+
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+    });
+
+    const emptyRes = await invoke(handler, "GET", "/api/post-deploy/profiles");
+    assert.equal(emptyRes.status, 200);
+    assert.deepEqual(emptyRes.json().profiles, []);
+
+    const badRes = await invoke(handler, "PUT", "/api/post-deploy/profiles", {
+      service: "   ",
+    });
+    assert.equal(badRes.status, 400);
+
+    const putRes = await invoke(handler, "PUT", "/api/post-deploy/profiles", {
+      service: "orders-api",
+      env: "prod",
+      window: "15m",
+      org: "1032",
+      extraQuery: '{environment="prod",service="orders-api"}',
+      presetId: "hybrid-balanced",
+    });
+    assert.equal(putRes.status, 200);
+    assert.equal(putRes.json().profile.id, "orders-api-prod");
+    assert.equal(putRes.json().profiles.length, 1);
+
+    // Upsert same service+env updates in place and preserves projectsRootPath.
+    const updateRes = await invoke(handler, "PUT", "/api/post-deploy/profiles", {
+      service: "orders-api",
+      env: "prod",
+      window: "30m",
+      org: "1032",
+      extraQuery: "product=payments",
+      presetId: "agy-balanced",
+    });
+    assert.equal(updateRes.status, 200);
+    assert.equal(updateRes.json().profiles.length, 1);
+    assert.equal(updateRes.json().profile.window, "30m");
+
+    const diskSettings = JSON.parse(
+      fs.readFileSync(path.join(fx.installDir, "settings.local.json"), "utf8")
+    );
+    assert.equal(diskSettings.projectsRootPath, fx.root);
+    assert.equal(diskSettings.postDeployProfiles.length, 1);
+
+    const delRes = await invoke(
+      handler,
+      "DELETE",
+      `/api/post-deploy/profiles/${encodeURIComponent("orders-api-prod")}`
+    );
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(delRes.json().profiles, []);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});

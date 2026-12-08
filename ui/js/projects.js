@@ -43,7 +43,7 @@ export function renderProjectsConfig(data) {
 }
 
 export async function pickProjectsRoot() {
-  const btn = $("btn-pick-projects-root");
+  const btn = /** @type {HTMLButtonElement} */ ($("btn-pick-projects-root"));
   const box = $("projects-save-result");
   btn.disabled = true;
   setResultBox(box, "info", "Waiting for folder selection...");
@@ -88,29 +88,222 @@ export async function clearProjectsRoot() {
   }
 }
 
-export function syncChatProjectOptions() {
-  const sel = $("chat-project-select");
-  if (!sel) return;
-  const items = [...state.projects];
-  const sessionDir = state.currentSession?.workspaceDir || "";
-  const sessionInList = Boolean(sessionDir && items.some((p) => p.path === sessionDir));
-  const desired =
-    (sessionInList ? sessionDir : "") ||
-    (items.some((p) => p.path === sel.value) ? sel.value : "") ||
-    items[0]?.path ||
-    "";
-  sel.innerHTML = items
-    .map(
-      (p) =>
-        `<option value="${escapeHtml(p.path)}" title="${escapeHtml(p.path)}">${escapeHtml(
-          p.name
-        )}</option>`
-    )
-    .join("");
-  if (desired && items.some((p) => p.path === desired)) {
-    sel.value = desired;
-    if (state.currentSession && !sessionInList) {
-      state.currentSession.workspaceDir = desired;
+function getRootProject() {
+  return state.projects.find((p) => p.isRoot) || null;
+}
+
+function getRepoProjects() {
+  return state.projects.filter((p) => !p.isRoot);
+}
+
+/**
+ * Resolve valid selected workspace directories, falling back to root/default if none checked.
+ * @returns {string[]}
+ */
+export function getSelectedProjectDirs() {
+  const known = new Set(state.projects.map((p) => p.path));
+  const valid = (state.selectedProjectDirs || []).filter((d) => known.has(d));
+  if (valid.length > 0) return valid;
+  const fallback = getRootProject()?.path || state.projects[0]?.path || "";
+  return fallback ? [fallback] : [];
+}
+
+/**
+ * Primary workspace directory for single-directory callers (e.g. Post-Deploy).
+ * @returns {string}
+ */
+export function getPrimaryProjectDir() {
+  return getSelectedProjectDirs()[0] || "";
+}
+
+/**
+ * Update selected project directories and sync the active session if present.
+ * @param {string[]} dirs
+ */
+export function setSelectedProjectDirs(dirs) {
+  const known = new Set(state.projects.map((p) => p.path));
+  const next = [];
+  const seen = new Set();
+  for (const d of dirs || []) {
+    if (known.has(d) && !seen.has(d)) {
+      seen.add(d);
+      next.push(d);
     }
   }
+  state.selectedProjectDirs = next;
+  if (state.currentSession) {
+    const effective = getSelectedProjectDirs();
+    state.currentSession.workspaceDirs = effective;
+    state.currentSession.workspaceDir = effective[0] || state.currentSession.workspaceDir;
+  }
+  renderProjectChecklist();
+  renderChatHeader();
+}
+
+export function toggleProjectPopover(forceOpen) {
+  const popover = $("chat-project-popover");
+  const trigger = $("btn-chat-projects");
+  if (!popover || !trigger) return;
+  const nextOpen = typeof forceOpen === "boolean" ? forceOpen : popover.hidden;
+  popover.hidden = !nextOpen;
+  trigger.setAttribute("aria-expanded", String(nextOpen));
+  if (nextOpen) {
+    const filter = /** @type {HTMLInputElement | null} */ ($("chat-project-filter"));
+    if (filter && !filter.hidden) {
+      filter.focus();
+    }
+  }
+}
+
+export function renderProjectChecklist() {
+  const listEl = $("chat-project-checklist");
+  const trigger = $("btn-chat-projects");
+  const filterEl = /** @type {HTMLInputElement | null} */ ($("chat-project-filter"));
+  if (!listEl || !trigger) return;
+
+  const rootItem = getRootProject();
+  const repoItems = getRepoProjects();
+  const selectedSet = new Set(state.selectedProjectDirs || []);
+  const allSelected =
+    (rootItem && selectedSet.has(rootItem.path)) ||
+    (repoItems.length > 0 && repoItems.every((p) => selectedSet.has(p.path)));
+  const someSelected =
+    !allSelected && repoItems.some((p) => selectedSet.has(p.path));
+
+  if (filterEl) {
+    filterEl.hidden = repoItems.length <= 6;
+  }
+  const needle = (filterEl?.value || "").trim().toLowerCase();
+  const visibleRepos = needle
+    ? repoItems.filter((p) => p.name.toLowerCase().includes(needle))
+    : repoItems;
+
+  const allLabel = rootItem
+    ? rootItem.name
+    : `All Projects (${repoItems.length})`;
+
+  const rows = [];
+  if (rootItem || repoItems.length > 0) {
+    rows.push(`
+      <label class="project-picker-item is-all-item" title="${escapeHtml(
+        rootItem?.path || "Select all repositories"
+      )}">
+        <input type="checkbox" data-project-all="1" ${allSelected ? "checked" : ""} />
+        <span class="project-picker-name">${escapeHtml(allLabel)}</span>
+      </label>
+    `);
+  }
+  for (const p of visibleRepos) {
+    const checked = allSelected || selectedSet.has(p.path);
+    rows.push(`
+      <label class="project-picker-item" title="${escapeHtml(p.path)}">
+        <input type="checkbox" data-project-path="${escapeHtml(p.path)}" ${
+      checked ? "checked" : ""
+    } />
+        <span class="project-picker-name">${escapeHtml(p.name)}</span>
+      </label>
+    `);
+  }
+  if (rows.length === 0) {
+    rows.push(`<p class="state-msg pad-msg">No repositories found.</p>`);
+  }
+  listEl.innerHTML = rows.join("");
+
+  const allCb = /** @type {HTMLInputElement | null} */ (
+    listEl.querySelector('input[data-project-all="1"]')
+  );
+  if (allCb) {
+    allCb.indeterminate = someSelected;
+  }
+
+  // Update trigger label and tooltip.
+  if (allSelected) {
+    trigger.textContent = rootItem ? rootItem.name : "All Projects";
+    trigger.title = rootItem?.path || "All Projects";
+  } else {
+    const chosenRepos = repoItems.filter((p) => selectedSet.has(p.path));
+    if (chosenRepos.length === 0) {
+      trigger.textContent = rootItem ? `${rootItem.name} (default)` : "Select projects";
+      trigger.title = rootItem?.path || "No repo checked (defaults to All Projects)";
+    } else if (chosenRepos.length === 1) {
+      trigger.textContent = chosenRepos[0].name;
+      trigger.title = chosenRepos[0].path;
+    } else {
+      trigger.textContent = `${chosenRepos[0].name} +${chosenRepos.length - 1}`;
+      trigger.title = chosenRepos.map((p) => p.name).join(", ");
+    }
+  }
+}
+
+/**
+ * Handle checkbox changes inside `#chat-project-checklist`.
+ * @param {EventTarget | null} rawTarget
+ */
+export function handleProjectChecklistChange(rawTarget) {
+  const target = /** @type {HTMLInputElement | null} */ (rawTarget);
+  if (!target || target.type !== "checkbox") return;
+
+  const rootItem = getRootProject();
+  const repoItems = getRepoProjects();
+  const allRepoPaths = repoItems.map((p) => p.path);
+
+  if (target.dataset.projectAll === "1") {
+    if (target.checked) {
+      setSelectedProjectDirs(rootItem ? [rootItem.path] : allRepoPaths);
+    } else {
+      setSelectedProjectDirs([]);
+    }
+    return;
+  }
+
+  const clickedPath = target.dataset.projectPath;
+  if (!clickedPath) return;
+
+  const prevSet = new Set(state.selectedProjectDirs || []);
+  const wasAll =
+    (rootItem && prevSet.has(rootItem.path)) ||
+    (allRepoPaths.length > 0 && allRepoPaths.every((p) => prevSet.has(p)));
+
+  const nextSet = new Set(wasAll ? allRepoPaths : Array.from(prevSet).filter((p) => p !== rootItem?.path));
+  if (target.checked) {
+    nextSet.add(clickedPath);
+  } else {
+    nextSet.delete(clickedPath);
+  }
+
+  if (rootItem && allRepoPaths.length > 0 && allRepoPaths.every((p) => nextSet.has(p))) {
+    setSelectedProjectDirs([rootItem.path]);
+  } else {
+    setSelectedProjectDirs(allRepoPaths.filter((p) => nextSet.has(p)));
+  }
+}
+
+export function syncChatProjectOptions() {
+  const known = new Set(state.projects.map((p) => p.path));
+  const sessDirs = Array.isArray(state.currentSession?.workspaceDirs)
+    ? state.currentSession.workspaceDirs.filter((d) => known.has(d))
+    : [];
+  const sessSingle =
+    state.currentSession?.workspaceDir && known.has(state.currentSession.workspaceDir)
+      ? [state.currentSession.workspaceDir]
+      : [];
+  const currentValid = (state.selectedProjectDirs || []).filter((d) => known.has(d));
+
+  const desired =
+    sessDirs.length > 0
+      ? sessDirs
+      : sessSingle.length > 0
+      ? sessSingle
+      : currentValid.length > 0
+      ? currentValid
+      : state.projects[0]?.path
+      ? [state.projects[0].path]
+      : [];
+
+  state.selectedProjectDirs = desired;
+  if (state.currentSession && sessDirs.length === 0 && sessSingle.length === 0 && desired.length > 0) {
+    state.currentSession.workspaceDirs = desired;
+    state.currentSession.workspaceDir = desired[0];
+  }
+  renderProjectChecklist();
 }
