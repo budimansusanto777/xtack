@@ -70,10 +70,27 @@ export async function loadTicketFile(dir, name) {
     )}`
   );
   if ($("ticket-empty-panel")) $("ticket-empty-panel").hidden = true;
+  if ($("ticket-delete-confirm")) $("ticket-delete-confirm").hidden = true;
   $("ticket-preview-wrap").hidden = false;
   $("ticket-preview-title").textContent = data.name;
-  $("ticket-preview-meta").textContent = data.mtimeIso;
+  $("ticket-preview-meta").textContent = `${dir} · ${data.mtimeIso}`;
   $("ticket-preview-body").innerHTML = renderSafeMarkdown(data.content);
+  await loadTickets();
+}
+
+export async function deleteSelectedTicket() {
+  if (!state.selectedTicket || !state.selectedTicketDir) return;
+  const dir = state.selectedTicketDir;
+  const name = state.selectedTicket;
+  await apiJson(
+    `/api/tickets/file?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`,
+    { method: "DELETE" }
+  );
+  state.selectedTicket = null;
+  state.selectedTicketDir = "";
+  $("ticket-preview-wrap").hidden = true;
+  if ($("ticket-delete-confirm")) $("ticket-delete-confirm").hidden = true;
+  if ($("ticket-empty-panel")) $("ticket-empty-panel").hidden = false;
   await loadTickets();
 }
 

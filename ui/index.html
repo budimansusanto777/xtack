@@ -1128,9 +1128,25 @@
                       <h3 id="ticket-preview-title" class="mono"></h3>
                       <span id="ticket-preview-meta" class="helper-text"></span>
                     </div>
-                    <button type="button" class="btn btn-primary btn-sm" id="btn-ticket-open-chat">
-                      Continue in Agent Chat
-                    </button>
+                    <div class="card-actions no-top-margin">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-ticket-open-chat">
+                        Continue in Agent Chat
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-delete-ticket">
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                  <div id="ticket-delete-confirm" class="confirm-bar" hidden>
+                    <span id="ticket-delete-summary">Delete this ticket file from disk?</span>
+                    <div class="card-actions no-top-margin">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-confirm-delete-ticket">
+                        Confirm Delete
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-delete-ticket">
+                        Cancel
+                      </button>
+                    </div>
                   </div>
                   <div id="ticket-preview-body" class="markdown-view"></div>
                 </article>

@@ -180,6 +180,28 @@ export function createTicketsRoutes(ctx) {
     return out.sort((a, b) => b.mtimeIso.localeCompare(a.mtimeIso));
   }
 
+  function resolveTicketFile(rawDir, rawName) {
+    const dir = resolveWorkspaceDir(rawDir);
+    const name = (rawName || "").trim();
+    if (!TICKET_FILE_RE.test(name)) {
+      throw Object.assign(new Error(`Invalid ticket filename: "${name}"`), {
+        status: 400,
+      });
+    }
+    const resolved = path.resolve(dir, name);
+    if (path.dirname(resolved) !== dir) {
+      throw Object.assign(new Error("Invalid ticket file path."), {
+        status: 400,
+      });
+    }
+    if (!fs.existsSync(resolved)) {
+      throw Object.assign(new Error(`Ticket file not found: ${name}`), {
+        status: 404,
+      });
+    }
+    return { dir, name, resolved };
+  }
+
   /** @returns {Promise<boolean>} true when the request was handled. */
   return async function handle(req, res, { method, pathname, reqUrl }) {
     if (method === "GET" && pathname === "/api/tickets") {
@@ -195,31 +217,27 @@ export function createTicketsRoutes(ctx) {
       });
     }
 
-    if (method === "GET" && pathname === "/api/tickets/file") {
-      const dir = resolveWorkspaceDir(reqUrl.searchParams.get("dir"));
-      const name = (reqUrl.searchParams.get("name") || "").trim();
-      if (!TICKET_FILE_RE.test(name)) {
-        throw Object.assign(new Error(`Invalid ticket filename: "${name}"`), {
-          status: 400,
+    if (pathname === "/api/tickets/file") {
+      if (method === "GET") {
+        const { name, resolved } = resolveTicketFile(
+          reqUrl.searchParams.get("dir"),
+          reqUrl.searchParams.get("name")
+        );
+        const st = fs.statSync(resolved);
+        return sendJson(res, 200, {
+          name,
+          content: fs.readFileSync(resolved, "utf8"),
+          mtimeIso: st.mtime.toISOString(),
         });
       }
-      const resolved = path.resolve(dir, name);
-      if (path.dirname(resolved) !== dir) {
-        throw Object.assign(new Error("Invalid ticket file path."), {
-          status: 400,
-        });
+      if (method === "DELETE") {
+        const { dir, name, resolved } = resolveTicketFile(
+          reqUrl.searchParams.get("dir"),
+          reqUrl.searchParams.get("name")
+        );
+        fs.rmSync(resolved, { force: true });
+        return sendJson(res, 200, { deleted: true, dir, name });
       }
-      if (!fs.existsSync(resolved)) {
-        throw Object.assign(new Error(`Ticket file not found: ${name}`), {
-          status: 404,
-        });
-      }
-      const st = fs.statSync(resolved);
-      return sendJson(res, 200, {
-        name,
-        content: fs.readFileSync(resolved, "utf8"),
-        mtimeIso: st.mtime.toISOString(),
-      });
     }
 
     return false;

@@ -4,7 +4,7 @@ import { $, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { loadGrafanaInspect, loadStatus, renderStatus } from "./setup.js";
 import { selectRole } from "./roles.js";
-import { loadTickets, openSelectedTicketInChat } from "./tickets.js";
+import { deleteSelectedTicket, loadTickets, openSelectedTicketInChat } from "./tickets.js";
 import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
 import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
 import { clearProjectsRoot, pickProjectsRoot } from "./projects.js";
@@ -116,6 +116,19 @@ export function wireEvents() {
   });
 
   $("btn-ticket-open-chat")?.addEventListener("click", openSelectedTicketInChat);
+  $("btn-delete-ticket")?.addEventListener("click", () => {
+    if (!state.selectedTicket) return;
+    if ($("ticket-delete-summary")) {
+      $("ticket-delete-summary").textContent = `Delete ${state.selectedTicket} from ${state.selectedTicketDir}?`;
+    }
+    if ($("ticket-delete-confirm")) $("ticket-delete-confirm").hidden = false;
+  });
+  $("btn-cancel-delete-ticket")?.addEventListener("click", () => {
+    if ($("ticket-delete-confirm")) $("ticket-delete-confirm").hidden = true;
+  });
+  $("btn-confirm-delete-ticket")?.addEventListener("click", () => {
+    deleteSelectedTicket().catch(() => {});
+  });
 
   $("btn-refresh-status").addEventListener("click", () => {
     loadStatus().catch((err) =>

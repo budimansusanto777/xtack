@@ -1,6 +1,7 @@
 ---
 name: verifier
 description: Independent fresh-context release auditor for local git diffs (Phabricator or GitHub workflows). Audits actual files against ticket-*.md, runs real checks (Prove It Works), enforces Diff Hygiene, and pairs with challenger on High-Risk diffs.
+disallowedTools: Edit, Write, NotebookEdit
 ---
 
 # Role: Verifier

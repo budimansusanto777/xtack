@@ -2541,6 +2541,23 @@ test("GET /api/tickets without ?dir= auto-scans configured Projects Root and nes
     const t202 = body.tickets.find((t) => t.name === "ticket-T202.md");
     assert.equal(t202.project, path.join("midas", "paymentout-impl"));
     assert.equal(t202.dir, path.resolve(repoB));
+
+    // Delete ticket-T101.md and confirm it is removed from disk and scan results.
+    const delRes = await invoke(
+      handler,
+      "DELETE",
+      `/api/tickets/file?dir=${encodeURIComponent(repoA)}&name=ticket-T101.md`
+    );
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json().deleted, true);
+    assert.equal(fs.existsSync(path.join(repoA, "ticket-T101.md")), false);
+
+    const badDel = await invoke(
+      handler,
+      "DELETE",
+      `/api/tickets/file?dir=${encodeURIComponent(repoA)}&name=README.md`
+    );
+    assert.equal(badDel.status, 400);
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
@@ -2796,6 +2813,10 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
       agySettings.permissions.allow.some((r) => /write_file\(.*reviews\.local\/\*\*\)/.test(r)),
       "agy --settings should allow write_file inside reviews.local"
     );
+    assert.ok(
+      agySettings.permissions.allow.includes("mcp(xtack_xtack-phabricator/phab_create_task)"),
+      "agy --settings should allow two-phase phab_create_task"
+    );
 
     // Turn 2: Coding prompt routes to claude, injects prior agy handoff + agy MCP bridge,
     // and ensures --agents JSON only contains valid Claude model aliases.
@@ -2810,6 +2831,12 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
       spawned[1].args[spawned[1].args.indexOf("--append-system-prompt") + 1];
     assert.match(sysPrompt, /Hybrid MCP bridge/);
     assert.match(sysPrompt, /\/mock\/bin\/agy/);
+    assert.ok(
+      sysPrompt.includes(
+        `--settings '{"permissions":{"allow":["mcp(xtack_xtack-phabricator/phab_create_task)"]}}'`
+      ),
+      "hybrid agy bridge command should pass --settings for phab_create_task"
+    );
     assert.match(sysPrompt, /<prior-turns>/);
     assert.match(sysPrompt, /Grafana shows 502 spike on T12345/);
     const agentsFile = spawned[1].args[spawned[1].args.indexOf("--agents") + 1];

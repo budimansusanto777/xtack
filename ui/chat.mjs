@@ -851,6 +851,7 @@ export function createChatController(options) {
     }
 
     const args = [];
+    const agyPhabAllowRule = "mcp(xtack_xtack-phabricator/phab_create_task)";
     const interactiveClaude = effectiveEngine === "claude" && mode !== "auto";
     if (effectiveEngine === "agy") {
       const effectivePrompt = contextBlock
@@ -861,12 +862,15 @@ export function createChatController(options) {
         `write_file(${realReviewsDir}/**)`,
         `edit_file(${realReviewsDir}/**)`,
       ];
-      if (mode !== "plan" && isExistingDir(session.workspaceDir)) {
-        const realWorkspaceDir = fs.realpathSync(session.workspaceDir);
-        agyAllowRules.push(
-          `write_file(${realWorkspaceDir}/**)`,
-          `edit_file(${realWorkspaceDir}/**)`
-        );
+      if (mode !== "plan") {
+        agyAllowRules.push(agyPhabAllowRule);
+        if (isExistingDir(session.workspaceDir)) {
+          const realWorkspaceDir = fs.realpathSync(session.workspaceDir);
+          agyAllowRules.push(
+            `write_file(${realWorkspaceDir}/**)`,
+            `edit_file(${realWorkspaceDir}/**)`
+          );
+        }
       }
       // Omit `--agent chief` on agy CLI because custom agent mode strips search/shell/subagent tools;
       // `/xtack-god-mode` already activates chief orchestration with full workspace tools.
@@ -948,8 +952,9 @@ export function createChatController(options) {
           .map((r) => `${r}=${preset.models[r]}`)
           .join(", ");
         const agyModel = pickHybridTurnModel(preset, "agy", prompt);
+        const bridgeSettings = JSON.stringify({ permissions: { allow: [agyPhabAllowRule] } });
         claudeSystemParts.push(
-          `Hybrid MCP bridge (${agyRoleMap || `default=${agyModel}`}): if you need live Phabricator (Txxxx/Dxxxx), Grafana (Prometheus/Loki/alerts/dashboards), or GCP/BigQuery data and MCP tools are unavailable in Claude, call "${agyBridgeBinary}" -p "<focused query>" --add-dir "${session.workspaceDir}" --model "${agyModel}" --mode auto --output-format text via Bash, then continue your analysis or implementation in Claude.`
+          `Hybrid MCP bridge (${agyRoleMap || `default=${agyModel}`}): if you need live Phabricator (Txxxx/Dxxxx), Grafana (Prometheus/Loki/alerts/dashboards), or GCP/BigQuery data and MCP tools are unavailable in Claude, call "${agyBridgeBinary}" -p "<focused query>" --add-dir "${session.workspaceDir}" --model "${agyModel}" --mode auto --settings '${bridgeSettings}' --output-format text via Bash, then continue your analysis or implementation in Claude.`
         );
       }
       if (contextBlock) claudeSystemParts.push(contextBlock);
