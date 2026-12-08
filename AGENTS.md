@@ -1,6 +1,6 @@
 # xtack
 
-`xtack` is a minimal, verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, inspired by `pstack` and built around Phabricator (`arc diff`), GitHub PRs (`gh`), and self-hosted Grafana.
+`xtack` is a minimal, verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, built around Phabricator (`arc diff`), GitHub PRs (`gh`), and self-hosted Grafana.
 
 ## Repository Conventions
 

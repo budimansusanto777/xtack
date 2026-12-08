@@ -1,6 +1,6 @@
 # xtack
 
-`xtack` is a verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, inspired by `pstack` and built around Phabricator (`arc diff`), GitHub PRs (`gh`), self-hosted Grafana, and Google Cloud / BigQuery (`gcloud` ADC).
+`xtack` is a verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, built around Phabricator (`arc diff`), GitHub PRs (`gh`), self-hosted Grafana, and Google Cloud / BigQuery (`gcloud` ADC).
 
 It combines:
 - **8 non-redundant agent roles** (`agents/*.md`) with swappable personal personas (`personas.local/*.md`, gitignored).
