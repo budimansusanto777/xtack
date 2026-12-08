@@ -48,12 +48,12 @@ xtack/
 ├── hooks/hooks.json          # Claude Code SessionStart hook that loads rules/AGENTS.md
 ├── agents/                   # 8 shared role contracts
 ├── personas/                 # 8 swappable default personas
-├── skills/                   # 9 shared /xtack-* workflow skills + /xtack-god-mode playbooks/
+├── skills/                   # 10 shared /xtack-* workflow skills + /xtack-god-mode playbooks/
 ├── scripts/
 │   ├── install-antigravity.sh # Symlink + local mcp_config.json installer for Antigravity
 │   ├── run-mcp.sh            # Auto-building MCP stdio launcher for Claude Code
 │   └── ui.sh                 # Launcher for the local workbench Web UI
-├── ui/                       # Local Node 24 Web UI (Setup, Agent Chat, Presets, Roles/Personas, Workspace, PR Reviews)
+├── ui/                       # Local Node 24 Web UI (Setup, Agent Chat, Tickets, Post-Deploy, Presets, Roles/Personas, Workspace, PR Reviews)
 │                             #   server.mjs = HTTP entry, routes/ = API route groups, lib/ = shared server helpers,
 │                             #   js/ = browser ES modules, chat.mjs = CLI chat bridge, memory.mjs = workspace memory store + CLI
 └── mcp/

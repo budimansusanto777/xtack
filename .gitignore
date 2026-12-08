@@ -5,6 +5,7 @@ mcp/gcp/dist/
 .env
 .env.*
 personas.local/
+playbooks.local/
 reviews.local/
 ticket_*.md
 ticket-*.md

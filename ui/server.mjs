@@ -11,6 +11,7 @@ import { createProjects } from "./lib/projects.mjs";
 import { createChatRoutes } from "./routes/chat.mjs";
 import { createConfigRoutes } from "./routes/config.mjs";
 import { createPersonasRoutes } from "./routes/personas.mjs";
+import { createPlaybooksRoutes } from "./routes/playbooks.mjs";
 import { createReviewsRoutes } from "./routes/reviews.mjs";
 import { createTicketsRoutes } from "./routes/tickets.mjs";
 
@@ -68,6 +69,7 @@ export function createAppHandler(options = {}) {
   const routeHandlers = [
     createConfigRoutes(ctx),
     createPersonasRoutes(ctx),
+    createPlaybooksRoutes(ctx),
     createTicketsRoutes(ctx),
     createReviewsRoutes(ctx),
     createChatRoutes(ctx),

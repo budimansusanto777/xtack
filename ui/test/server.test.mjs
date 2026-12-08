@@ -3150,3 +3150,83 @@ test("post-deploy service profiles persist in settings.local.json alongside proj
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
 });
+
+test("playbooks CRUD lists built-ins and manages playbooks.local overrides and custom playbooks", async () => {
+  const fx = setupFixture();
+  try {
+    const playbooksDir = path.join(fx.repoDir, "skills/xtack-god-mode/playbooks");
+    fs.mkdirSync(playbooksDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(playbooksDir, "feature.md"),
+      "# Playbook: Feature\n\nDefault feature steps.\n"
+    );
+
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+    });
+
+    const listRes = await invoke(handler, "GET", "/api/playbooks");
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.json().playbooks.length, 1);
+    assert.deepEqual(listRes.json().playbooks[0], {
+      name: "feature",
+      title: "Playbook: Feature",
+      defaultContent: "# Playbook: Feature\n\nDefault feature steps.\n",
+      localContent: "",
+      hasDefault: true,
+      hasOverride: false,
+      isCustom: false,
+    });
+
+    const badNameRes = await invoke(handler, "PUT", "/api/playbooks/..bad", {
+      content: "# Bad",
+    });
+    assert.equal(badNameRes.status, 400);
+
+    const emptyRes = await invoke(handler, "PUT", "/api/playbooks/feature", {
+      content: "   ",
+    });
+    assert.equal(emptyRes.status, 400);
+
+    const overrideRes = await invoke(handler, "PUT", "/api/playbooks/feature", {
+      content: "# Playbook: Feature Override\n\nCustom local steps.\n",
+    });
+    assert.equal(overrideRes.status, 200);
+    assert.equal(overrideRes.json().playbook.hasOverride, true);
+    assert.equal(overrideRes.json().playbook.isCustom, false);
+    assert.equal(
+      fs.existsSync(path.join(fx.repoDir, "skills/xtack-god-mode/playbooks.local/feature.md")),
+      true
+    );
+
+    const customRes = await invoke(handler, "PUT", "/api/playbooks/db-migration", {
+      content: "# Playbook: DB Migration\n\n1. Check lock impact.\n",
+    });
+    assert.equal(customRes.status, 200);
+    assert.equal(customRes.json().playbooks.length, 2);
+    assert.equal(customRes.json().playbook.hasDefault, false);
+    assert.equal(customRes.json().playbook.isCustom, true);
+
+    const resetRes = await invoke(handler, "DELETE", "/api/playbooks/feature");
+    assert.equal(resetRes.status, 200);
+    assert.equal(
+      fs.existsSync(path.join(fx.repoDir, "skills/xtack-god-mode/playbooks.local/feature.md")),
+      false
+    );
+    assert.equal(
+      resetRes.json().playbooks.find((p) => p.name === "feature").hasOverride,
+      false
+    );
+
+    const delCustomRes = await invoke(handler, "DELETE", "/api/playbooks/db-migration");
+    assert.equal(delCustomRes.status, 200);
+    assert.equal(delCustomRes.json().playbooks.length, 1);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});

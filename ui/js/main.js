@@ -2,6 +2,7 @@
 import { $, setResultBox } from "./util.js";
 import { initTabs, initTheme, loadStatus } from "./setup.js";
 import { loadRoles } from "./roles.js";
+import { loadPlaybooks } from "./playbooks.js";
 import { loadTickets } from "./tickets.js";
 import { loadReviews } from "./reviews.js";
 import { loadCliModels, loadPresets } from "./presets.js";
@@ -19,6 +20,7 @@ async function boot() {
     await Promise.all([
       loadStatus().then(syncPostDeployDefaults),
       loadRoles(),
+      loadPlaybooks(),
       loadTickets(),
       loadReviews(),
       loadWorkspaceMemory(),

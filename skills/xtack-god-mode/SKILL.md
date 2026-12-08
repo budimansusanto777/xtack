@@ -25,6 +25,8 @@ Track `Current State` in `## Progress` inside `ticket-<id-or-slug>.md` (or `tick
 
 ## Primary Playbooks (Load Only the Selected One)
 
+Before loading `playbooks/<name>.md`, check `playbooks.local/<name>.md` (gitignored local override) first and use it if present; custom playbooks in `playbooks.local/*.md` are also valid primary playbooks when requested or matched to the task.
+
 1. `playbooks/feature.md`: new feature or task (`Txxxx`, GitHub `#N`, or direct prompt).
 2. `playbooks/bug-fix.md`: bug, regression, or incident (`Txxxx`, `ticket-*.md`, or symptom/log with optional `org=` and `since=`).
 3. `playbooks/refactor.md`: structural cleanup focused on *Subtract Before You Add* and behavior invariance.

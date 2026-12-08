@@ -4,6 +4,7 @@ import { $, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { loadGrafanaInspect, loadStatus, renderStatus } from "./setup.js";
 import { selectRole } from "./roles.js";
+import { closeNewPlaybookBar, createCustomPlaybook, deleteSelectedPlaybook, openNewPlaybookBar, runSelectedPlaybookInChat, saveSelectedPlaybook } from "./playbooks.js";
 import { deleteSelectedTicket, loadTickets, openSelectedTicketInChat } from "./tickets.js";
 import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
 import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
@@ -649,4 +650,22 @@ export function wireEvents() {
   $("btn-delete-pd-profile")?.addEventListener("click", deleteSelectedPostDeployProfile);
   $("btn-stop-post-deploy")?.addEventListener("click", stopPostDeployCheck);
   $("btn-post-deploy-open-chat")?.addEventListener("click", openPostDeployInChat);
+
+  $("playbook-editor")?.addEventListener("input", () => {
+    state.dirtyPlaybook = true;
+    $("playbook-dirty-badge").hidden = false;
+    $("playbook-save-result").hidden = true;
+  });
+  $("btn-save-playbook")?.addEventListener("click", saveSelectedPlaybook);
+  $("btn-delete-playbook")?.addEventListener("click", deleteSelectedPlaybook);
+  $("btn-run-playbook-chat")?.addEventListener("click", runSelectedPlaybookInChat);
+  $("btn-new-playbook")?.addEventListener("click", openNewPlaybookBar);
+  $("btn-cancel-new-playbook")?.addEventListener("click", closeNewPlaybookBar);
+  $("btn-create-playbook")?.addEventListener("click", createCustomPlaybook);
+  $("playbook-new-name")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      createCustomPlaybook();
+    }
+  });
 }

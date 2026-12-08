@@ -169,6 +169,25 @@
           <button
             type="button"
             class="tab-btn"
+            id="tab-playbooks"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-playbooks"
+            tabindex="-1"
+            data-tab="playbooks"
+          >
+            <span class="nav-label">
+              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M3 2.5h8.5L14 5v8.5H3z" />
+                <path d="M5.5 7h5M5.5 9.5h5M5.5 12h3" />
+              </svg>
+              <span>Playbooks</span>
+            </span>
+            <span id="playbooks-count-badge" class="badge badge-neutral num">0</span>
+          </button>
+          <button
+            type="button"
+            class="tab-btn"
             id="tab-roles"
             role="tab"
             aria-selected="false"
@@ -774,6 +793,118 @@
                 <div id="memory-save-result" class="result-box" aria-live="polite" hidden></div>
               </div>
             </article>
+          </section>
+
+          <section
+            id="panel-playbooks"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-playbooks"
+            hidden
+          >
+            <div class="page-head">
+              <div>
+                <h2>Playbooks</h2>
+                <p class="helper-text">
+                  Inspect built-in /xtack-god-mode playbooks, override them, or add custom playbooks in playbooks.local/.
+                </p>
+              </div>
+              <div class="head-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-new-playbook">
+                  + New Playbook
+                </button>
+              </div>
+            </div>
+
+            <div id="playbook-new-bar" class="panel pad-box" style="margin-bottom: 1rem;" hidden>
+              <div class="card-actions no-top-margin">
+                <input
+                  id="playbook-new-name"
+                  type="text"
+                  class="mono"
+                  placeholder="e.g. db-migration or hotfix"
+                  aria-label="New playbook name"
+                />
+                <button type="button" class="btn btn-primary btn-sm" id="btn-create-playbook">
+                  Create
+                </button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-new-playbook">
+                  Cancel
+                </button>
+              </div>
+              <p class="helper-text" style="margin-top: 0.45rem;">
+                Saved to <code>skills/xtack-god-mode/playbooks.local/&lt;name&gt;.md</code> (lowercase letters, digits, and hyphens).
+              </p>
+            </div>
+
+            <div class="roles-layout">
+              <aside class="panel rail-panel" aria-label="xtack playbooks">
+                <div class="panel-head">
+                  <h3>Playbooks</h3>
+                </div>
+                <div id="playbooks-list" class="roles-list" role="listbox" aria-label="Select a playbook">
+                  <p class="state-msg pad-msg">Loading playbooks...</p>
+                </div>
+              </aside>
+
+              <div class="stack-col roles-detail">
+                <div class="panel">
+                  <div class="panel-head">
+                    <div>
+                      <h3 id="playbook-title">Select a playbook</h3>
+                      <p id="playbook-path-label" class="helper-text mono"></p>
+                    </div>
+                    <span id="playbook-source-badge" class="badge badge-neutral">Default</span>
+                  </div>
+
+                  <div id="playbook-default-wrap" class="pad-box">
+                    <details id="playbook-default-drawer" class="drawer inner-drawer">
+                      <summary>
+                        <span>Built-in Playbook (read-only)</span>
+                        <span class="badge badge-neutral">playbooks/&lt;name&gt;.md</span>
+                      </summary>
+                      <div class="drawer-body">
+                        <pre id="playbook-default-content" class="code-block">Select a playbook to view its steps.</pre>
+                      </div>
+                    </details>
+                  </div>
+                </div>
+
+                <article class="panel">
+                  <div class="panel-head">
+                    <h3>Playbook Editor</h3>
+                    <span id="playbook-dirty-badge" class="badge badge-warn" hidden>Unsaved changes</span>
+                  </div>
+                  <div class="pad-box">
+                    <p class="helper-text">
+                      Saved to <code>skills/xtack-god-mode/playbooks.local/&lt;name&gt;.md</code> (gitignored). Chief checks <code>playbooks.local/</code> before built-in playbooks.
+                    </p>
+
+                    <div class="field">
+                      <label for="playbook-editor">Playbook Markdown</label>
+                      <textarea
+                        id="playbook-editor"
+                        rows="14"
+                        spellcheck="false"
+                      ></textarea>
+                    </div>
+
+                    <div class="card-actions">
+                      <button type="button" class="btn btn-primary" id="btn-save-playbook">
+                        Save Local
+                      </button>
+                      <button type="button" class="btn btn-secondary" id="btn-delete-playbook">
+                        Reset to Default
+                      </button>
+                      <button type="button" class="btn btn-secondary" id="btn-run-playbook-chat">
+                        Run in Agent Chat
+                      </button>
+                    </div>
+                    <div id="playbook-save-result" class="result-box" aria-live="polite" hidden></div>
+                  </div>
+                </article>
+              </div>
+            </div>
           </section>
 
           <section

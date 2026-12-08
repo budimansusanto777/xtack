@@ -1,26 +1,27 @@
 # xtack
 
-`xtack` is a verification-driven engineering workflow plugin for **Antigravity** and **Claude Code**, built around Phabricator (`arc diff`), GitHub PRs (`gh`), self-hosted Grafana, and Google Cloud / BigQuery (`gcloud` ADC).
+`xtack` is a verification-driven engineering workflow plugin for **Antigravity** and **Claude Code** that helps engineers manage AI workflows, playbooks, incident investigation, and production observability around Phabricator (`arc diff`), GitHub PRs (`gh`), self-hosted Grafana, and Google Cloud / BigQuery (`gcloud` ADC).
 
 It combines:
 - **8 non-redundant agent roles** (`agents/*.md`) with swappable personal personas (`personas.local/*.md`, gitignored).
-- **9 `/xtack-*` workflow skills** covering end-to-end delivery (`/xtack-god-mode`), root-cause investigation, peer PR reviews, TDD reviews, isolated fresh-context verification, and confirmation-gated shipping.
+- **10 `/xtack-*` workflow skills** covering end-to-end delivery (`/xtack-god-mode`), root-cause investigation, post-deployment Grafana analysis (`/xtack-post-deploy`), peer PR reviews, TDD reviews, isolated fresh-context verification, and confirmation-gated shipping.
 - **3 lean TypeScript MCP servers** built on Node.js built-ins:
   - `xtack-phabricator`: read Phabricator tasks/diffs and create Maniphest tasks after confirmation.
   - `xtack-grafana`: strictly read-only Prometheus, Loki, alerts, and dashboards with auto-reloading mTLS certificates.
   - `xtack-gcp`: strictly read-only Cloud Logging (PII/secret-redacted), Cloud Monitoring/PromQL, Cloud SQL metadata, and BigQuery queries gated by dry-run byte checks.
-- **Local Workbench UI** (`./scripts/ui.sh`): browser dashboard for integration health, 1-click Antigravity install/sync, PR review draft/publish workflows, ticket inspection, and persona editing.
+- **Local Workbench UI** (`./scripts/ui.sh`): browser dashboard for integration health, 1-click Antigravity install/sync, Agent Chat (multi-repo checklist + Hybrid routing), Tickets, Post-Deploy Analysis (with saved service profiles), PR Reviews, Workspace memory, and Roles & Personas.
 
 ## Workflow
 
 1. **`/xtack-god-mode`** *(primary orchestrator)*: pass a Phabricator ticket (`T12345`), GitHub issue (`#42`), symptom/log (`org=payments since=2h`), TDD path, brainstorm prompt, or ad-hoc task. `chief` selects a modular playbook (`feature`, `bug-fix`, `refactor`, `brainstorm`, `review-tdd`, `interrogate`, `address-review`, `ship`), tracks progress in a local gitignored `ticket-*.md` file, coordinates specialist roles, enforces up to 3 verification rounds, and stops at confirmation gates before external writes.
 2. **`/xtack-investigate`**: diagnose bugs, regressions, or incidents from freeform symptom descriptions, pasted logs, `ticket-*.md`, or `Txxxx` across Grafana, GCP, Phabricator, and source traces.
-3. **`/xtack-explain`**: read-only *how* and *why* codebase + `git log`/Phabricator explanation without creating `ticket-*.md`.
-4. **`/xtack-review-pr`**: peer-review someone else's Phabricator Differential (`Dxxxx`) or GitHub PR (`#123`, `owner/repo#123`, URL), scaled automatically by diff complexity/risk and saved locally for Workbench UI draft or publish posting.
-5. **`/xtack-verify`**: fresh-context audit of your local git diff against `ticket-*.md` (Phabricator or GitHub branch), with automatic adversarial `challenger` pairing on High-Risk diffs or `--deep`.
-6. **`/xtack-ship`**: final `verifier` gate, English PR/Diff description draft, explicit confirmation, and `arc diff` or `gh pr create`.
-7. **`/xtack-create-ticket`**: turn prompt context, `/xtack-investigate` findings, or `ticket-*.md` into a Phabricator Maniphest task via two-phase `phab_create_task` (preview + `confirm_token`, then create) after explicit confirmation.
-8. **Shortcut Utilities**: `/xtack-review-tdd <path|Txxxx>` (`architect` + `challenger` TDD/RFC audit) and `/xtack-deslop [path]` (strip AI-slop comments without changing code, and clean prose).
+3. **`/xtack-post-deploy`**: compare `old` vs `new` production versions over a recent window (15m or 30m) using Grafana MCP to detect new errors, latency (p50/p95/p99), RPS, 5xx rate, and DB lock regressions.
+4. **`/xtack-explain`**: read-only *how* and *why* codebase + `git log`/Phabricator explanation without creating `ticket-*.md`.
+5. **`/xtack-review-pr`**: peer-review someone else's Phabricator Differential (`Dxxxx`) or GitHub PR (`#123`, `owner/repo#123`, URL), scaled automatically by diff complexity/risk and saved locally for Workbench UI draft or publish posting.
+6. **`/xtack-verify`**: fresh-context audit of your local git diff against `ticket-*.md` (Phabricator or GitHub branch), with automatic adversarial `challenger` pairing on High-Risk diffs or `--deep`.
+7. **`/xtack-ship`**: final `verifier` gate, English PR/Diff description draft, explicit confirmation, and `arc diff` or `gh pr create`.
+8. **`/xtack-create-ticket`**: turn prompt context, `/xtack-investigate` findings, or `ticket-*.md` into a Phabricator Maniphest task via two-phase `phab_create_task` (preview + `confirm_token`, then create) after explicit confirmation.
+9. **Shortcut Utilities**: `/xtack-review-tdd <path|Txxxx>` (`architect` + `challenger` TDD/RFC audit) and `/xtack-deslop [path]` (strip AI-slop comments without changing code, and clean prose).
 
 Runtime rules in `rules/AGENTS.md` enforce plain English writing, comment hygiene, single-writer state tracking in gitignored `ticket-*.md` / `ticket_*.md`, BigQuery scan cost confirmation, and payload-bound confirmation gates before external writes (`phab_create_task`, `arc diff`, `gh pr create`, `git push`).
 
@@ -47,6 +48,7 @@ In Claude Code, the read-only roles (`investigator`, `architect`, `challenger`, 
 | :--- | :--- | :--- |
 | `/xtack-god-mode` | Front-door orchestrator (`chief`) running modular playbooks in `skills/xtack-god-mode/playbooks/` | `/xtack-god-mode <request \| Txxxx \| #N>` (e.g. `/xtack-god-mode T12345`) |
 | `/xtack-investigate` | Root-cause analysis across Grafana, GCP, Phabricator, logs, `ticket-*.md`, and code | `/xtack-investigate <symptom \| Txxxx \| ticket.md> [org=] [since=]` (e.g. `/xtack-investigate checkout 500 org=payments since=2h`) |
+| `/xtack-post-deploy` | Compare `old` vs `new` production versions over 15m/30m via Grafana MCP (new errors, latency, RPS, 5xx, DB locks) | `/xtack-post-deploy service=<name> old=<ver> new=<ver> [window=30m] [env=prod] [org=] [query=]` (e.g. `/xtack-post-deploy service=orders-api old=v2.4.18 new=v2.4.19 window=30m env=prod`) |
 | `/xtack-explain` | Read-only *how* and *why* codebase + `git log`/Phabricator explanation (no `ticket-*.md` created) | `/xtack-explain <file, symbol, or question>` (e.g. `/xtack-explain how Grafana mTLS reload works`) |
 | `/xtack-review-pr` | Peer review findings (`high`, `medium`, `low`) saved locally for Workbench UI posting | `/xtack-review-pr <Dxxxx \| owner/repo#N \| URL> [--level=high,medium,low]` (e.g. `/xtack-review-pr D182539`) |
 | `/xtack-review-tdd` | Shortcut for TDD/RFC review (`architect` Mode B + adversarial `challenger`) | `/xtack-review-tdd <path/to/doc.md \| Txxxx>` (e.g. `/xtack-review-tdd docs/rfc-billing.md`) |
@@ -227,17 +229,19 @@ Set `XTACK_UI_PORT` to use a different port (`XTACK_UI_PORT=4500 ./scripts/ui.sh
 
 What the Workbench views provide:
 - **Setup & Health**: live status for Grafana mTLS + cert expiry, Phabricator `~/.arcrc`, GitHub CLI (`gh auth status`), GCP ADC credentials, and Antigravity plugin links/builds/`mcp_config.json`, plus live connection tests (`Test Grafana`, `Test Phabricator`, `Test GitHub`, `Test GCP`), 1-click plugin sync, local Grafana config editor, and Claude Code shell exports.
+- **Agent Chat**: run `/xtack-god-mode` turns through `agy` (Antigravity), `claude`, or `hybrid` presets from the browser, with a multi-select **Projects** checklist (including an **All** checkbox), collapsible sidebars, streamed output, tool activity, file attachments, and a permission bridge (see below).
+- **Tickets**: scan and inspect local gitignored `ticket-*.md` / `ticket_*.md` files across the configured Projects Root, view progress and chat summaries, and jump straight into Agent Chat for a ticket.
+- **Post-Deploy**: compare `old` vs `new` production releases via Grafana MCP with collapsible parameters, **Saved Service Profiles** (auto-saved per service+env), optional Loki selector/query input, preset selection, live Investigator tool progress, and a **Continue in Agent Chat** handoff.
 - **PR Reviews**: review saved findings from `/xtack-review-pr` (Phabricator `Dxxxx` or GitHub PR), filter by severity, edit coordinates or comments, delete finished local review JSON files, save drafts privately, or publish publicly.
-- **Workspace**: clickable `/xtack-*` skill commands with descriptions, syntax, and examples, local gitignored `ticket-*.md` / `ticket_*.md` file viewer, and Grafana Multi-Org alerts/dashboard inspector.
+- **Workspace**: clickable `/xtack-*` skill commands with descriptions, syntax, and examples, workspace `MEMORY.md` viewer/editor/compactor, Projects Root selector, and Grafana Multi-Org alerts/dashboard inspector.
 - **Roles & Personas**: view read-only `agents/<role>.md` contracts and manage gitignored `personas.local/<role>.md` overrides.
-- **Agent Chat**: run `/xtack-god-mode` turns through the `agy` (Antigravity) or `claude` CLI from the browser, with streamed output, tool activity, file attachments, and a permission bridge (see below).
-- **AI Presets & Role Routing**: pick or edit the model used for each role per engine.
+- **AI Presets & Role Routing**: pick or edit the model used for each role per engine (`agy`, `claude`, or `hybrid`) and default diff review mode (`summary` or `full`).
 
 All Workbench state lives under the install directory (`$XTACK_INSTALL_DIR`, default `~/.gemini/config/plugins/xtack`), never in your repositories:
 
 | Path | Contents |
 | :--- | :--- |
-| `settings.local.json` | Workbench settings, including `projectsRootPath` |
+| `settings.local.json` | Workbench settings, including `projectsRootPath` and `postDeployProfiles` |
 | `presets.local.json` | Your custom AI presets |
 | `chat-sessions/<id>.json` | Agent Chat session history |
 | `chat-attachments/<session-id>/` | Uploaded chat attachments |
@@ -246,14 +250,14 @@ All Workbench state lives under the install directory (`$XTACK_INSTALL_DIR`, def
 
 #### Agent Chat
 
-Each turn always enters through `chief` (`/xtack-god-mode`), which routes to specialist roles. Choose a workspace folder, a preset, and a mode (`plan`, `accept-edits`, `auto`, `manual`). The `agy` engine always runs in `auto` because its print mode has no interactive permission hook. A session resumes the same CLI conversation until you change its preset or workspace, which starts a fresh context.
+Each turn enters through `chief` (`/xtack-god-mode`), which routes to specialist roles. Choose one or more workspace repositories via the **Projects** checklist (or select **All**), a preset (`agy`, `claude`, or `hybrid`), and a mode (`plan`, `accept-edits`, `auto`, `manual`). When multiple repositories are checked, all selected paths are passed via `--add-dir` (and scoped write permissions for `agy`). Under a `hybrid` preset, MCP-heavy turns (Phabricator, Grafana, GCP/BigQuery) run on `agy` while coding/orchestration turns run on `claude` with a headless `agy` MCP bridge. The `agy` engine always runs in `auto` because its print mode has no interactive permission hook. A session resumes the same CLI conversation until you change its preset or workspace scope, which starts a fresh context.
 
 - **Attachments**: uploaded files are stored under `chat-attachments/<session-id>/` with sanitized names. The directory is passed to the CLI with `--add-dir`, and the prompt lists the attached paths so the agent can read them.
 - **Permission bridge**: with the `claude` engine in any mode other than `auto`, the Workbench runs `claude --permission-prompt-tool stdio`. Each tool permission request appears in the chat, and your Allow or Deny answer is written back to the CLI. Nothing is approved automatically.
 
 #### Presets (`presets.local.json`)
 
-A preset maps each of the 8 roles to a model for one engine (`agy` or `claude`). Built-in presets cannot be changed; custom presets are saved to `presets.local.json` in the install directory. Roles without a model fall back to the preset's `chief` model. For `claude` presets, Agent Chat passes the role models to `claude --agents` and tells `chief` to pass the matching `model` when it delegates.
+A preset maps each of the 8 roles to a model for `agy`, `claude`, or `hybrid` (per-role engine routing), plus `diffMode` (`summary` or `full` for `/xtack-review-pr`). Built-in presets cannot be changed; custom presets are saved to `presets.local.json` in the install directory. Roles without a model fall back to the preset's `chief` model. For `claude` presets, Agent Chat passes the role models to `claude --agents` and tells `chief` to pass the matching `model` when it delegates.
 
 #### Workspace Memory (`MEMORY.md`)
 
@@ -287,3 +291,7 @@ cd ../gcp && npm run build && npm test
 cd ../.. && node --test ui/test/server.test.mjs
 node mcp/gcp/node_modules/typescript/bin/tsc -p ui/jsconfig.json  # UI type check (JSDoc + @ts-check, no deps)
 ```
+
+## License
+
+MIT License (see [LICENSE](LICENSE)).
