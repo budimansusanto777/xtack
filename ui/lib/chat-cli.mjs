@@ -489,6 +489,9 @@ export function normalizeCliStreamLine(engine, rawLine) {
         Boolean(su.subagent_info) ||
         (/subagent|delegate/i.test(stepType) && stepType !== "agent_response");
       if (stepType === "tool" || isSubagentStep || su.tool_name || su.tool_info?.name) {
+        const rawErr = su.error ?? su.tool_info?.error ?? su.error_message;
+        const errText =
+          typeof rawErr === "string" && rawErr.trim() ? rawErr.trim() : null;
         return [
           {
             type: "tool",
@@ -500,6 +503,7 @@ export function normalizeCliStreamLine(engine, rawLine) {
               (isSubagentStep ? "invoke_subagent" : stepType || "tool"),
             parameters: su.tool_info?.parameters || su.subagent_info || null,
             output: typeof su.tool_info?.output === "string" ? su.tool_info.output : null,
+            error: errText,
             durationSeconds: su.duration_seconds ?? null,
           },
         ];

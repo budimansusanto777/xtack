@@ -385,15 +385,28 @@ export function extractAgentMeta(t, preset, parentModel = "") {
   const name = String(t?.name || "");
   if (name !== "Agent" && name !== "invoke_subagent") return null;
   const p = t?.parameters && typeof t.parameters === "object" ? t.parameters : {};
-  const rawRole = String(p.subagent_type || p.TypeName || p.Role || "").trim();
-  const role = rawRole.includes(":") ? rawRole.split(":").pop() : rawRole;
+  const firstSub = Array.isArray(p.subagents) ? p.subagents[0] : null;
+  const genericTypes = new Set(["self", "research"]);
+  const candidateType = String(
+    p.subagent_type || p.TypeName || firstSub?.type_name || ""
+  ).trim();
+  const candidateRole = String(p.Role || firstSub?.role || "").trim();
+  const rawRole =
+    candidateType && !genericTypes.has(candidateType.toLowerCase())
+      ? candidateType
+      : candidateRole || candidateType;
+  const role = /^[a-z0-9_-]+:[a-z0-9_-]+$/i.test(rawRole)
+    ? rawRole.split(":").pop() || rawRole
+    : rawRole;
   const explicitModel = String(p.model || p.Model || "").trim();
   const presetModel =
     preset?.engine === "claude" && role && preset?.models?.[role]
       ? preset.models[role]
       : "";
   const model = explicitModel || presetModel || parentModel || preset?.models?.chief || "inherit";
-  const desc = String(p.description || p.Prompt || "").replace(/\s+/g, " ").trim();
+  const desc = String(p.description || p.Prompt || firstSub?.initial_prompt || "")
+    .replace(/\s+/g, " ")
+    .trim();
   return { role: role || "subagent", model, desc };
 }
 
@@ -455,6 +468,7 @@ export function buildToolRowsInnerHtml(tools = [], preset = null, parentModel = 
             agentMeta.model
           )}</span>`
         : "";
+      const errStr = typeof t.error === "string" && t.error.trim() ? t.error.trim() : "";
       return `<div class="chat-tool-row"><div class="chat-tool-head"><div class="badge-group"><span class="mono">${escapeHtml(
         t.name || "tool"
       )}</span>${metaBadges}</div><span class="badge ${cls}">${escapeHtml(
@@ -463,6 +477,12 @@ export function buildToolRowsInnerHtml(tools = [], preset = null, parentModel = 
         paramStr
           ? `<pre class="chat-tool-param">${escapeHtml(
               paramStr.length > 220 ? `${paramStr.slice(0, 217)}...` : paramStr
+            )}</pre>`
+          : ""
+      }${
+        errStr
+          ? `<pre class="chat-tool-param">${escapeHtml(
+              errStr.length > 220 ? `${errStr.slice(0, 217)}...` : errStr
             )}</pre>`
           : ""
       }</div>`;
@@ -680,7 +700,13 @@ export function renderChatTurns(
       const badgeText = isUser
         ? "YOU"
         : `${t.presetName || t.engine}${engineTag ? ` · ${engineTag}` : ""} · ${t.model}`;
-      const badgeCls = isUser ? "badge-neutral" : "badge-ok";
+      const badgeCls = isUser
+        ? "badge-neutral"
+        : t.status === "ERROR"
+        ? "badge-err"
+        : t.status === "STOPPED"
+        ? "badge-warn"
+        : "badge-ok";
       const turnCls = isUser ? "is-user-turn" : "is-assistant-turn";
       const bodyHtml = isUser
         ? escapeHtml(t.text || "")

@@ -9,7 +9,7 @@ import { deleteSelectedTicket, loadTickets, openSelectedTicketInChat } from "./t
 import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
 import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
 import { clearProjectsRoot, handleProjectChecklistChange, pickProjectsRoot, renderProjectChecklist, toggleProjectPopover } from "./projects.js";
-import { applySelectedPostDeployProfile, deleteSelectedPostDeployProfile, openPostDeployInChat, runPostDeployCheck, savePostDeployProfile, stopPostDeployCheck } from "./post-deploy.js";
+import { applySelectedPostDeployProfile, deleteSelectedPostDeployProfile, openPostDeployInChat, runPostDeployCheck, savePostDeployProfile, setObservabilityMode, stopPostDeployCheck } from "./post-deploy.js";
 import { compactWorkspaceMemory, loadWorkspaceMemory, saveWorkspaceMemory } from "./memory.js";
 import { closeSaveSummaryPanel, createNewChatSession, deleteCurrentChatSession, executePruneChats, openChatRenameBar, openSaveSummaryPanel, queueChatAttachments, refreshPrunePreview, renderChatHeader, saveChatRename, saveSummaryToMemory, saveSummaryToTicket, sendChatTurn, syncChatPresetOptions, togglePruneBar } from "./chat.js";
 
@@ -645,6 +645,8 @@ export function wireEvents() {
     event.preventDefault();
     runPostDeployCheck();
   });
+  $("btn-pd-mode-deploy")?.addEventListener("click", () => setObservabilityMode("deploy"));
+  $("btn-pd-mode-investigate")?.addEventListener("click", () => setObservabilityMode("investigate"));
   $("pd-profile-select")?.addEventListener("change", applySelectedPostDeployProfile);
   $("btn-save-pd-profile")?.addEventListener("click", () => savePostDeployProfile());
   $("btn-delete-pd-profile")?.addEventListener("click", deleteSelectedPostDeployProfile);

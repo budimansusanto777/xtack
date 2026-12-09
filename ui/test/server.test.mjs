@@ -27,6 +27,7 @@ import {
   parseUnifiedDiffRanges,
 } from "../routes/reviews.mjs";
 import { findEditedSinceDraft } from "../js/reviews.js";
+import { buildInvestigatePrompt, buildPostDeployPrompt } from "../js/post-deploy.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_REPO_DIR = path.resolve(__dirname, "../..");
@@ -2807,6 +2808,10 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
       spawned[0].args[spawned[0].args.indexOf("--model") + 1],
       "gemini-4-neon-high"
     );
+    const t1Prompt = spawned[0].args[spawned[0].args.indexOf("-p") + 1];
+    assert.ok(t1Prompt.includes('TypeName="research"'), "agy prompt should route read-only subagents to research");
+    assert.ok(t1Prompt.includes('TypeName="self"'), "agy prompt should route write/test subagents to self");
+    assert.match(t1Prompt, /never call read_file inside \.git\//i);
     const agySettings = JSON.parse(
       spawned[0].args[spawned[0].args.indexOf("--settings") + 1]
     );
@@ -2814,10 +2819,20 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
       agySettings.permissions.allow.some((r) => /write_file\(.*reviews\.local\/\*\*\)/.test(r)),
       "agy --settings should allow write_file inside reviews.local"
     );
-    assert.ok(
-      agySettings.permissions.allow.includes("mcp(xtack_xtack-phabricator/phab_create_task)"),
-      "agy --settings should allow two-phase phab_create_task"
-    );
+    const expectedMcpAllow = [
+      "mcp(xtack_xtack-grafana/*)",
+      "mcp(xtack_xtack-gcp/*)",
+      "mcp(xtack_xtack-phabricator/phab_get_task)",
+      "mcp(xtack_xtack-phabricator/phab_search_tasks)",
+      "mcp(xtack_xtack-phabricator/phab_get_diff)",
+      "mcp(xtack_xtack-phabricator/phab_create_task)",
+    ];
+    for (const rule of expectedMcpAllow) {
+      assert.ok(
+        agySettings.permissions.allow.includes(rule),
+        `agy --settings should allow ${rule}`
+      );
+    }
 
     // Turn 2: Coding prompt routes to claude, injects prior agy handoff + agy MCP bridge,
     // and ensures --agents JSON only contains valid Claude model aliases.
@@ -2832,11 +2847,10 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
       spawned[1].args[spawned[1].args.indexOf("--append-system-prompt") + 1];
     assert.match(sysPrompt, /Hybrid MCP bridge/);
     assert.match(sysPrompt, /\/mock\/bin\/agy/);
+    const expectedBridgeSettings = JSON.stringify({ permissions: { allow: expectedMcpAllow } });
     assert.ok(
-      sysPrompt.includes(
-        `--settings '{"permissions":{"allow":["mcp(xtack_xtack-phabricator/phab_create_task)"]}}'`
-      ),
-      "hybrid agy bridge command should pass --settings for phab_create_task"
+      sysPrompt.includes(`--settings '${expectedBridgeSettings}'`),
+      "hybrid agy bridge command should pass --settings for read-only MCP and phab_create_task"
     );
     assert.match(sysPrompt, /<prior-turns>/);
     assert.match(sysPrompt, /Grafana shows 502 spike on T12345/);
@@ -3226,6 +3240,205 @@ test("playbooks CRUD lists built-ins and manages playbooks.local overrides and c
     const delCustomRes = await invoke(handler, "DELETE", "/api/playbooks/db-migration");
     assert.equal(delCustomRes.status, 200);
     assert.equal(delCustomRes.json().playbooks.length, 1);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("post-deploy and investigate prompt builders reuse saved profile fields cleanly", () => {
+  assert.equal(
+    buildPostDeployPrompt({
+      service: "orders-api",
+      oldVersion: "v1.0.0",
+      newVersion: "v1.0.1",
+      window: "15m",
+      env: "prod",
+      org: "1032",
+      extraQuery: '{environment="prod",service="orders-api"}',
+    }),
+    '/xtack-post-deploy service=orders-api old=v1.0.0 new=v1.0.1 window=15m env=prod org=1032 query={environment="prod",service="orders-api"}'
+  );
+
+  assert.equal(
+    buildInvestigatePrompt({
+      symptom: "502 on POST /checkout",
+      ticketRef: "T12345",
+      service: "orders-api",
+      env: "prod",
+      since: "2h",
+      org: "1032",
+      extraQuery: '{environment="prod",service="orders-api"}',
+    }),
+    '/xtack-investigate 502 on POST /checkout T12345 service=orders-api env=prod since=2h org=1032 query={environment="prod",service="orders-api"}'
+  );
+
+  assert.equal(
+    buildInvestigatePrompt({
+      symptom: "Timeout in worker",
+      since: "6h",
+    }),
+    "/xtack-investigate Timeout in worker since=6h"
+  );
+});
+
+test("agy tool error capture marks empty failed turns as ERROR with MCP details and extracts AGY subagent metadata", async () => {
+  const errEv = normalizeCliStreamLine(
+    "agy",
+    JSON.stringify({
+      event: "step_update",
+      step_update: {
+        step_index: 26,
+        state: "ERROR",
+        step_type: "tool",
+        tool_name: "call_mcp_tool",
+        error: "permission check failed for mcp \"xtack_xtack-gcp/gcp_list_projects\"\nsecond line",
+        tool_info: {
+          name: "call_mcp_tool",
+          parameters: {
+            ServerName: "xtack_xtack-gcp",
+            ToolName: "gcp_list_projects",
+            Arguments: {},
+          },
+        },
+      },
+    })
+  );
+  assert.equal(errEv.length, 1);
+  assert.match(errEv[0].error, /permission check failed/);
+
+  const { extractAgentMeta } = await import("../js/chat.js");
+  const agySubMeta = extractAgentMeta(
+    {
+      name: "invoke_subagent",
+      parameters: {
+        subagents: [
+          {
+            type_name: "explorer",
+            role: "Codebase & Config Explorer",
+            initial_prompt: "Explore repo",
+          },
+        ],
+      },
+    },
+    { engine: "agy", models: { chief: "gemini-4-neon-high" } }
+  );
+  assert.deepEqual(agySubMeta, {
+    role: "explorer",
+    model: "gemini-4-neon-high",
+    desc: "Explore repo",
+  });
+  assert.deepEqual(
+    extractAgentMeta(
+      {
+        name: "invoke_subagent",
+        parameters: { TypeName: "research", Role: "explorer", Model: "flash" },
+      },
+      { engine: "agy", models: { chief: "gemini-4-neon-high" } }
+    ),
+    { role: "explorer", model: "flash", desc: "" }
+  );
+  assert.deepEqual(
+    extractAgentMeta(
+      {
+        name: "invoke_subagent",
+        parameters: {
+          subagents: [{ type_name: "self", role: "developer", initial_prompt: "Fix bug" }],
+        },
+      },
+      { engine: "agy", models: { chief: "gemini-4-neon-high" } }
+    ),
+    { role: "developer", model: "gemini-4-neon-high", desc: "Fix bug" }
+  );
+  assert.deepEqual(
+    extractAgentMeta(
+      {
+        name: "Agent",
+        parameters: { subagent_type: "xtack:verifier", model: "sonnet" },
+      },
+      { engine: "claude", models: { chief: "sonnet", verifier: "sonnet" } }
+    ),
+    { role: "verifier", model: "sonnet", desc: "" }
+  );
+
+  const fx = setupFixture();
+  try {
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async () => ({ ok: true, stdout: "1.0.0\n", stderr: "" }),
+      chatSpawnRunner: () => {
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+        };
+        setImmediate(() => {
+          child.stdout.write(
+            JSON.stringify({
+              event: "init",
+              conversation_id: "conv-agy-err-1",
+              init: { model: "gemini-4-neon-high" },
+            }) + "\n"
+          );
+          child.stdout.write(
+            JSON.stringify({
+              event: "step_update",
+              step_update: {
+                step_index: 26,
+                state: "ERROR",
+                step_type: "tool",
+                tool_name: "call_mcp_tool",
+                error: 'permission check failed for mcp "xtack_xtack-gcp/gcp_list_projects"\ndetails',
+                tool_info: {
+                  name: "call_mcp_tool",
+                  parameters: {
+                    ServerName: "xtack_xtack-gcp",
+                    ToolName: "gcp_list_projects",
+                    Arguments: {},
+                  },
+                },
+              },
+            }) + "\n"
+          );
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      title: "MCP Error Test",
+      presetId: "agy-balanced",
+      mode: "auto",
+    });
+    assert.equal(sessRes.status, 201);
+    const sessId = sessRes.json().id;
+
+    const turnRes = await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "Cek Grafana alert",
+      presetId: "agy-balanced",
+      mode: "auto",
+    });
+    assert.equal(turnRes.status, 200);
+
+    const saved = await invoke(handler, "GET", `/api/chat/sessions/${sessId}`);
+    assert.equal(saved.status, 200);
+    const assistantTurn = saved.json().turns.find((t) => t.who === "assistant");
+    assert.equal(assistantTurn.status, "ERROR");
+    assert.match(
+      assistantTurn.text,
+      /Stopped without a text response after tool error: call_mcp_tool\(xtack_xtack-gcp\/gcp_list_projects\)\./
+    );
+    assert.match(assistantTurn.text, /permission check failed for mcp/);
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }

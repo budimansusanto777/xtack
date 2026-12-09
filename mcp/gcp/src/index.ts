@@ -21,6 +21,13 @@ const server = new McpServer({
   version: "0.2.0",
 });
 
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true,
+} as const;
+
 const tokenProvider = createGoogleTokenProvider();
 const bqClient = createBigQueryClient({ tokenProvider });
 const gcpClient = createGcpClient({ tokenProvider });
@@ -43,6 +50,7 @@ server.tool(
   "bq_list_datasets",
   "List BigQuery datasets in a GCP project.",
   listDatasetsShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ project_id, max_results }) => {
     try {
       return toTextResult(await bqClient.listDatasets(project_id, max_results));
@@ -56,6 +64,7 @@ server.tool(
   "bq_list_tables",
   "List BigQuery tables and views in a dataset.",
   listTablesShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ project_id, dataset_id, max_results }) => {
     try {
       return toTextResult(
@@ -71,6 +80,7 @@ server.tool(
   "bq_get_table",
   "Inspect a BigQuery table schema, row count, byte size, partitioning, and clustering.",
   getTableShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ project_id, dataset_id, table_id }) => {
     try {
       return toTextResult(
@@ -86,6 +96,7 @@ server.tool(
   "bq_dry_run",
   "Validate Standard SQL against BigQuery using dryRun (scans 0 bytes) and return estimated bytes processed and cost.",
   dryRunShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ sql, project_id, location }) => {
     try {
       return toTextResult(
@@ -101,6 +112,7 @@ server.tool(
   "bq_query",
   "Run a strictly read-only BigQuery query. Always dry-runs first, blocks DDL/write DML, enforces maximumBytesBilled, and pauses above 100 GiB unless confirm_large_scan is true.",
   queryShape,
+  READ_ONLY_ANNOTATIONS,
   async ({
     sql,
     project_id,
@@ -130,6 +142,7 @@ server.tool(
   "gcp_list_projects",
   "List active GCP projects accessible to the configured Google credentials.",
   listProjectsShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ filter, page_size }) => {
     try {
       return toTextResult(
@@ -145,6 +158,7 @@ server.tool(
   "gcp_fetch_logs",
   "Fetch read-only Cloud Logging entries for a GCP project with secret and PII redaction.",
   fetchLogsShape,
+  READ_ONLY_ANNOTATIONS,
   async ({
     project_id,
     filter,
@@ -180,6 +194,7 @@ server.tool(
   "gcp_fetch_metrics",
   "Fetch read-only Cloud Monitoring time series for a GCP project.",
   fetchMetricsShape,
+  READ_ONLY_ANNOTATIONS,
   async ({
     project_id,
     filter,
@@ -213,6 +228,7 @@ server.tool(
   "gcp_query_promql",
   "Run a read-only PromQL range query via Google Cloud Monitoring Prometheus API.",
   queryPromqlShape,
+  READ_ONLY_ANNOTATIONS,
   async ({
     project_id,
     query,
@@ -242,6 +258,7 @@ server.tool(
   "gcp_list_cloudsql",
   "List Cloud SQL instances in a GCP project (version, tier, region, state, Query Insights flag).",
   listCloudSqlShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ project_id }) => {
     try {
       return toTextResult(await gcpClient.listCloudSqlInstances(project_id));

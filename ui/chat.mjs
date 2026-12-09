@@ -858,7 +858,7 @@ export function createChatController(options) {
           `[xtack reviews dir: when saving /xtack-review-pr JSON, write to "${reviewsWriteDir}/<reviewKey>.json" (not inside ~/.gemini) and always print the full review summary in chat.]`,
           effectiveEngine === "claude"
             ? `[xtack routing rule: when delegating via the Agent tool, always pass the matching "model" argument from this preset for that role (e.g. model: "${preset.models.explorer}" for explorer, "${preset.models.architect}" for architect).]`
-            : `[xtack routing rule: when delegating via invoke_subagent, pick the closest Model tier for the role's preset model (low/lightweight -> "flash", high/opus -> "pro", otherwise "inherit").]`
+            : `[xtack routing rule: when delegating via invoke_subagent, do NOT use plugin custom TypeNames (they strip run_command/write_file/edit_file in AGY); use TypeName="research" for read-only roles (explorer, investigator, architect, challenger, reviewer) and TypeName="self" for developer/verifier (or explorer when writing ticket-*.md), set Role="<role>", instruct the subagent to load "$XTACK_INSTALL_DIR/agents/<role>.md" and its persona, pick the closest Model tier (low/lightweight -> "flash", high/opus -> "pro", otherwise "inherit"), and never call read_file inside .git/ (use git via run_command instead).]`
         );
         if (memContext) {
           parts.push(
@@ -883,6 +883,13 @@ export function createChatController(options) {
     }
 
     const args = [];
+    const agyReadOnlyMcpAllowRules = [
+      "mcp(xtack_xtack-grafana/*)",
+      "mcp(xtack_xtack-gcp/*)",
+      "mcp(xtack_xtack-phabricator/phab_get_task)",
+      "mcp(xtack_xtack-phabricator/phab_search_tasks)",
+      "mcp(xtack_xtack-phabricator/phab_get_diff)",
+    ];
     const agyPhabAllowRule = "mcp(xtack_xtack-phabricator/phab_create_task)";
     const interactiveClaude = effectiveEngine === "claude" && mode !== "auto";
     if (effectiveEngine === "agy") {
@@ -891,6 +898,7 @@ export function createChatController(options) {
         : commandPrompt;
       const realReviewsDir = fs.realpathSync(reviewsWriteDir);
       const agyAllowRules = [
+        ...agyReadOnlyMcpAllowRules,
         `write_file(${realReviewsDir}/**)`,
         `edit_file(${realReviewsDir}/**)`,
       ];
@@ -987,7 +995,11 @@ export function createChatController(options) {
           .map((r) => `${r}=${preset.models[r]}`)
           .join(", ");
         const agyModel = pickHybridTurnModel(preset, "agy", prompt);
-        const bridgeSettings = JSON.stringify({ permissions: { allow: [agyPhabAllowRule] } });
+        const bridgeAllowRules = [
+          ...agyReadOnlyMcpAllowRules,
+          ...(mode !== "plan" ? [agyPhabAllowRule] : []),
+        ];
+        const bridgeSettings = JSON.stringify({ permissions: { allow: bridgeAllowRules } });
         const bridgeAddDirs = (targetDirs.length > 0 ? targetDirs : [session.workspaceDir])
           .map((d) => `--add-dir "${d}"`)
           .join(" ");
@@ -1133,6 +1145,7 @@ export function createChatController(options) {
             state: ev.state || prev.state || "ACTIVE",
             parameters: ev.parameters || prev.parameters || null,
             output: ev.output ?? prev.output ?? null,
+            error: ev.error ?? prev.error ?? null,
             durationSeconds: ev.durationSeconds ?? prev.durationSeconds ?? null,
           };
           turnState.toolMap.set(ev.stepIndex, merged);
@@ -1218,9 +1231,29 @@ export function createChatController(options) {
     const finishTurn = async (code) => {
       if (lineBuf.trim()) handleLine(lineBuf);
 
+      const formatFailedToolLabel = (t) => {
+        if (t.name === "call_mcp_tool" && t.parameters && typeof t.parameters === "object") {
+          const serverName = String(t.parameters.ServerName || "").trim();
+          const toolName = String(t.parameters.ToolName || "").trim();
+          if (serverName && toolName) return `call_mcp_tool(${serverName}/${toolName})`;
+          if (toolName) return `call_mcp_tool(${toolName})`;
+        }
+        return t.name;
+      };
       const failedTools = Array.from(turnState.toolMap.values()).filter(
         (t) => t.state === "ERROR"
       );
+      const lastToolError =
+        [...failedTools].reverse().find((t) => typeof t.error === "string" && t.error.trim())
+          ?.error || stripAnsi(stderrBuf).trim();
+      const errorDetail = lastToolError
+        ? String(lastToolError).split(/\r?\n/)[0].trim().slice(0, 240)
+        : "";
+      const noTextAfterToolError =
+        !turnState.fullText.trim() &&
+        !turnState.stoppedByUser &&
+        code === 0 &&
+        failedTools.length > 0;
       const assistantText =
         turnState.fullText.trim() ||
         (turnState.stoppedByUser
@@ -1229,12 +1262,12 @@ export function createChatController(options) {
           ? (stripAnsi(stderrBuf).trim() || `${binaryName} exited with code ${code}.`)
           : failedTools.length > 0
           ? `Stopped without a text response after tool error: ${failedTools
-              .map((t) => t.name)
-              .join(", ")}.`
+              .map(formatFailedToolLabel)
+              .join(", ")}.${errorDetail ? ` (${errorDetail})` : ""}`
           : "(No text response returned.)");
       if (turnState.stoppedByUser) {
         status = "STOPPED";
-      } else if (code !== 0 && status === "SUCCESS") {
+      } else if ((code !== 0 || noTextAfterToolError) && status === "SUCCESS") {
         status = "ERROR";
       }
 

@@ -2067,6 +2067,11 @@ details.drawer[open] > summary {
   *::after {
     transition: none !important;
   }
+
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
+  }
 }
 
 /* ticket board */
@@ -2301,4 +2306,70 @@ details.drawer[open] > summary {
 .pd-profile-select-wrap {
   flex: 1 1 240px;
   min-width: 0;
+}
+
+.pd-mode-switch {
+  display: inline-flex;
+  gap: 0.25rem;
+  padding: 0.2rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+}
+
+.pd-mode-btn {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.pd-mode-btn.is-active {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.theme-toggle-btn {
+  width: 32px;
+  padding: 0;
+  position: relative;
+}
+
+.theme-icon {
+  width: 15px;
+  height: 15px;
+  position: absolute;
+  transition: transform 0.22s ease, opacity 0.22s ease;
+}
+
+.icon-moon {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+
+.icon-sun {
+  opacity: 0;
+  transform: rotate(-45deg) scale(0.75);
+}
+
+:root[data-theme="dark"] .icon-sun {
+  opacity: 1;
+  transform: rotate(0deg) scale(1);
+}
+
+:root[data-theme="dark"] .icon-moon {
+  opacity: 0;
+  transform: rotate(45deg) scale(0.75);
+}
+
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 200ms;
+  animation-timing-function: ease;
+}
+
+.theme-transitioning,
+.theme-transitioning * {
+  transition: background-color 200ms ease, color 200ms ease, border-color 200ms ease !important;
 }

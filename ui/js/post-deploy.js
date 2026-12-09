@@ -18,6 +18,8 @@ let lastSessionId = null;
 let activeAbort = null;
 /** @type {any[]} */
 let savedProfiles = [];
+/** @type {"deploy" | "investigate"} */
+let currentMode = "deploy";
 
 /**
  * Build the structured `/xtack-post-deploy` prompt from form fields.
@@ -33,6 +35,35 @@ export function buildPostDeployPrompt(opts) {
     `window=${(opts.window || "30m").trim()}`,
     `env=${(opts.env || "prod").trim()}`,
   ];
+  if (opts.org && opts.org.trim()) {
+    parts.push(`org=${opts.org.trim()}`);
+  }
+  if (opts.extraQuery && opts.extraQuery.trim()) {
+    parts.push(`query=${opts.extraQuery.trim()}`);
+  }
+  return parts.join(" ");
+}
+
+/**
+ * Build the structured `/xtack-investigate` prompt reusing Saved Service Profile fields.
+ * @param {{ symptom?: string, service?: string, env?: string, since?: string, org?: string, extraQuery?: string, ticketRef?: string }} opts
+ * @returns {string}
+ */
+export function buildInvestigatePrompt(opts) {
+  const parts = ["/xtack-investigate"];
+  if (opts.symptom && opts.symptom.trim()) {
+    parts.push(opts.symptom.trim());
+  }
+  if (opts.ticketRef && opts.ticketRef.trim()) {
+    parts.push(opts.ticketRef.trim());
+  }
+  if (opts.service && opts.service.trim()) {
+    parts.push(`service=${opts.service.trim()}`);
+  }
+  if (opts.service?.trim() || opts.extraQuery?.trim() || opts.env?.trim()) {
+    parts.push(`env=${(opts.env || "prod").trim()}`);
+  }
+  parts.push(`since=${(opts.since || "2h").trim()}`);
   if (opts.org && opts.org.trim()) {
     parts.push(`org=${opts.org.trim()}`);
   }
@@ -117,6 +148,51 @@ export async function loadPostDeployProfiles() {
   }
 }
 
+export function setObservabilityMode(mode) {
+  currentMode = mode === "investigate" ? "investigate" : "deploy";
+  const isInvestigate = currentMode === "investigate";
+
+  const deployBtn = $("btn-pd-mode-deploy");
+  const invBtn = $("btn-pd-mode-investigate");
+  deployBtn?.classList.toggle("is-active", !isInvestigate);
+  invBtn?.classList.toggle("is-active", isInvestigate);
+  deployBtn?.setAttribute("aria-pressed", String(!isInvestigate));
+  invBtn?.setAttribute("aria-pressed", String(isInvestigate));
+
+  for (const el of document.querySelectorAll('#panel-post-deploy [data-mode-only="deploy"]')) {
+    /** @type {HTMLElement} */ (el).hidden = isInvestigate;
+  }
+  for (const el of document.querySelectorAll('#panel-post-deploy [data-mode-only="investigate"]')) {
+    /** @type {HTMLElement} */ (el).hidden = !isInvestigate;
+  }
+
+  const svcEl = /** @type {HTMLInputElement | null} */ ($("pd-service"));
+  const oldEl = /** @type {HTMLInputElement | null} */ ($("pd-old-version"));
+  const newEl = /** @type {HTMLInputElement | null} */ ($("pd-new-version"));
+  const symEl = /** @type {HTMLTextAreaElement | null} */ ($("pd-symptom"));
+  if (svcEl) svcEl.required = !isInvestigate;
+  if (oldEl) oldEl.required = !isInvestigate;
+  if (newEl) newEl.required = !isInvestigate;
+  if (symEl) symEl.required = isInvestigate;
+
+  const heading = $("post-deploy-heading");
+  const subtitle = $("post-deploy-subtitle");
+  const runBtn = $("btn-run-post-deploy");
+  if (heading) {
+    heading.textContent = isInvestigate ? "Incident Investigation" : "Post-Deploy Analysis";
+  }
+  if (subtitle) {
+    subtitle.textContent = isInvestigate
+      ? "Diagnose symptoms, logs, or tickets reusing saved service profiles"
+      : "Compare old vs new production versions via Grafana MCP";
+  }
+  if (runBtn) {
+    runBtn.textContent = isInvestigate ? "Run Investigation" : "Run Post-Deploy Check";
+  }
+  const resultBox = $("post-deploy-result");
+  if (resultBox) resultBox.hidden = true;
+}
+
 export function applySelectedPostDeployProfile() {
   const sel = /** @type {HTMLSelectElement | null} */ ($("pd-profile-select"));
   const delBtn = $("btn-delete-pd-profile");
@@ -148,7 +224,11 @@ export function applySelectedPostDeployProfile() {
   if (extraDetails && profile.extraQuery) {
     extraDetails.open = true;
   }
-  /** @type {HTMLInputElement | null} */ ($("pd-old-version"))?.focus();
+  if (currentMode === "investigate") {
+    /** @type {HTMLTextAreaElement | null} */ ($("pd-symptom"))?.focus();
+  } else {
+    /** @type {HTMLInputElement | null} */ ($("pd-old-version"))?.focus();
+  }
 }
 
 export async function savePostDeployProfile({ silent = false } = {}) {
@@ -248,10 +328,19 @@ export async function runPostDeployCheck() {
   const newVersion = /** @type {HTMLInputElement} */ ($("pd-new-version")).value.trim();
   const env = /** @type {HTMLInputElement} */ ($("pd-env")).value.trim() || "prod";
   const win = /** @type {HTMLSelectElement} */ ($("pd-window")).value || "30m";
+  const since = /** @type {HTMLSelectElement | null} */ ($("pd-since"))?.value || "2h";
+  const ticketRef = /** @type {HTMLInputElement | null} */ ($("pd-ticket-ref"))?.value.trim() || "";
+  const symptom = /** @type {HTMLTextAreaElement | null} */ ($("pd-symptom"))?.value.trim() || "";
   const org = /** @type {HTMLInputElement} */ ($("pd-org")).value.trim();
   const extraQuery = /** @type {HTMLInputElement} */ ($("pd-extra-query")).value.trim();
 
-  if (!service || !oldVersion || !newVersion) {
+  const isInvestigate = currentMode === "investigate";
+  if (isInvestigate) {
+    if (!symptom && !ticketRef) {
+      setResultBox(resultBox, "err", "Describe a symptom/error log or enter a Ticket/Ref.");
+      return;
+    }
+  } else if (!service || !oldVersion || !newVersion) {
     setResultBox(resultBox, "err", "Service, Old Version, and New Version are required.");
     return;
   }
@@ -264,17 +353,31 @@ export async function runPostDeployCheck() {
     return;
   }
 
-  savePostDeployProfile({ silent: true }).catch(() => {});
+  if (service) {
+    savePostDeployProfile({ silent: true }).catch(() => {});
+  }
 
-  const prompt = buildPostDeployPrompt({
-    service,
-    oldVersion,
-    newVersion,
-    env,
-    window: win,
-    org,
-    extraQuery,
-  });
+  const prompt = isInvestigate
+    ? buildInvestigatePrompt({ symptom, service, env, since, org, extraQuery, ticketRef })
+    : buildPostDeployPrompt({
+        service,
+        oldVersion,
+        newVersion,
+        env,
+        window: win,
+        org,
+        extraQuery,
+      });
+
+  const sessionTitle = isInvestigate
+    ? `Investigate: ${service || ticketRef || "Incident"} - ${(symptom || ticketRef).replace(/\s+/g, " ").slice(0, 40)}`
+    : `Post-Deploy: ${service} ${oldVersion} -> ${newVersion}`;
+  const summaryLine = isInvestigate
+    ? `${service || ticketRef || "general"} · since=${since} · ${env}`
+    : `${service} · ${oldVersion} -> ${newVersion} · ${env} · ${win}`;
+  const outputTitle = isInvestigate
+    ? `Investigate: ${service || ticketRef || "Incident"} (since=${since}, ${env})`
+    : `${service}: ${oldVersion} -> ${newVersion} (${env}, ${win})`;
 
   resultBox.hidden = true;
   const outputPanel = $("post-deploy-output-panel");
@@ -283,11 +386,9 @@ export async function runPostDeployCheck() {
   const titleEl = $("post-deploy-output-title");
   const paramsDrawer = /** @type {HTMLDetailsElement | null} */ ($("pd-params-drawer"));
   const paramsSummary = $("pd-params-summary-text");
-  if (paramsSummary) {
-    paramsSummary.textContent = `${service} · ${oldVersion} -> ${newVersion} · ${env} · ${win}`;
-  }
+  if (paramsSummary) paramsSummary.textContent = summaryLine;
   if (paramsDrawer) paramsDrawer.open = false;
-  if (titleEl) titleEl.textContent = `${service}: ${oldVersion} -> ${newVersion} (${env}, ${win})`;
+  if (titleEl) titleEl.textContent = outputTitle;
   if (metaEl) metaEl.textContent = "";
   if (outputPanel) outputPanel.hidden = false;
 
@@ -299,7 +400,7 @@ export async function runPostDeployCheck() {
     const created = await apiJson("/api/chat/sessions", {
       method: "POST",
       body: JSON.stringify({
-        title: `Post-Deploy: ${service} ${oldVersion} -> ${newVersion}`,
+        title: sessionTitle,
         presetId: preset.id,
         workspaceDir: getPrimaryProjectDir() || undefined,
       }),
@@ -347,7 +448,17 @@ export async function runPostDeployCheck() {
       initialModel,
       onDone: (sess) => {
         renderChatTurns(msgContainer, sess, { includeUserTurns: false });
-        if (metaEl) metaEl.textContent = "Complete";
+        if (metaEl) {
+          const lastAssistant = [...(sess.turns || [])]
+            .reverse()
+            .find((t) => t.who === "assistant");
+          metaEl.textContent =
+            lastAssistant?.status === "ERROR"
+              ? "Failed"
+              : lastAssistant?.status === "STOPPED"
+              ? "Stopped"
+              : "Complete";
+        }
       },
     });
     await loadChatSessions().catch(() => {});

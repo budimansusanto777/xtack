@@ -7,8 +7,11 @@ export function applyTheme(theme) {
   const isDark = theme === "dark";
   document.documentElement.dataset.theme = isDark ? "dark" : "light";
   const btn = $("theme-toggle");
-  btn.textContent = isDark ? "Light mode" : "Dark mode";
+  if (!btn) return;
+  const label = isDark ? "Switch to light mode" : "Switch to dark mode";
   btn.setAttribute("aria-pressed", String(isDark));
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
 }
 
 export function initTheme() {
@@ -18,11 +21,24 @@ export function initTheme() {
     window.matchMedia("(prefers-color-scheme: dark)").matches;
   applyTheme(saved || (prefersDark ? "dark" : "light"));
 
-  $("theme-toggle").addEventListener("click", () => {
+  $("theme-toggle")?.addEventListener("click", () => {
     const next =
       document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     localStorage.setItem("xtack-ui-theme", next);
-    applyTheme(next);
+
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    const docAny = /** @type {any} */ (document);
+    if (!reduced && typeof docAny.startViewTransition === "function") {
+      docAny.startViewTransition(() => applyTheme(next));
+    } else if (!reduced) {
+      document.documentElement.classList.add("theme-transitioning");
+      applyTheme(next);
+      window.setTimeout(() => {
+        document.documentElement.classList.remove("theme-transitioning");
+      }, 240);
+    } else {
+      applyTheme(next);
+    }
   });
 }
 

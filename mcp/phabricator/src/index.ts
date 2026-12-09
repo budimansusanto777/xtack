@@ -13,6 +13,13 @@ const server = new McpServer({
   version: "0.2.0",
 });
 
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: true,
+} as const;
+
 let cachedClient: ReturnType<typeof createConduitClient> | undefined;
 
 function getClient() {
@@ -40,6 +47,7 @@ server.tool(
   "phab_get_task",
   "Fetch a Phabricator Maniphest task (details, attachments, and transaction comments) by ID such as T12345.",
   getTaskShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ id }) => {
     try {
       return toTextResult(await getClient().getTask(id));
@@ -53,6 +61,7 @@ server.tool(
   "phab_search_tasks",
   "Search Phabricator Maniphest tasks by text query and/or statuses.",
   searchTasksShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ query, statuses, limit }) => {
     try {
       return toTextResult(
@@ -68,6 +77,7 @@ server.tool(
   "phab_get_diff",
   "Fetch a Phabricator Differential revision (metadata, comments, and optional raw diff, file summary, or filtered file diffs) by ID such as D12345.",
   getDiffShape,
+  READ_ONLY_ANNOTATIONS,
   async ({ id, include_raw_diff, summary_only, files }) => {
     try {
       return toTextResult(
@@ -86,6 +96,12 @@ server.tool(
   "phab_create_task",
   "Two-phase Maniphest task creation. Phase 1 (no confirm_token): returns a preview (title, description, priority, owner, projects, parent, open-title duplicate check) and a confirm_token; nothing is created. Show the preview to the user. Phase 2: only after the user explicitly approves, call again with the identical fields plus confirm_token to create the task via maniphest.edit. Any field change or a server restart invalidates the token.",
   createTaskShape,
+  {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
   async ({
     title,
     description,

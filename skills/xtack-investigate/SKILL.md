@@ -11,7 +11,7 @@ Establish a proven root cause in English before writing any fix, with or without
 
 1. **Parse Inputs & Direct Context**:
    - Accept any combination of: freeform symptom description, pasted error log/stack trace, `ticket-*.md` / `ticket_<id>.md`, or Phabricator task (`T<num>`).
-   - Extract optional scope hints: `org=<grafana-org>` and time window `since=<duration>` (default `since=2h` when querying Grafana unless stated otherwise).
+   - Extract optional scope hints: `service=<name>`, `env=<environment>`, `org=<grafana-org>`, `since=<duration>` (default `since=2h` when querying Grafana unless stated otherwise), and `query=<loki-selector-or-labels>` (if `query` starts with `{`, use it directly as the base Loki selector for `grafana_query_loki`).
    - Use any user-supplied context (recent deploy, service name, endpoint, query terms) to narrow Grafana and codebase searches directly.
 
 2. **Choose Execution Path**:

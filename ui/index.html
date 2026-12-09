@@ -17,11 +17,19 @@
           <div class="brand-actions">
             <button
               type="button"
-              class="btn btn-secondary btn-sm"
+              class="btn btn-secondary btn-sm theme-toggle-btn"
               id="theme-toggle"
               aria-pressed="false"
+              aria-label="Switch to dark mode"
+              title="Switch to dark mode"
             >
-              Dark mode
+              <svg class="theme-icon icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="3" />
+                <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
+              </svg>
+              <svg class="theme-icon icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z" />
+              </svg>
             </button>
             <button
               type="button"
@@ -106,7 +114,7 @@
               <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
                 <path d="M2 10.5h2.5l2-5 3 7 2-4.5H14" />
               </svg>
-              <span>Post-Deploy</span>
+              <span>Observability</span>
             </span>
           </button>
           <button
@@ -1330,10 +1338,18 @@
           >
             <div class="chat-topbar">
               <div class="chat-topbar-left">
-                <h2>Post-Deploy Analysis</h2>
-                <span class="helper-text">Compare old vs new production versions via Grafana MCP</span>
+                <h2 id="post-deploy-heading">Post-Deploy Analysis</h2>
+                <span id="post-deploy-subtitle" class="helper-text">Compare old vs new production versions via Grafana MCP</span>
               </div>
               <div class="head-actions">
+                <div class="pd-mode-switch" role="group" aria-label="Observability mode">
+                  <button type="button" class="btn btn-sm pd-mode-btn is-active" id="btn-pd-mode-deploy" data-pd-mode="deploy" aria-pressed="true">
+                    Post-Deploy
+                  </button>
+                  <button type="button" class="btn btn-sm pd-mode-btn" id="btn-pd-mode-investigate" data-pd-mode="investigate" aria-pressed="false">
+                    Investigate
+                  </button>
+                </div>
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-post-deploy-open-chat" hidden>
                   Continue in Agent Chat &rarr;
                 </button>
@@ -1368,11 +1384,11 @@
                       <label for="pd-service">Service</label>
                       <input id="pd-service" type="text" placeholder="e.g. orders-api" required />
                     </div>
-                    <div class="field">
+                    <div class="field" data-mode-only="deploy">
                       <label for="pd-old-version">Old Version</label>
                       <input id="pd-old-version" type="text" placeholder="e.g. v2.4.18" required />
                     </div>
-                    <div class="field">
+                    <div class="field" data-mode-only="deploy">
                       <label for="pd-new-version">New Version</label>
                       <input id="pd-new-version" type="text" placeholder="e.g. v2.4.19" required />
                     </div>
@@ -1380,12 +1396,27 @@
                       <label for="pd-env">Environment</label>
                       <input id="pd-env" type="text" value="prod" placeholder="prod" />
                     </div>
-                    <div class="field">
+                    <div class="field" data-mode-only="deploy">
                       <label for="pd-window">Window</label>
                       <select id="pd-window">
                         <option value="15m">Last 15 min</option>
                         <option value="30m" selected>Last 30 min</option>
                       </select>
+                    </div>
+                    <div class="field" data-mode-only="investigate" hidden>
+                      <label for="pd-since">Time Window</label>
+                      <select id="pd-since">
+                        <option value="15m">Last 15 min</option>
+                        <option value="30m">Last 30 min</option>
+                        <option value="1h">Last 1 hour</option>
+                        <option value="2h" selected>Last 2 hours</option>
+                        <option value="6h">Last 6 hours</option>
+                        <option value="24h">Last 24 hours</option>
+                      </select>
+                    </div>
+                    <div class="field" data-mode-only="investigate" hidden>
+                      <label for="pd-ticket-ref">Ticket / Ref (optional)</label>
+                      <input id="pd-ticket-ref" type="text" placeholder="e.g. T12345 or #42" />
                     </div>
                     <div class="field">
                       <label for="pd-org">Grafana Org (optional)</label>
@@ -1395,6 +1426,15 @@
                       <label for="pd-preset">Preset</label>
                       <select id="pd-preset"></select>
                     </div>
+                  </div>
+
+                  <div class="field" data-mode-only="investigate" hidden>
+                    <label for="pd-symptom">Symptom / Error / Stack Trace</label>
+                    <textarea
+                      id="pd-symptom"
+                      rows="3"
+                      placeholder="Describe the symptom, endpoint, or paste an error log / stack trace..."
+                    ></textarea>
                   </div>
 
                   <details class="pd-extra-details">
