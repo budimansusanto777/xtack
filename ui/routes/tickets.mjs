@@ -45,9 +45,11 @@ export function parseTicketSummary(text, fallbackTitle) {
           return end === -1 ? rest : rest.slice(0, end);
         })();
 
+  const cleanedProgress = progressLines.map((l) => l.replace(/[`*]/g, "").trim());
+
   let state = "unknown";
-  for (const l of progressLines) {
-    const m = l.match(/current state\s*:\s*([A-Za-z_]+)/i);
+  for (const clean of cleanedProgress) {
+    const m = clean.match(/current state\s*:\s*([A-Za-z_]+)/i);
     if (m) {
       const candidate = m[1].toUpperCase();
       if (KNOWN_STATES.has(candidate)) state = candidate;
@@ -56,8 +58,8 @@ export function parseTicketSummary(text, fallbackTitle) {
   }
 
   let externalOps = null;
-  for (const l of progressLines) {
-    const m = l.match(/external ops\s*:\s*(pending|ambiguous)/i);
+  for (const clean of cleanedProgress) {
+    const m = clean.match(/external ops\s*:\s*(pending|ambiguous)/i);
     if (m) {
       externalOps = m[1].toLowerCase();
       break;
@@ -71,12 +73,11 @@ export function parseTicketSummary(text, fallbackTitle) {
   } else {
     const nonEmpty = progressLines
       .map((l) => l.trim())
-      .filter(
-        (l) =>
-          l.length > 0 &&
-          !/^current state\s*:/i.test(l) &&
-          !/^external ops\s*:/i.test(l)
-      );
+      .filter((l) => {
+        if (!l) return false;
+        const plain = l.replace(/^\s*-\s*/, "").replace(/[`*]/g, "");
+        return !/^current state\s*:/i.test(plain) && !/^external ops\s*:/i.test(plain);
+      });
     nextStep = nonEmpty.length > 0 ? nonEmpty[nonEmpty.length - 1] : null;
   }
   if (nextStep && nextStep.length > 140) {

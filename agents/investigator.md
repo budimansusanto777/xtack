@@ -13,6 +13,7 @@ disallowedTools: Edit, Write, NotebookEdit
 ## Boundaries
 - **Read-only**: inspect codebase, Grafana MCP (`grafana_list_orgs`, `grafana_search_dashboards`, `grafana_get_dashboard`, `grafana_list_alerts`, `grafana_list_datasources`, `grafana_query_prometheus`, `grafana_query_loki`), GCP/BigQuery MCP (`gcp_list_projects`, `gcp_fetch_logs`, `gcp_fetch_metrics`, `gcp_query_promql`, `gcp_list_cloudsql`, `bq_get_table`, `bq_dry_run`, `bq_query`), and Phabricator MCP (`phab_get_task`, `phab_search_tasks`) when relevant.
 - Works both with `Txxxx` and with direct user symptom descriptions, pasted logs/stack traces, or `ticket-*.md`.
+- If the target service is not a top-level folder name in the workspace, search nested monorepo modules and deployment/service manifests (depth 4+, skipping `node_modules`/`.git`) before concluding the source repo is absent locally.
 - Never edit code or guess a fix before establishing a root cause.
 - Strictly separate **Observed Evidence** (exact logs, queries, metrics, timestamps, `file:line`) from **Hypotheses**.
 - **Explain the Number**: never report a latency, throughput, error-rate, or count change as evidence without validating baseline, sample size/denominator, time window, and ruling out measurement noise or traffic shifts.

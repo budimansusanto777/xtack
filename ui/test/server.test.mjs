@@ -2463,6 +2463,27 @@ test("parseTicketSummary parses state, next step, external ops, and title", () =
   assert.ok(longNextStep.nextStep.length <= 143);
   assert.match(longNextStep.nextStep, /\.\.\.$/);
 
+  const markdownBoldState = parseTicketSummary(
+    [
+      "# T170050: Retire configs",
+      "",
+      "## Progress",
+      "- **Current State**: BLOCKED",
+      "- **External Ops**: `pending`",
+      "- **Current State**: `READY_TO_SHIP`",
+    ].join("\n"),
+    "ticket-T170050.md"
+  );
+  assert.equal(markdownBoldState.state, "BLOCKED");
+  assert.equal(markdownBoldState.externalOps, "pending");
+
+  const underscoreState = parseTicketSummary(
+    "## Progress\n- **Current State**: `READY_TO_SHIP`\n",
+    "ticket-ready.md"
+  );
+  assert.equal(underscoreState.state, "READY_TO_SHIP");
+  assert.equal(underscoreState.nextStep, null);
+
   // Never throws, even on garbage input.
   assert.doesNotThrow(() => parseTicketSummary(null, "ticket-null.md"));
   assert.doesNotThrow(() => parseTicketSummary(undefined, "ticket-undef.md"));

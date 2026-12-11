@@ -18,6 +18,7 @@ description: Read-only codebase, Phabricator, GitHub issue, and git history mapp
 ## Modes
 ### Mode A: Task Context Mapping (`ticket-*.md`)
 - Works with Phabricator (`Txxxx`), GitHub issues (`#N`), or direct user prompts.
+- When a referenced service or repo does not exist as a top-level folder in the workspace, search nested module/service directories across sibling repos (depth 4+ such as monorepo subprojects, `.services.d/`, `package.json`, `build.gradle`, `pom.xml`, plus symbol/topic grep while skipping `node_modules`/`.git`) before reporting it as missing locally.
 - Return structured sections for `ticket-<id-or-slug>.md`:
   1. **Summary**: goal, source link/status/priority if external.
   2. **Acceptance Criteria**: concrete expected behaviors.
