@@ -686,6 +686,65 @@ export function buildClaudeAgentsJson(pluginDir, preset) {
   return Object.keys(result).length > 0 ? result : null;
 }
 
+const AGY_CONFIRMED_SHIP_RULES = [
+  {
+    proposalRe: /\barc\s+diff\b/i,
+    allowRule: "command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?arc\\s+diff(?:\\s+.*)?)",
+  },
+  {
+    proposalRe: /\bgh\s+pr\s+create\b/i,
+    allowRule: "command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?gh\\s+pr\\s+create(?:\\s+.*)?)",
+  },
+  {
+    proposalRe: /\bgit\s+push\b/i,
+    allowRule: "command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?git(?:\\s+-C\\s+\\S+)?\\s+push(?:\\s+.*)?)",
+  },
+];
+
+/**
+ * Grant narrow command allow rules for confirmed external ship actions (`arc diff`,
+ * `gh pr create`, `git push`) only after the previous turn proposed them and the user
+ * replied with explicit confirmation in non-plan mode.
+ * Accepts either the last assistant text or full `priorTurns` (skipping stopped/errored retries).
+ * @param {string} prompt
+ * @param {string | Array<Record<string, any>>} assistantOrTurns
+ * @param {string} mode
+ * @returns {string[]}
+ */
+export function buildAgyConfirmedShipAllowRules(prompt, assistantOrTurns, mode) {
+  if (mode === "plan") return [];
+  const cur = String(prompt || "").trim();
+  const prevTexts = Array.isArray(assistantOrTurns)
+    ? assistantOrTurns
+        .slice(-8)
+        .filter(
+          (t) =>
+            t?.who === "assistant" &&
+            t.status !== "ERROR" &&
+            t.status !== "STOPPED" &&
+            String(t.text || "").trim()
+        )
+        .map((t) => String(t.text))
+    : [String(assistantOrTurns || "")].filter(Boolean);
+  if (!cur || prevTexts.length === 0) return [];
+  // Ignore CLI flags like `--no-ansi` when checking for natural-language negation words.
+  if (/(?:^|\s)(?:jangan|don'?t|do\s+not|stop|cancel|batal|tidak|no|skip)(?:\s|$|[.,!?])/i.test(cur)) {
+    return [];
+  }
+  const shortAck = HYBRID_FOLLOWUP_ACK_RE.test(cur);
+  const explicitAck =
+    shortAck || /\b(?:ya|yes|ok|oke|confirm|proceed|go|lanjut|boleh|jalankan|run)\b/i.test(cur);
+  if (!explicitAck) return [];
+  const prevCombined = prevTexts.join("\n");
+  const rules = [];
+  for (const entry of AGY_CONFIRMED_SHIP_RULES) {
+    if (entry.proposalRe.test(prevCombined) && (shortAck || entry.proposalRe.test(cur))) {
+      rules.push(entry.allowRule);
+    }
+  }
+  return rules;
+}
+
 /**
  * Format prior turns for cross-engine handoff (e.g. AGY -> Claude), prioritizing
  * the newest assistant report so long investigations/reviews arrive intact.

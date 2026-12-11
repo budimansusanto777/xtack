@@ -8,6 +8,7 @@ import { PassThrough, Readable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  buildAgyConfirmedShipAllowRules,
   buildHybridHandoff,
   normalizeCliStreamLine,
   parseAgyModels,
@@ -2855,20 +2856,21 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
       "regex:git(\\s+-C\\s+\\S+)?\\s+(status|log|diff|show|branch|rev-parse|ls-files)(\\s.*)?";
     assert.ok(
       agySettings.permissions.allow.includes(`command(${gitRegex})`),
-      "agy --settings should allow read-only git in sandbox"
-    );
-    assert.ok(
-      agySettings.permissions.allow.includes(`unsandboxed(${gitRegex})`),
-      "agy --settings should allow read-only git unsandboxed"
+      "agy --settings should allow read-only git via command()"
     );
     const ghRegex =
       "regex:gh\\s+(pr\\s+(view|diff|list|checks|status)|issue\\s+(view|list)|repo\\s+view|search\\s+(prs|issues)|auth\\s+status)(\\s.*)?";
     assert.ok(
-      agySettings.permissions.allow.includes(`unsandboxed(${ghRegex})`),
-      "agy --settings should allow read-only gh subcommands unsandboxed"
+      agySettings.permissions.allow.includes(`command(${ghRegex})`),
+      "agy --settings should allow read-only gh subcommands via command()"
     );
     assert.equal(
-      agySettings.permissions.allow.some((r) => /git push|gh pr (create|merge)|\brm\b/.test(r)),
+      agySettings.permissions.allow.some((r) => r.startsWith("unsandboxed(")),
+      false,
+      "agy --settings must not emit deprecated unsandboxed() rules"
+    );
+    assert.equal(
+      agySettings.permissions.allow.some((r) => /arc diff|git push|gh pr (create|merge)|\brm\b/.test(r)),
       false
     );
     const expectedMcpAllow = [
@@ -3839,4 +3841,35 @@ test("buildHybridHandoff preserves long investigation reports across engine swit
   ]);
   assert.match(capped, /Recommended Scoped Fix/);
   assert.ok(capped.length <= 25000);
+});
+
+test("buildAgyConfirmedShipAllowRules grants confirmed ship rules only after payload proposal", () => {
+  const proposal = "Apakah saya boleh lanjut git commit dan menjalankan arc diff dengan payload di atas?";
+  assert.deepEqual(buildAgyConfirmedShipAllowRules("ya", proposal, "auto"), [
+    "command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?arc\\s+diff(?:\\s+.*)?)",
+  ]);
+  assert.deepEqual(buildAgyConfirmedShipAllowRules("ya jalankan arc diff", proposal, "auto"), [
+    "command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?arc\\s+diff(?:\\s+.*)?)",
+  ]);
+  assert.deepEqual(buildAgyConfirmedShipAllowRules("jangan arc diff dulu", proposal, "auto"), []);
+  assert.deepEqual(buildAgyConfirmedShipAllowRules("ya", proposal, "plan"), []);
+  assert.deepEqual(buildAgyConfirmedShipAllowRules("ya", "Normal analysis output", "auto"), []);
+  assert.deepEqual(
+    buildAgyConfirmedShipAllowRules("confirm", "Confirm gh pr create and git push?", "auto"),
+    [
+      "command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?gh\\s+pr\\s+create(?:\\s+.*)?)",
+      "command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?git(?:\\s+-C\\s+\\S+)?\\s+push(?:\\s+.*)?)",
+    ]
+  );
+  assert.deepEqual(
+    buildAgyConfirmedShipAllowRules(
+      "run arc diff origin/master --verbatim --no-ansi --allow-untracked",
+      [
+        { who: "assistant", status: "SUCCESS", text: proposal },
+        { who: "assistant", status: "STOPPED", text: "(Stopped by user.)" },
+      ],
+      "auto"
+    ),
+    ["command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?arc\\s+diff(?:\\s+.*)?)"]
+  );
 });

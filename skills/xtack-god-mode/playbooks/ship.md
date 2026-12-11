@@ -10,8 +10,9 @@ Use when local changes are ready to verify and submit via `arc diff` (Phabricato
    - If status is `NOT READY`, enter the `developer` <-> `verifier` loop (max 3 rounds) or stop (`BLOCKED`).
 
 2. **Detect Target Platform & Draft Description (`READY_TO_SHIP`)**:
+   - When linked to a ticket ID (such as `T12345`), always prefix `Title` (and the commit subject used by `arc diff --verbatim`) with `<TicketID> - ` (for example, `T12345 - Retire unused payment reminder configs`).
    - Detect target from user instruction or repository tooling:
-     - **Phabricator (`arc diff`)**: draft `Title`, `Summary`, `Test Plan` (exact commands and observed results), and `Ref T<num>` (only if tied to `Txxxx`).
+     - **Phabricator (`arc diff`)**: draft `Title`, `Summary`, `Test Plan` (exact commands and observed results), and `Ref T<num>` (only if tied to `Txxxx`). Check `git status --short` and `git config arc.base` (or the remote default branch such as `origin/master` / `origin/main`) so the confirmed command passes an explicit base revision, `--verbatim`, and `--no-ansi` (adding `--allow-untracked` only when remaining untracked files are expected local scratch files such as `ticket-*.md`, preventing interactive stdin hangs).
      - **GitHub (`gh pr create`)**: check `command -v gh` and `gh auth status`. Draft `Title`, `Summary`, `Test Plan`, and `Closes #<num>` (if tied to a GitHub issue).
      - **Local commit only**: draft commit message and stop after user-confirmed commit if no PR/Diff is requested.
 

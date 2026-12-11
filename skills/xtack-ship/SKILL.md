@@ -15,7 +15,8 @@ Ship verified local work safely to Phabricator (`arc diff`) or GitHub (`gh pr cr
 
 2. **Detect Platform & Draft Description (English)**:
    - Pull context from `ticket-*.md` / `ticket_*.md` (if present), `git diff`, and observed check results.
-   - **Phabricator (`arc diff`)**: draft `Title`, `Summary`, `Test Plan` (exact commands and pass counts), and `Ref T<num>` (when linked to `Txxxx`).
+   - When linked to a ticket ID (such as `T12345`), always prefix `Title` (and the commit subject used by `arc diff --verbatim`) with `<TicketID> - ` (for example, `T12345 - Retire unused payment reminder configs`).
+   - **Phabricator (`arc diff`)**: draft `Title`, `Summary`, `Test Plan` (exact commands and pass counts), and `Ref T<num>` (when linked to `Txxxx`). Inspect `git status --short` and `git config arc.base` (or the default remote branch such as `origin/master` / `origin/main`) so the proposed command passes an explicit base revision and `--verbatim --no-ansi` (adding `--allow-untracked` only when remaining untracked files are expected local scratch files like `ticket-*.md`, preventing interactive stdin hangs).
    - **GitHub (`gh pr create`)**: discover `gh` via `PATH` (`command -v gh`) and check `gh auth status` first. Draft `Title`, `Summary`, `Test Plan`, and `Closes #<num>` (when linked to a GitHub issue).
    - **Local commit only**: draft commit message if the user requested committing locally without opening a PR/Diff.
 

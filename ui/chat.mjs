@@ -12,6 +12,7 @@ import {
   CLAUDE_MODEL_ALIASES,
   MAX_ATTACHMENT_BYTES,
   SAFE_ID_RE,
+  buildAgyConfirmedShipAllowRules,
   buildClaudeAgentsJson,
   buildDefaultPresets,
   buildExecEnv,
@@ -36,6 +37,7 @@ export {
   CHAT_ROLES,
   CLAUDE_MODEL_ALIASES,
   MAX_ATTACHMENT_BYTES,
+  buildAgyConfirmedShipAllowRules,
   buildDefaultPresets,
   buildHybridHandoff,
   normalizeCliStreamLine,
@@ -903,27 +905,21 @@ export function createChatController(options) {
       "regex:git(\\s+-C\\s+\\S+)?\\s+(status|log|diff|show|branch|rev-parse|ls-files)(\\s.*)?";
     const agyReadOnlyGhRegex =
       "regex:gh\\s+(pr\\s+(view|diff|list|checks|status)|issue\\s+(view|list)|repo\\s+view|search\\s+(prs|issues)|auth\\s+status)(\\s.*)?";
+    const agyReadOnlyArcRegex =
+      "regex:(?:cd\\s+\\S+\\s+&&\\s+)?arc\\s+(?:list|which|branch|version)(?:\\s.*)?";
+    // AGY CLI 1.2.2+ rejects `unsandboxed(...)` allow rules; use `command(...)` rules only.
     const agyReadOnlyCommandAllowRules = [
       `command(${agyReadOnlyGitRegex})`,
-      `unsandboxed(${agyReadOnlyGitRegex})`,
       `command(${agyReadOnlyGhRegex})`,
-      `unsandboxed(${agyReadOnlyGhRegex})`,
+      `command(${agyReadOnlyArcRegex})`,
       "command(ls)",
-      "unsandboxed(ls)",
       "command(find)",
-      "unsandboxed(find)",
       "command(rg)",
-      "unsandboxed(rg)",
       "command(grep)",
-      "unsandboxed(grep)",
       "command(cat)",
-      "unsandboxed(cat)",
       "command(head)",
-      "unsandboxed(head)",
       "command(tail)",
-      "unsandboxed(tail)",
       "command(wc)",
-      "unsandboxed(wc)",
     ];
     const agyPhabAllowRule = "mcp(xtack_xtack-phabricator/phab_create_task)";
     const interactiveClaude = effectiveEngine === "claude" && mode !== "auto";
@@ -945,6 +941,7 @@ export function createChatController(options) {
         ...agyPluginReadRules,
         ...(agyBrainReadDir ? [`read_file(${agyBrainReadDir})`] : []),
         ...agyReadOnlyCommandAllowRules,
+        ...buildAgyConfirmedShipAllowRules(prompt, priorTurns, mode),
         `write_file(${realReviewsDir})`,
       ];
       if (mode !== "plan") {
