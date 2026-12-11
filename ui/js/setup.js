@@ -44,13 +44,32 @@ export function initTheme() {
 
 export function initTabs() {
   const tabs = /** @type {HTMLElement[]} */ (Array.from(document.querySelectorAll('[role="tab"]')));
-  const activate = (targetTab, focusTab = false) => {
+  const findTabById = (id) => (id ? tabs.find((t) => t.id === id) || null : null);
+
+  const activate = (targetTab, focusTab = false, persist = true) => {
     for (const tab of tabs) {
       const active = tab === targetTab;
       tab.setAttribute("aria-selected", String(active));
       tab.tabIndex = active ? 0 : -1;
       const panel = $(tab.getAttribute("aria-controls"));
       panel.hidden = !active;
+    }
+    if (persist) {
+      try {
+        localStorage.setItem("xtack-active-tab", targetTab.id);
+      } catch {
+        // Ignore storage errors in private mode.
+      }
+      if (typeof history !== "undefined" && typeof history.replaceState === "function") {
+        try {
+          const nextHash = `#${targetTab.id}`;
+          if (window.location.hash !== nextHash) {
+            history.replaceState(null, "", nextHash);
+          }
+        } catch {
+          // Ignore URL update errors.
+        }
+      }
     }
     window.dispatchEvent(
       new CustomEvent("xtack:tab-changed", {
@@ -81,6 +100,23 @@ export function initTabs() {
       }
     });
   }
+
+  let savedTabId = "";
+  try {
+    savedTabId = localStorage.getItem("xtack-active-tab") || "";
+  } catch {
+    // Ignore storage errors.
+  }
+  const hashTab = findTabById(window.location.hash.replace(/^#/, ""));
+  const initialTab = hashTab || findTabById(savedTabId);
+  if (initialTab) {
+    activate(initialTab, false, !hashTab);
+  }
+
+  window.addEventListener("hashchange", () => {
+    const nextTab = findTabById(window.location.hash.replace(/^#/, ""));
+    if (nextTab) activate(nextTab, false, true);
+  });
 }
 
 export function renderStatus(data) {

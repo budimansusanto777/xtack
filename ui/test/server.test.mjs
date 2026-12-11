@@ -190,6 +190,8 @@ test("static UI assets return 200 with expected content types", async () => {
     assert.match(html.text, /<title>xtack<\/title>/);
     assert.match(html.text, /\/favicon\.png/);
     assert.doesNotMatch(html.text, /brand-mark/);
+    assert.match(html.text, /id="btn-obs-toggle-scope"/);
+    assert.match(html.text, /id="obs-header-body"/);
 
     for (const iconPath of ["/favicon.png", "/favicon.ico"]) {
       const icon = await invoke(handler, "GET", iconPath);
@@ -197,6 +199,10 @@ test("static UI assets return 200 with expected content types", async () => {
       assert.equal(icon.headers["Content-Type"], "image/png");
       assert.deepEqual([...icon.buffer.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
     }
+
+    const setupJs = await invoke(handler, "GET", "/js/setup.js");
+    assert.equal(setupJs.status, 200);
+    assert.match(setupJs.text, /xtack-active-tab/);
 
     const css = await invoke(handler, "GET", "/styles.css");
     assert.equal(css.status, 200);
@@ -3556,7 +3562,7 @@ test("evaluateSweep detects ReplicaFailure, Pub/Sub rising vs draining suppressi
         id: 18273,
         name: "Database Disk Utilization alert",
         state: "alerting",
-        newStateDate: "2025-09-25T09:58:10Z",
+        newStateDate: new Date(t0 - 2 * 60 * 60 * 1000).toISOString(),
       },
     ],
   };
@@ -3567,7 +3573,7 @@ test("evaluateSweep detects ReplicaFailure, Pub/Sub rising vs draining suppressi
   assert.equal(k8sRule.eligibleForAi, true);
   assert.equal(k8sRule.firingSince, new Date(t0).toISOString());
   const grafRule = s1.rules.find((r) => r.service === "Database Disk Utilization alert");
-  assert.equal(grafRule.firingSince, "2025-09-25T09:58:10.000Z");
+  assert.equal(grafRule.firingSince, new Date(t0 - 2 * 60 * 60 * 1000).toISOString());
   // Pub/Sub requires 2 sweeps (warming on sweep #1)
   const subRule1 = s1.rules.find((r) => r.service === "athena-auto-approve-sub");
   assert.equal(subRule1.state, "OK");
@@ -3608,6 +3614,49 @@ test("evaluateSweep detects ReplicaFailure, Pub/Sub rising vs draining suppressi
   const drainRule2 = s2.rules.find((r) => r.service === "draining-dlq");
   assert.equal(drainRule2.state, "OK");
   assert.match(drainRule2.cooldownNote, /Suppressed \(draining trend\)/);
+
+  const ageCheck = evaluateSweep({
+    prevState: null,
+    nowMs: t0,
+    signals: {
+      grafanaAlerts: [
+        {
+          id: "old-alert",
+          name: "Stale disk alert",
+          newStateDate: new Date(t0 - 14 * 30 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+        {
+          id: "fresh-alert",
+          name: "Fresh 5xx spike",
+          newStateDate: new Date(t0 - 6 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+      kubeEvents: [
+        {
+          kind: "OOMKilled",
+          namespace: "prod",
+          workload: "old-oom",
+          pod: "old-oom-1",
+          eventTime: new Date(t0 - 5 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+        {
+          kind: "OOMKilled",
+          namespace: "prod",
+          workload: "recent-oom",
+          pod: "recent-oom-1",
+          eventTime: new Date(t0 - 12 * 60 * 60 * 1000).toISOString(),
+        },
+      ],
+    },
+  });
+  assert.deepEqual(
+    ageCheck.rules.map((r) => r.service),
+    ["recent-oom", "Fresh 5xx spike"]
+  );
+  assert.deepEqual(
+    ageCheck.kubeEvents.map((k) => k.workload),
+    ["recent-oom"]
+  );
 });
 
 test("observability routes manage scope, auto-seeded watchlist, discovery, sweep, and rule actions", async () => {
@@ -3639,6 +3688,7 @@ test("observability routes manage scope, auto-seeded watchlist, discovery, sweep
     );
 
     const nowMs = Date.UTC(2026, 11, 9, 14, 0, 0);
+    const oomTsSec = Math.floor((nowMs - 2 * 60 * 60 * 1000) / 1000);
     const handler = createAppHandler({
       repoDir: fx.repoDir,
       uiDir: REAL_UI_DIR,
@@ -3692,7 +3742,7 @@ test("observability routes manage scope, auto-seeded watchlist, discovery, sweep
                 result: [
                   {
                     metric: { namespace: "tmf-workflow-prod", pod: "worker-oom-1", container: "worker" },
-                    value: [1, "1765285200"],
+                    value: [1, String(oomTsSec)],
                   },
                 ],
               },
@@ -3793,7 +3843,7 @@ test("observability routes manage scope, auto-seeded watchlist, discovery, sweep
     const repEv = snap.kubeEvents.find((k) => k.kind === "ReplicaFailure");
     const oomEv = snap.kubeEvents.find((k) => k.kind === "OOMKilled");
     assert.equal(repEv.eventTime, new Date(nowMs).toISOString());
-    assert.equal(oomEv.eventTime, new Date(1765285200 * 1000).toISOString());
+    assert.equal(oomEv.eventTime, new Date(oomTsSec * 1000).toISOString());
     assert.equal(snap.pubsub.length, 1);
     assert.equal(snap.sql.length, 1);
     assert.equal(snap.newlyEligibleRules.length, 2);

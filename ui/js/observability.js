@@ -58,6 +58,9 @@ const obsState = {
   kubeSearch: "",
   pubsubAlertOnly: false,
   showOkRules: false,
+  scopeCollapsed:
+    typeof localStorage !== "undefined" &&
+    localStorage.getItem("xtack-obs-scope-collapsed") === "1",
   timerId: /** @type {number | null} */ (null),
   autoTriggerTimestamps: /** @type {number[]} */ ([]),
 };
@@ -121,9 +124,49 @@ function showObsBanner(kind, message) {
   if (!box) return;
   if (!message) {
     box.hidden = true;
+    syncScopeToggleUi();
     return;
   }
   setResultBox(box, kind, message);
+  syncScopeToggleUi();
+}
+
+function syncScopeToggleUi() {
+  const bodyEl = $("obs-header-body");
+  const btn = $("btn-obs-toggle-scope");
+  const pill = $("obs-scope-summary-pill");
+  const collapsed = obsState.scopeCollapsed;
+  if (bodyEl) bodyEl.hidden = collapsed;
+  const scopeCount =
+    obsState.scope.namespaces.length +
+    obsState.scope.gcpProjects.length +
+    (obsState.scope.org ? 1 : 0);
+  const hasNotice = Boolean($("obs-banner") && !$("obs-banner")?.hidden);
+  if (btn) {
+    btn.setAttribute("aria-expanded", String(!collapsed));
+    const label = collapsed ? "Show Scope and notices" : "Hide Scope and notices";
+    btn.setAttribute("aria-label", label);
+    btn.title = label;
+  }
+  if (pill) {
+    pill.hidden = !collapsed;
+    pill.textContent = `Scope (${scopeCount})`;
+    pill.classList.toggle("has-notice", hasNotice);
+    pill.title = hasNotice
+      ? "Show Scope and active notices"
+      : "Show Scope filters";
+  }
+}
+
+function toggleScopeCollapsed() {
+  obsState.scopeCollapsed = !obsState.scopeCollapsed;
+  if (typeof localStorage !== "undefined") {
+    localStorage.setItem(
+      "xtack-obs-scope-collapsed",
+      obsState.scopeCollapsed ? "1" : "0"
+    );
+  }
+  syncScopeToggleUi();
 }
 
 function currentIntervalSec() {
@@ -201,6 +244,7 @@ function renderScopeAndHeader() {
       chips.join("") ||
       '<span class="helper-text">No namespaces or GCP projects selected. Click Edit Scope / Discover.</span>';
   }
+  syncScopeToggleUi();
 }
 
 function renderKpisAndBadges() {
@@ -855,6 +899,9 @@ export function wireObservabilityEvents() {
     renderScopeAndHeader();
     renderKpisAndBadges();
   });
+
+  $("btn-obs-toggle-scope")?.addEventListener("click", toggleScopeCollapsed);
+  $("obs-scope-summary-pill")?.addEventListener("click", toggleScopeCollapsed);
 
   $("obs-toggle-auto-ai")?.addEventListener("change", async (ev) => {
     const checked = /** @type {HTMLInputElement} */ (ev.target).checked;

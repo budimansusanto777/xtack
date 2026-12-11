@@ -3,6 +3,20 @@
 export const VALID_WATCH_KINDS = new Set(["k8s", "pubsub", "sql", "redis"]);
 export const VALID_IDENTIFIER_RE = /^[a-zA-Z0-9._-]+$/;
 export const DEFAULT_COOLDOWN_MS = 60 * 60 * 1000;
+export const DEFAULT_MAX_SIGNAL_AGE_MS = 2 * 24 * 60 * 60 * 1000;
+
+/**
+ * Return true when an event timestamp is absent/unparseable or within `maxAgeMs` of `nowMs`.
+ * @param {unknown} rawDate
+ * @param {number} nowMs
+ * @param {number} maxAgeMs
+ */
+function isWithinSignalWindow(rawDate, nowMs, maxAgeMs) {
+  if (!rawDate || !Number.isFinite(maxAgeMs) || maxAgeMs <= 0) return true;
+  const parsed = Date.parse(String(rawDate));
+  if (!Number.isFinite(parsed)) return true;
+  return nowMs - parsed <= maxAgeMs;
+}
 
 /** @param {string} kind @param {string} name */
 export function makeWatchId(kind, name) {
@@ -609,13 +623,14 @@ export function computeTrendDirection(history) {
 
 /**
  * Pure stateful rule evaluator comparing current deterministic sweep against prior state.
- * @param {{ prevState?: any, signals: any, nowMs: number, cooldownMs?: number }} params
+ * @param {{ prevState?: any, signals: any, nowMs: number, cooldownMs?: number, maxSignalAgeMs?: number }} params
  */
 export function evaluateSweep({
   prevState,
   signals,
   nowMs,
   cooldownMs = DEFAULT_COOLDOWN_MS,
+  maxSignalAgeMs = DEFAULT_MAX_SIGNAL_AGE_MS,
 }) {
   const prevRulesById =
     prevState?.rulesById && typeof prevState.rulesById === "object"
@@ -623,11 +638,19 @@ export function evaluateSweep({
       : {};
   const sweepNumber = Number(prevState?.sweepNumber || 0) + 1;
 
-  const kubeEvents = (signals?.kubeEvents || []).map((k) => ({ ...k }));
+  const kubeEvents = (signals?.kubeEvents || [])
+    .filter(
+      (k) =>
+        k?.kind !== "OOMKilled" ||
+        isWithinSignalWindow(k?.eventTime, nowMs, maxSignalAgeMs)
+    )
+    .map((k) => ({ ...k }));
   const pubsub = (signals?.pubsub || []).map((p) => ({ ...p }));
   const sql = (signals?.sql || []).map((s) => ({ ...s }));
   const redis = (signals?.redis || []).map((r) => ({ ...r }));
-  const grafanaAlerts = (signals?.grafanaAlerts || []).map((a) => ({ ...a }));
+  const grafanaAlerts = (signals?.grafanaAlerts || [])
+    .filter((a) => isWithinSignalWindow(a?.newStateDate, nowMs, maxSignalAgeMs))
+    .map((a) => ({ ...a }));
 
   /** @type {any[]} */
   const candidates = [];

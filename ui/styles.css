@@ -2402,6 +2402,72 @@ details.drawer[open] > summary {
   gap: 0.75rem;
 }
 
+.obs-header-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.obs-header-body[hidden] {
+  display: none;
+}
+
+.obs-scope-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: var(--muted);
+}
+
+.obs-scope-toggle-btn:hover {
+  color: var(--text);
+}
+
+.obs-chevron-icon {
+  width: 15px;
+  height: 15px;
+  transition: transform 160ms ease;
+}
+
+.obs-scope-toggle-btn[aria-expanded="false"] .obs-chevron-icon {
+  transform: rotate(180deg);
+}
+
+.obs-scope-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt, var(--surface));
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease;
+}
+
+.obs-scope-pill-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.obs-scope-pill-btn[hidden] {
+  display: none;
+}
+
+.obs-scope-pill-btn.has-notice::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warn, #e0af68);
+}
+
 .obs-head-top,
 .obs-scope-bar {
   display: flex;

@@ -356,6 +356,13 @@
                   <div class="obs-title-row">
                     <h2 id="obs-page-title">Rule Triggers</h2>
                     <span id="obs-sweep-mode" class="badge badge-neutral">Idle</span>
+                    <button
+                      type="button"
+                      class="obs-scope-pill-btn"
+                      id="obs-scope-summary-pill"
+                      hidden
+                      title="Expand Scope and notices"
+                    >Scope (0)</button>
                   </div>
                   <p class="helper-text">
                     Layer 1 Deterministic Sweep -&gt; Stateful Trend Rules -&gt; Layer 2 Guardrailed AI Investigation
@@ -373,24 +380,39 @@
                     <input id="obs-toggle-auto-ai" type="checkbox" />
                     <span>Auto-Trigger AI</span>
                   </label>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm obs-scope-toggle-btn"
+                    id="btn-obs-toggle-scope"
+                    aria-expanded="true"
+                    aria-controls="obs-header-body"
+                    aria-label="Hide Scope and notices"
+                    title="Hide Scope and notices"
+                  >
+                    <svg class="obs-chevron-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="3.5 10 8 5.5 12.5 10" />
+                    </svg>
+                  </button>
                 </div>
               </div>
 
-              <div class="obs-scope-bar">
-                <div class="obs-scope-left">
-                  <span class="helper-text">Scope:</span>
-                  <div id="obs-scope-chips" class="obs-chips"></div>
+              <div id="obs-header-body" class="obs-header-body">
+                <div class="obs-scope-bar">
+                  <div class="obs-scope-left">
+                    <span class="helper-text">Scope:</span>
+                    <div id="obs-scope-chips" class="obs-chips"></div>
+                  </div>
+                  <div class="obs-scope-right">
+                    <label class="obs-inline-check">
+                      <input id="obs-toggle-watchlist-only" type="checkbox" />
+                      <span id="obs-watchlist-only-label">Watchlist Services Only (0)</span>
+                    </label>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-open-scope">Edit Scope / Discover</button>
+                  </div>
                 </div>
-                <div class="obs-scope-right">
-                  <label class="obs-inline-check">
-                    <input id="obs-toggle-watchlist-only" type="checkbox" />
-                    <span id="obs-watchlist-only-label">Watchlist Services Only (0)</span>
-                  </label>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-open-scope">Edit Scope / Discover</button>
-                </div>
-              </div>
 
-              <div id="obs-banner" class="result-box" aria-live="polite" hidden></div>
+                <div id="obs-banner" class="result-box" aria-live="polite" hidden></div>
+              </div>
             </div>
 
             <div class="obs-kpi-grid">
