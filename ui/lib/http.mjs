@@ -10,6 +10,35 @@ export function sendJson(res, status, data) {
   return true;
 }
 
+/**
+ * Report a failed request. Sends a JSON error when headers are not sent yet.
+ * A streaming route (SSE) that already sent headers cannot switch to JSON, so
+ * log to stderr and abort the response. Never throws, so a failure here cannot
+ * become an unhandled rejection that kills the server.
+ */
+export function sendError(res, err) {
+  const message = err instanceof Error ? err.message : String(err);
+  try {
+    if (!res.headersSent) {
+      const status =
+        typeof err?.status === "number" && err.status >= 400 ? err.status : 500;
+      return sendJson(res, status, {
+        error: message,
+        ...(err?.currentVersion ? { currentVersion: err.currentVersion } : {}),
+      });
+    }
+    console.error(
+      `[xtack ui] request failed after response headers were sent: ${err?.stack || message}`
+    );
+  } catch (sendErr) {
+    console.error(
+      `[xtack ui] could not send error response for "${message}": ${sendErr instanceof Error ? sendErr.message : String(sendErr)}`
+    );
+  }
+  if (!res.writableEnded) res.destroy?.();
+  return true;
+}
+
 export function sendText(res, status, contentType, body) {
   res.writeHead(status, {
     "Content-Type": contentType,

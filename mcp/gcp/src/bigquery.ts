@@ -461,10 +461,18 @@ export function createBigQueryClient(options: {
       );
     }
 
-    const bytes = Number(
-      res.statistics?.query?.totalBytesProcessed ?? res.statistics?.totalBytesProcessed ?? 0
-    );
-    const totalBytesProcessed = Number.isFinite(bytes) ? bytes : 0;
+    // Fail closed: without a numeric estimate the cost gate cannot be enforced.
+    const rawBytes =
+      res.statistics?.query?.totalBytesProcessed ?? res.statistics?.totalBytesProcessed;
+    if (
+      (typeof rawBytes !== "string" && typeof rawBytes !== "number") ||
+      !/^\d+$/.test(String(rawBytes).trim())
+    ) {
+      throw new Error(
+        "BigQuery dry run did not report a numeric totalBytesProcessed; refusing to run without a cost estimate."
+      );
+    }
+    const totalBytesProcessed = Number(rawBytes);
     const estimatedCostUsd = Number(
       ((totalBytesProcessed / TIB_BYTES) * ON_DEMAND_USD_PER_TIB).toFixed(6)
     );

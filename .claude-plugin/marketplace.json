@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "xtack",
-      "description": "Phabricator, Grafana, and GCP/BigQuery MCP servers, GitHub PR support, 8 non-redundant roles, swappable personas, and 9 /xtack-* workflow skills.",
+      "description": "Phabricator, Grafana, and GCP/BigQuery MCP servers, GitHub PR support, 8 non-redundant roles, swappable personas, and 10 /xtack-* workflow skills.",
       "source": "./",
       "category": "productivity"
     }

@@ -1,6 +1,7 @@
 // @ts-check
 import fs from "node:fs";
 import path from "node:path";
+import { writeFileAtomic } from "../lib/config.mjs";
 import { readJsonBody, sendJson } from "../lib/http.mjs";
 
 const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -284,6 +285,36 @@ export function createReviewsRoutes(ctx) {
     };
   }
 
+  function writeReviewFile(filePath, review) {
+    writeFileAtomic(filePath, JSON.stringify(review, null, 2) + "\n");
+  }
+
+  /**
+   * Re-read the review file right before the post route writes it, so a PUT that
+   * landed while the post awaited GitHub/Phabricator is not clobbered. `base` is
+   * the copy read when the post started: each `posted` field (overview, findings,
+   * commitId) applies only if the file still holds the `base` value; otherwise
+   * the newer edit wins. `owned` holds fields only the post route sets
+   * (postedInlineKeys are unioned). Returns null, and writes nothing, if the file
+   * was removed meanwhile.
+   */
+  function savePostResult(filePath, revisionId, base, posted, owned) {
+    if (!fs.existsSync(filePath)) return null;
+    const fresh = readReviewFile(filePath, revisionId);
+    const saved = { ...fresh, ...owned };
+    for (const [key, value] of Object.entries(posted)) {
+      const unchanged = JSON.stringify(fresh[key]) === JSON.stringify(base[key]);
+      if (unchanged) saved[key] = value;
+    }
+    if (owned.postedInlineKeys) {
+      saved.postedInlineKeys = Array.from(
+        new Set([...fresh.postedInlineKeys, ...owned.postedInlineKeys])
+      );
+    }
+    writeReviewFile(filePath, saved);
+    return saved;
+  }
+
   function listReviews() {
     const seen = new Set();
     const out = [];
@@ -349,8 +380,8 @@ export function createReviewsRoutes(ctx) {
         fs.rmSync(filePath, { force: true });
         return sendJson(res, 200, { deleted: true, revisionId });
       }
-      const existing = readReviewFile(filePath, revisionId);
       if (method === "GET") {
+        const existing = readReviewFile(filePath, revisionId);
         if (reqUrl.searchParams.get("refresh") !== "1") {
           return sendJson(res, 200, existing);
         }
@@ -359,6 +390,13 @@ export function createReviewsRoutes(ctx) {
       }
 
       const body = await readJsonBody(req);
+      // Read after the body arrives so a post that finished meanwhile is kept.
+      if (!fs.existsSync(filePath)) {
+        throw Object.assign(new Error(`Review ${revisionId} not found.`), {
+          status: 404,
+        });
+      }
+      const existing = readReviewFile(filePath, revisionId);
       const updated = {
         ...existing,
         overview:
@@ -367,7 +405,7 @@ export function createReviewsRoutes(ctx) {
           ? body.findings.map(normalizeFinding)
           : existing.findings,
       };
-      fs.writeFileSync(filePath, JSON.stringify(updated, null, 2) + "\n");
+      writeReviewFile(filePath, updated);
       return sendJson(res, 200, updated);
     }
 
@@ -529,8 +567,13 @@ export function createReviewsRoutes(ctx) {
           published: false,
           ghReviewId: ghRes?.id ?? null,
         };
-        const saved = { ...existing, commitId, overview, findings, lastPosted };
-        fs.writeFileSync(filePath, JSON.stringify(saved, null, 2) + "\n");
+        const saved = savePostResult(
+          filePath,
+          revisionId,
+          existing,
+          { commitId, overview, findings },
+          { lastPosted }
+        );
 
         return sendJson(res, 200, {
           ok: true,
@@ -618,10 +661,12 @@ export function createReviewsRoutes(ctx) {
         let published = false;
         if (mode === "publish") {
           if (inlineFailed.length > 0) {
-            fs.writeFileSync(
+            savePostResult(
               filePath,
-              JSON.stringify({ ...existing, overview, findings, postedInlineKeys }, null, 2) +
-                "\n"
+              revisionId,
+              existing,
+              { overview, findings },
+              { postedInlineKeys }
             );
             return sendJson(res, 200, {
               ok: false,
@@ -664,8 +709,13 @@ export function createReviewsRoutes(ctx) {
           inlineCount: inlinePosted.length,
           published,
         };
-        const saved = { ...existing, overview, findings, lastPosted, postedInlineKeys };
-        fs.writeFileSync(filePath, JSON.stringify(saved, null, 2) + "\n");
+        const saved = savePostResult(
+          filePath,
+          revisionId,
+          existing,
+          { overview, findings },
+          { lastPosted, postedInlineKeys }
+        );
 
         return sendJson(res, 200, {
           ok: inlineFailed.length === 0,

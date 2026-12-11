@@ -1,8 +1,8 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, escapeHtml, setResultBox } from "./util.js";
+import { $, confirmDiscardChanges, escapeHtml, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
-import { createNewChatSession, sendChatTurn } from "./chat.js";
+import { createNewChatSession } from "./chat.js";
 
 export function levelBadgeClass(level) {
   if (level === "high") return "badge-err";
@@ -44,7 +44,10 @@ export function renderReviewsList() {
     )}</div><div class="list-row-sub">${escapeHtml(
       subLabel
     )}</div></div><span class="badge badge-neutral mono">H:${counts.high} M:${counts.medium} L:${counts.low}</span>`;
-    btn.addEventListener("click", () => selectReview(item.revisionId));
+    btn.addEventListener("click", () => {
+      if (!confirmDiscardChanges(state.dirtyReview, "review edits")) return;
+      selectReview(item.revisionId);
+    });
     list.appendChild(btn);
   }
 }
@@ -225,19 +228,23 @@ export function renderFindings() {
     });
     row.querySelector(`#${CSS.escape(fileId)}`).addEventListener("input", (e) => {
       f.filePath = /** @type {HTMLInputElement} */ (e.target).value.trim() || null;
+      state.dirtyReview = true;
       syncLocationBadges();
     });
     row.querySelector(`#${CSS.escape(lineId)}`).addEventListener("input", (e) => {
       const n = Number(/** @type {HTMLInputElement} */ (e.target).value);
       f.lineNumber = Number.isInteger(n) && n > 0 ? n : null;
+      state.dirtyReview = true;
       syncLocationBadges();
     });
     row.querySelector(`#${CSS.escape(sideId)}`).addEventListener("change", (e) => {
       f.isNewFile = /** @type {HTMLInputElement} */ (e.target).value !== "old";
       f.side = f.isNewFile ? "RIGHT" : "LEFT";
+      state.dirtyReview = true;
     });
     row.querySelector(`#${CSS.escape(bodyId)}`).addEventListener("input", (e) => {
       f.content = /** @type {HTMLInputElement} */ (e.target).value;
+      state.dirtyReview = true;
       snippetEl.textContent = findingSnippetText(f.content);
     });
 
@@ -274,8 +281,12 @@ export function renderReviewDetail() {
       ? `Diff ${rev.diffId}`
       : "Diff unknown";
   const link = $("review-uri-link");
-  if (rev.uri) {
-    link.href = rev.uri;
+  const safeUri =
+    typeof rev.uri === "string" && /^https?:\/\//i.test(rev.uri.trim())
+      ? rev.uri.trim()
+      : "";
+  if (safeUri) {
+    link.href = safeUri;
     link.textContent = isGithub ? "Open in GitHub" : "Open in Phabricator";
     link.hidden = false;
   } else {
@@ -340,6 +351,7 @@ export async function selectReview(revisionId, opts = {}) {
     `/api/reviews/${encodeURIComponent(revisionId)}?refresh=1`
   );
   state.currentReview = data;
+  state.dirtyReview = false;
   renderReviewsList();
   renderReviewDetail();
 }
@@ -353,6 +365,7 @@ export async function deleteCurrentReview() {
       method: "DELETE",
     });
     state.currentReview = null;
+    state.dirtyReview = false;
     await loadReviews();
     setResultBox(banner, "ok", `Deleted local review file for ${revId}.`);
   } catch (err) {
@@ -376,6 +389,7 @@ export async function saveCurrentReview() {
       }
     );
     state.currentReview = updated;
+    state.dirtyReview = false;
     await loadReviews();
     renderReviewDetail();
     setResultBox(box, "ok", `Saved edits for ${updated.revisionId}.`);
@@ -445,6 +459,7 @@ export async function postReview(mode) {
     if (!res.ok) {
       if (res.review) {
         state.currentReview = res.review;
+        state.dirtyReview = false;
         await loadReviews();
       }
       const failedDesc = (res.inlineFailed || [])
@@ -460,6 +475,7 @@ export async function postReview(mode) {
 
     if (res.deleted) {
       state.currentReview = null;
+      state.dirtyReview = false;
       await loadReviews();
       setResultBox(
         banner,
@@ -471,6 +487,7 @@ export async function postReview(mode) {
 
     if (res.review) {
       state.currentReview = res.review;
+      state.dirtyReview = false;
       await loadReviews();
     }
 
@@ -516,7 +533,8 @@ export async function postReview(mode) {
  * Convenience action, not a security boundary: best-effort since authorship of the
  * reviewed PR/Differential isn't reliably checkable from here, so the button is
  * always shown. Seeds a new chat session with /xtack-god-mode address-review and
- * this review's findings, then switches to the Chat tab and sends it.
+ * this review's findings, then switches to the Chat tab. It never sends: finding
+ * text can carry PR-author content, so the user reads the prompt and presses Send.
  */
 export async function addressReviewComments() {
   const rev = state.currentReview;
@@ -532,7 +550,13 @@ export async function addressReviewComments() {
   const prompt = `/xtack-god-mode address-review ${identifier}\n\nReview findings summary:\n${summary}`;
 
   await createNewChatSession();
-  $("chat-prompt").value = prompt;
+  const promptEl = $("chat-prompt");
+  promptEl.value = prompt;
   state.activateTab?.("tab-chat");
-  await sendChatTurn();
+  promptEl.focus();
+  setResultBox(
+    $("chat-turn-result"),
+    "info",
+    "Review findings were added to the message box. They can include PR author text: read the prompt, then press Send."
+  );
 }

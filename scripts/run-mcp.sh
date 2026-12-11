@@ -32,7 +32,7 @@ ENTRY="${PKG_DIR}/dist/src/index.js"
 if [[ ! -f "$ENTRY" ]] || find "${PKG_DIR}/src" -newer "$ENTRY" -print -quit | grep -q .; then
   # Redirect build output to stderr so stdout remains clean for MCP JSON-RPC.
   if [[ ! -d "${PKG_DIR}/node_modules" ]]; then
-    npm --prefix "$PKG_DIR" install --no-audit --no-fund >&2
+    npm --prefix "$PKG_DIR" ci --no-audit --no-fund >&2
   fi
   npm --prefix "$PKG_DIR" run build >&2
 fi

@@ -74,7 +74,9 @@ function unquoteLokiLiteral(raw: string): string | null {
   return q === '"' ? inner.replace(/\\(.)/g, "$1") : inner;
 }
 
-function extractFirstSelector(query: string): string | null {
+/** Returns every stream selector body, or null on an unterminated quote or selector. */
+function extractSelectors(query: string): string[] | null {
+  const selectors: string[] = [];
   let i = 0;
   while (i < query.length) {
     const ch = query[i];
@@ -86,6 +88,7 @@ function extractFirstSelector(query: string): string | null {
     }
     if (ch === "{") {
       let j = i + 1;
+      let closed = false;
       while (j < query.length) {
         const inner = query[j];
         if (inner === '"' || inner === "`") {
@@ -95,15 +98,19 @@ function extractFirstSelector(query: string): string | null {
           continue;
         }
         if (inner === "}") {
-          return query.slice(i + 1, j);
+          selectors.push(query.slice(i + 1, j));
+          closed = true;
+          break;
         }
         j += 1;
       }
-      return null;
+      if (!closed) return null;
+      i = j + 1;
+      continue;
     }
     i += 1;
   }
-  return null;
+  return selectors;
 }
 
 function splitSelectorMatchers(selectorBody: string): string[] {
@@ -134,27 +141,30 @@ export function validateLokiQuery(rawQuery: string): string {
   if (!query) {
     throw new Error("LogQL query cannot be empty");
   }
-  const selectorBody = extractFirstSelector(query);
-  if (selectorBody === null) {
+  const selectors = extractSelectors(query);
+  if (selectors === null || selectors.length === 0) {
     throw new Error(
       'LogQL query must include a stream selector, for example: {service="api", environment="prod"} |= "error".'
     );
   }
-  const matchers = splitSelectorMatchers(selectorBody);
-  const hasNarrowEquality = matchers.some((m) => {
-    const match = m.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*([\s\S]+)$/);
-    if (!match) return false;
-    const [, label, op, valRaw] = match;
-    if (op !== "=" || !LOKI_NARROW_LABELS.has(label)) return false;
-    const val = unquoteLokiLiteral(valRaw);
-    return val !== null && val.trim().length > 0;
-  });
-  if (!hasNarrowEquality) {
-    throw new Error(
-      `LogQL selector must include an exact "=" matcher on at least one narrowing label (${Array.from(
-        LOKI_NARROW_LABELS
-      ).join(", ")}), for example: {service="api", environment="prod"} |= "error".`
-    );
+  // Every selector is checked: one narrow selector must not cover a cluster-wide one (e.g. `a or b`).
+  for (const selectorBody of selectors) {
+    const matchers = splitSelectorMatchers(selectorBody);
+    const hasNarrowEquality = matchers.some((m) => {
+      const match = m.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*([\s\S]+)$/);
+      if (!match) return false;
+      const [, label, op, valRaw] = match;
+      if (op !== "=" || !LOKI_NARROW_LABELS.has(label)) return false;
+      const val = unquoteLokiLiteral(valRaw);
+      return val !== null && val.trim().length > 0;
+    });
+    if (!hasNarrowEquality) {
+      throw new Error(
+        `LogQL selector {${selectorBody.trim()}} must include an exact "=" matcher on at least one narrowing label (${Array.from(
+          LOKI_NARROW_LABELS
+        ).join(", ")}), for example: {service="api", environment="prod"} |= "error".`
+      );
+    }
   }
 
   let i = 0;
@@ -321,12 +331,29 @@ export function createMtlsAgentProvider(
 }
 
 const REQUEST_TIMEOUT_MS = 30_000;
+export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 
 export function defaultHttpsRequest(
   url: string,
-  options: { headers: Record<string, string>; agent?: https.Agent; timeoutMs?: number }
+  options: {
+    headers: Record<string, string>;
+    agent?: https.Agent;
+    timeoutMs?: number;
+    maxBytes?: number;
+  }
 ): Promise<{ status: number; body: string }> {
   return new Promise((resolve, reject) => {
+    const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+    const maxBytes = options.maxBytes ?? MAX_RESPONSE_BYTES;
+    // Overall deadline for the whole exchange, including slow-drip body reads.
+    const timer = setTimeout(() => {
+      fail(new Error(`Grafana request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    function fail(err: Error) {
+      clearTimeout(timer);
+      reject(err);
+      req.destroy(err);
+    }
     const req = https.request(
       url,
       {
@@ -336,8 +363,18 @@ export function defaultHttpsRequest(
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        let received = 0;
+        res.on("data", (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > maxBytes) {
+            fail(new Error(`Grafana response exceeded ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", fail);
         res.on("end", () => {
+          clearTimeout(timer);
           resolve({
             status: res.statusCode ?? 0,
             body: Buffer.concat(chunks).toString("utf8"),
@@ -345,11 +382,7 @@ export function defaultHttpsRequest(
         });
       }
     );
-    const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Grafana request timed out after ${timeoutMs}ms`));
-    });
-    req.on("error", reject);
+    req.on("error", fail);
     req.end();
   });
 }

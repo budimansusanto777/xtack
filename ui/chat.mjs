@@ -8,6 +8,7 @@ import { pipeline } from "node:stream/promises";
 import { createMemoryStore } from "./memory.mjs";
 import {
   AGY_MODES,
+  AGY_READ_ONLY_COMMAND_ALLOW_RULES,
   CHAT_ROLES,
   CLAUDE_MODEL_ALIASES,
   MAX_ATTACHMENT_BYTES,
@@ -34,6 +35,7 @@ import {
 
 // Re-exported for tests and callers that import from chat.mjs.
 export {
+  AGY_READ_ONLY_COMMAND_ALLOW_RULES,
   CHAT_ROLES,
   CLAUDE_MODEL_ALIASES,
   MAX_ATTACHMENT_BYTES,
@@ -838,12 +840,15 @@ export function createChatController(options) {
     const reviewsWriteDir = path.join(repoDir, "reviews.local");
     fs.mkdirSync(reviewsWriteDir, { recursive: true });
 
-    // When a hybrid session switches engines mid-conversation, pass recent turns from the other engine.
+    // Pass prior turns whenever the CLI starts a fresh session mid-chat
+    // (hybrid engine switch, workspace change, preset switch, or lost convId).
     const switchedEngine =
       isHybrid && Boolean(lastAssistant?.engine && lastAssistant.engine !== effectiveEngine);
     let handoffBlock = "";
-    if (switchedEngine) {
-      handoffBlock = buildHybridHandoff(priorTurns);
+    if ((switchedEngine || resetContext) && priorTurns.length > 0) {
+      handoffBlock = buildHybridHandoff(priorTurns, {
+        reason: switchedEngine ? "engine-switch" : "session-reset",
+      });
     }
 
     let contextBlock = "";
@@ -901,17 +906,9 @@ export function createChatController(options) {
     const agyPluginReadRules = Array.from(agyPluginReadDirs).map(
       (dir) => `read_file(${dir})`
     );
-    const agyReadOnlyGitRegex =
-      "regex:git(\\s+-C\\s+\\S+)?\\s+(status|log|diff|show|branch|rev-parse|ls-files)(\\s.*)?";
-    const agyReadOnlyGhRegex =
-      "regex:gh\\s+(pr\\s+(view|diff|list|checks|status)|issue\\s+(view|list)|repo\\s+view|search\\s+(prs|issues)|auth\\s+status)(\\s.*)?";
-    const agyReadOnlyArcRegex =
-      "regex:(?:cd\\s+\\S+\\s+&&\\s+)?arc\\s+(?:list|which|branch|version)(?:\\s.*)?";
     // AGY CLI 1.2.2+ rejects `unsandboxed(...)` allow rules; use `command(...)` rules only.
     const agyReadOnlyCommandAllowRules = [
-      `command(${agyReadOnlyGitRegex})`,
-      `command(${agyReadOnlyGhRegex})`,
-      `command(${agyReadOnlyArcRegex})`,
+      ...AGY_READ_ONLY_COMMAND_ALLOW_RULES,
       "command(ls)",
       "command(find)",
       "command(rg)",

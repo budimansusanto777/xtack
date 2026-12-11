@@ -28,7 +28,7 @@ export const getDiffShape = {
   include_raw_diff: z
     .boolean()
     .default(true)
-    .describe("Whether to also fetch the raw unified diff"),
+    .describe("Whether to also fetch the raw unified diff (capped at 200000 characters; use summary_only or files for large diffs)"),
   summary_only: z
     .boolean()
     .default(false)
@@ -67,5 +67,5 @@ export const createTaskShape = {
   confirm_token: z
     .string()
     .optional()
-    .describe("Token from the phase-1 preview; pass only after explicit user approval of that exact preview"),
+    .describe("Single-use token from the phase-1 preview; pass only after explicit user approval of that exact preview"),
 };

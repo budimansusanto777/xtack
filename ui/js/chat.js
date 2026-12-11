@@ -214,6 +214,8 @@ export function renderChatSessionsList() {
 }
 
 export async function selectChatSession(id) {
+  // Re-rendering the session that is streaming would remove its live turn cards.
+  if (state.chatAbort && state.currentSession?.id === id) return;
   if (state.currentSession?.id !== id) {
     clearPendingAttachments();
   }
@@ -224,6 +226,7 @@ export async function selectChatSession(id) {
   }
   $("chat-banner").hidden = true;
   $("chat-rename-bar").hidden = true;
+  if ($("chat-delete-confirm")) $("chat-delete-confirm").hidden = true;
   if ($("chat-info-popover")) $("chat-info-popover").hidden = true;
   if ($("chat-more-menu")) $("chat-more-menu").hidden = true;
   const sess = await apiJson(`/api/chat/sessions/${encodeURIComponent(id)}`);
@@ -984,7 +987,8 @@ export async function consumeChatSse(
       }
       if (payload.text) {
         liveText = payload.text;
-        $("live-body").innerHTML = renderSafeMarkdown(liveText);
+        const liveBody = $("live-body");
+        if (liveBody) liveBody.innerHTML = renderSafeMarkdown(liveText);
         scrollChatToBottom(true, container);
       }
     } else if (evName === "turn_start") {
@@ -1007,7 +1011,8 @@ export async function consumeChatSse(
     } else if (evName === "delta" && payload.text) {
       const shouldScroll = isNearChatBottom(container);
       liveText += payload.text;
-      $("live-body").innerHTML = renderSafeMarkdown(liveText);
+      const liveBody = $("live-body");
+      if (liveBody) liveBody.innerHTML = renderSafeMarkdown(liveText);
       if (shouldScroll) scrollChatToBottom(true, container);
     } else if (evName === "tool") {
       const shouldScroll = isNearChatBottom(container);
@@ -1017,7 +1022,11 @@ export async function consumeChatSse(
     } else if (evName === "error") {
       setResultBox(resultBox, "err", payload.error || "CLI turn error.");
     } else if (evName === "done" && payload.session) {
-      state.currentSession = payload.session;
+      // Only this stream's own session, while it is still the one open in the Chat
+      // tab, may replace currentSession (post-deploy runs stream other sessions).
+      const isOpenSession =
+        payload.session.id === sessionId && state.currentSession?.id === sessionId;
+      if (isOpenSession) state.currentSession = payload.session;
       state.chatSessions = state.chatSessions.map((s) =>
         s.id === payload.session.id
           ? {
@@ -1032,8 +1041,10 @@ export async function consumeChatSse(
           : s
       );
       renderChatSessionsList();
-      renderChatHeader();
-      renderChatTurns();
+      if (isOpenSession) {
+        renderChatHeader();
+        renderChatTurns();
+      }
       if (typeof onDone === "function") onDone(payload.session);
       loadWorkspaceMemory().catch(() => {});
     }
@@ -1087,33 +1098,46 @@ export async function attachToLiveTurn(sess) {
 
 export async function sendChatTurn() {
   if (state.chatStreaming) return;
-  const rawPrompt = $("chat-prompt").value.trim();
+  const promptEl = $("chat-prompt");
+  const rawPrompt = promptEl.value.trim();
   const pending = [...state.pendingAttachments];
   if (!rawPrompt && pending.length === 0) return;
   const prompt = rawPrompt || "Please inspect the attached file(s).";
-  if (!state.currentSession) {
-    await createNewChatSession();
-  }
-  const sess = state.currentSession;
-  const preset = activeChatPreset();
-  const mode = $("chat-mode-select").value;
-  const selectedDirs = getSelectedProjectDirs();
-  const selectedWorkspaceDir = selectedDirs[0] || sess.workspaceDir || "";
-  const selectedWorkspaceDirs =
-    selectedDirs.length > 0
-      ? selectedDirs
-      : selectedWorkspaceDir
-      ? [selectedWorkspaceDir]
-      : [];
   const resultBox = $("chat-turn-result");
   resultBox.hidden = true;
-
-  const abortCtrl = new AbortController();
-  state.chatAbort = abortCtrl;
   setChatBusy(true);
 
-  let uploadedAttachments = [];
+  // Take the draft out of the composer. It is put back if the turn fails before
+  // the server starts streaming, so a failed send never loses the prompt or files.
+  promptEl.value = "";
+  state.pendingAttachments = [];
+  renderPendingAttachments();
+
+  let sess = state.currentSession;
+  let streamStarted = false;
+  let reloadSession = false;
   try {
+    if (!sess) {
+      await createNewChatSession();
+      sess = state.currentSession;
+      if (!sess) throw new Error("Could not open a new chat session.");
+    }
+    const preset = activeChatPreset();
+    const mode = $("chat-mode-select").value;
+    const selectedDirs = getSelectedProjectDirs();
+    const selectedWorkspaceDir = selectedDirs[0] || sess.workspaceDir || "";
+    const selectedWorkspaceDirs =
+      selectedDirs.length > 0
+        ? selectedDirs
+        : selectedWorkspaceDir
+        ? [selectedWorkspaceDir]
+        : [];
+
+    // Set only after session creation: selecting a new session aborts state.chatAbort.
+    const abortCtrl = new AbortController();
+    state.chatAbort = abortCtrl;
+
+    const uploadedAttachments = [];
     for (const item of pending) {
       const uploadRes = await fetch(
         `/api/chat/sessions/${encodeURIComponent(sess.id)}/attachments?name=${encodeURIComponent(
@@ -1148,9 +1172,6 @@ export async function sendChatTurn() {
       modelLabel: preset?.models?.chief || "",
     });
 
-    $("chat-prompt").value = "";
-    clearPendingAttachments();
-
     const res = await fetch(
       `/api/chat/sessions/${encodeURIComponent(sess.id)}/turn`,
       {
@@ -1174,6 +1195,11 @@ export async function sendChatTurn() {
       throw new Error(errData.error || `HTTP ${res.status}`);
     }
 
+    streamStarted = true;
+    for (const item of pending) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+
     await consumeChatSse(res, {
       sessionId: sess.id,
       container,
@@ -1182,15 +1208,26 @@ export async function sendChatTurn() {
       initialModel: preset?.models?.chief || "",
     });
   } catch (err) {
-    if (err.name === "AbortError") {
-      setResultBox(resultBox, "info", "Turn stopped.");
-    } else {
-      setResultBox(resultBox, "err", err.message);
-      await selectChatSession(sess.id).catch(() => {});
+    const aborted = err.name === "AbortError";
+    if (!streamStarted) {
+      if (!promptEl.value.trim()) promptEl.value = rawPrompt;
+      state.pendingAttachments = [...pending, ...state.pendingAttachments];
+      renderPendingAttachments();
     }
+    // Without a session the composer panel is hidden, so report on the banner.
+    setResultBox(
+      sess ? resultBox : $("chat-banner"),
+      aborted ? "info" : "err",
+      aborted ? "Turn stopped." : err.message
+    );
+    // Reload to drop the live turn cards, except when the user stopped a running stream.
+    reloadSession = Boolean(sess) && (!aborted || !streamStarted);
   } finally {
     state.chatAbort = null;
     setChatBusy(false);
+  }
+  if (reloadSession) {
+    await selectChatSession(sess.id).catch(() => {});
   }
 }
 

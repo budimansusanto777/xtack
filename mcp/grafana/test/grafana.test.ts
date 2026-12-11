@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,6 +11,7 @@ import {
   buildExploreUrl,
   createGrafanaClient,
   createMtlsAgentProvider,
+  defaultHttpsRequest,
   GrafanaRequestFn,
   resolveGrafanaConfig,
   validateLokiQuery,
@@ -648,4 +652,89 @@ test("queryLoki rejects >24h spans, inverted ranges, and caps concurrent in-flig
   );
   holdForever?.();
   await holder;
+});
+
+test("validateLokiQuery checks every stream selector, not just the first", () => {
+  const multi =
+    'sum(count_over_time({service="api"}[1h])) / sum(count_over_time({service="api"} |= "error" [1h]))';
+  assert.equal(validateLokiQuery(multi), multi);
+  // Braces inside quoted and backtick strings are not selectors.
+  const templated = '{app="web"} | line_format "{{.msg}}" |~ `{x}`';
+  assert.equal(validateLokiQuery(templated), templated);
+
+  for (const bad of [
+    'count_over_time({service="api"}[1h]) or count_over_time({env=~".+"}[1h])',
+    'count_over_time({service="api"}[1h]) and count_over_time({kubernetes_cluster="c1"}[1h])',
+    'sum(rate({service="api"}[5m])) + sum(rate({service=""}[5m]))',
+    '{service="api"} or {',
+  ]) {
+    assert.throws(() => validateLokiQuery(bad), Error, bad);
+  }
+});
+
+async function withLocalHttpsServer(
+  handler: (req: IncomingMessage, res: ServerResponse) => void,
+  fn: (baseUrl: string, agent: https.Agent) => Promise<void>
+) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtack-grafana-https-"));
+  const certPath = path.join(tmpDir, "server.pem");
+  const keyPath = path.join(tmpDir, "server.key");
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-keyout", keyPath, "-out", certPath,
+      "-days", "1", "-nodes", "-subj", "/CN=localhost"],
+    { stdio: "ignore" }
+  );
+  const server = https.createServer(
+    { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) },
+    handler
+  );
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  // Test-only agent for the self-signed local certificate.
+  const agent = new https.Agent({ rejectUnauthorized: false });
+  try {
+    await fn(`https://127.0.0.1:${port}`, agent);
+  } finally {
+    agent.destroy();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+test("defaultHttpsRequest aborts responses over the byte cap and enforces a total deadline", async () => {
+  await withLocalHttpsServer(
+    (req, res) => {
+      res.writeHead(200);
+      if (req.url === "/drip") {
+        // Slow drip: one byte every 20ms for ~1s keeps the socket from ever going idle.
+        let sent = 0;
+        const interval = setInterval(() => {
+          if (sent++ >= 50) {
+            clearInterval(interval);
+            res.end();
+            return;
+          }
+          res.write("x");
+        }, 20);
+        res.on("close", () => clearInterval(interval));
+        return;
+      }
+      res.end("y".repeat(64 * 1024));
+    },
+    async (baseUrl, agent) => {
+      await assert.rejects(
+        () => defaultHttpsRequest(`${baseUrl}/big`, { headers: {}, agent, maxBytes: 1024 }),
+        /Grafana response exceeded 1024 bytes/
+      );
+
+      const startedAt = Date.now();
+      await assert.rejects(
+        () => defaultHttpsRequest(`${baseUrl}/drip`, { headers: {}, agent, timeoutMs: 200 }),
+        /Grafana request timed out after 200ms/
+      );
+      assert.ok(Date.now() - startedAt < 900, "deadline must fire before the drip finishes");
+    }
+  );
 });

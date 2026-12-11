@@ -1,11 +1,11 @@
 // @ts-check
-import fs from "node:fs";
 import path from "node:path";
 import {
   getGrafanaEnv,
   readMcpConfigFile,
   readSettingsJson,
   validateGrafanaPayload,
+  writeMcpConfigFile,
   writeSettingsJson,
 } from "../lib/config.mjs";
 import { readJsonBody, sendJson } from "../lib/http.mjs";
@@ -57,7 +57,13 @@ export function createConfigRoutes(ctx) {
       const validatedEnv = validateGrafanaPayload(mergedInput);
 
       const mcpConfigPath = path.join(installDir, "mcp_config.json");
-      const { data } = readMcpConfigFile(mcpConfigPath);
+      const { data, error: mcpConfigError } = readMcpConfigFile(mcpConfigPath);
+      if (mcpConfigError) {
+        // Never overwrite a file we could not parse: it may hold other MCP servers.
+        return sendJson(res, 409, {
+          error: `Cannot update ${mcpConfigPath}: it is not valid (${mcpConfigError}). Fix or remove the file, then save again.`,
+        });
+      }
       const servers = { ...(data.mcpServers || {}) };
       if (!servers["xtack-phabricator"]) {
         servers["xtack-phabricator"] = {
@@ -80,11 +86,7 @@ export function createConfigRoutes(ctx) {
         env: validatedEnv,
       };
 
-      fs.mkdirSync(installDir, { recursive: true });
-      fs.writeFileSync(
-        mcpConfigPath,
-        JSON.stringify({ ...data, mcpServers: servers }, null, 2) + "\n"
-      );
+      writeMcpConfigFile(mcpConfigPath, { ...data, mcpServers: servers });
 
       return sendJson(res, 200, await buildStatusPayload());
     }

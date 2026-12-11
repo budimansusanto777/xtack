@@ -62,20 +62,36 @@ export async function loadTickets() {
   }
 }
 
+// Bumped on every ticket click so a slow, older response cannot replace a newer one.
+let ticketLoadSeq = 0;
+
 export async function loadTicketFile(dir, name) {
+  const seq = ++ticketLoadSeq;
+  // Delete stays off until the preview matches state.selectedTicket again.
+  const deleteBtn = $("btn-delete-ticket");
+  if (deleteBtn) deleteBtn.disabled = true;
+  if ($("ticket-delete-confirm")) $("ticket-delete-confirm").hidden = true;
+  let data;
+  try {
+    data = await apiJson(
+      `/api/tickets/file?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(
+        name
+      )}`
+    );
+  } catch (err) {
+    // The previous preview and selection are still shown and still match.
+    if (seq === ticketLoadSeq && deleteBtn) deleteBtn.disabled = !state.selectedTicket;
+    throw err;
+  }
+  if (seq !== ticketLoadSeq) return;
   state.selectedTicket = name;
   state.selectedTicketDir = dir;
-  const data = await apiJson(
-    `/api/tickets/file?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(
-      name
-    )}`
-  );
   if ($("ticket-empty-panel")) $("ticket-empty-panel").hidden = true;
-  if ($("ticket-delete-confirm")) $("ticket-delete-confirm").hidden = true;
   $("ticket-preview-wrap").hidden = false;
   $("ticket-preview-title").textContent = data.name;
   $("ticket-preview-meta").textContent = `${dir} · ${data.mtimeIso}`;
   $("ticket-preview-body").innerHTML = renderSafeMarkdown(data.content);
+  if (deleteBtn) deleteBtn.disabled = false;
   await loadTickets();
 }
 
@@ -87,11 +103,14 @@ export async function deleteSelectedTicket() {
     `/api/tickets/file?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(name)}`,
     { method: "DELETE" }
   );
-  state.selectedTicket = null;
-  state.selectedTicketDir = "";
-  $("ticket-preview-wrap").hidden = true;
   if ($("ticket-delete-confirm")) $("ticket-delete-confirm").hidden = true;
-  if ($("ticket-empty-panel")) $("ticket-empty-panel").hidden = false;
+  // Another ticket may have been opened while the delete was in flight.
+  if (state.selectedTicket === name && state.selectedTicketDir === dir) {
+    state.selectedTicket = null;
+    state.selectedTicketDir = "";
+    $("ticket-preview-wrap").hidden = true;
+    if ($("ticket-empty-panel")) $("ticket-empty-panel").hidden = false;
+  }
   await loadTickets();
 }
 

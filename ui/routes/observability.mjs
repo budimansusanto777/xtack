@@ -36,6 +36,8 @@ export function createObservabilityRoutes(ctx) {
         schemaVersion: 1,
         sweepNumber: 0,
         lastSweepAt: null,
+        serviceSweepNumber: 0,
+        lastServiceSweepAt: null,
         rulesById: {},
         lastSignals: { kubeEvents: [], pubsub: [], sql: [], redis: [], serviceHealth: [], errors: [] },
       };
@@ -44,9 +46,9 @@ export function createObservabilityRoutes(ctx) {
       const parsed = JSON.parse(fs.readFileSync(watchStatePath, "utf8"));
       return parsed && typeof parsed === "object"
         ? parsed
-        : { schemaVersion: 1, sweepNumber: 0, lastSweepAt: null, rulesById: {} };
+        : { schemaVersion: 1, sweepNumber: 0, lastSweepAt: null, serviceSweepNumber: 0, lastServiceSweepAt: null, rulesById: {} };
     } catch {
-      return { schemaVersion: 1, sweepNumber: 0, lastSweepAt: null, rulesById: {} };
+      return { schemaVersion: 1, sweepNumber: 0, lastSweepAt: null, serviceSweepNumber: 0, lastServiceSweepAt: null, rulesById: {} };
     }
   }
 
@@ -65,6 +67,8 @@ export function createObservabilityRoutes(ctx) {
 
   /** @type {Promise<any> | null} */
   let inFlightSweep = null;
+  /** @type {Promise<any> | null} */
+  let inFlightServiceSweep = null;
 
   function buildSnapshotPayload(watchState, overrides = {}) {
     const { scope, watchlist } = getScopeAndWatchlist();
@@ -79,6 +83,8 @@ export function createObservabilityRoutes(ctx) {
     return {
       sweepNumber: Number(watchState.sweepNumber || 0),
       lastSweepAt: watchState.lastSweepAt || null,
+      serviceSweepNumber: Number(watchState.serviceSweepNumber || 0),
+      lastServiceSweepAt: watchState.lastServiceSweepAt || null,
       scope,
       watchlist,
       rules,
@@ -89,11 +95,20 @@ export function createObservabilityRoutes(ctx) {
       serviceHealth: Array.isArray(sig.serviceHealth) ? sig.serviceHealth : [],
       errors: Array.isArray(sig.errors) ? sig.errors : [],
       inFlight: Boolean(inFlightSweep),
+      inFlightServices: Boolean(inFlightServiceSweep),
       ...overrides,
     };
   }
 
-  async function runSweepOnce(bodyOverride) {
+  /**
+   * Run either the lightweight Core Sweep (`kubeEvents`, `alerts`, `redis`, `pubsub`, `sql`)
+   * or the explicit Service Health Sweep (`services`) independently.
+   * @param {"core" | "services"} track
+   * @param {any} bodyOverride
+   */
+  async function runSweepOnce(track, bodyOverride) {
+    const isCore = track === "core";
+    const isServices = track === "services";
     const { scope, watchlist } = getScopeAndWatchlist();
     const effectiveScope =
       bodyOverride &&
@@ -105,7 +120,9 @@ export function createObservabilityRoutes(ctx) {
         bodyOverride.org !== undefined)
         ? normalizeScope({ ...scope, ...bodyOverride }, scope.org)
         : scope;
-    const serviceTargets = resolveServiceHealthTargets(effectiveScope, watchlist);
+    const serviceTargets = isServices
+      ? resolveServiceHealthTargets(effectiveScope, watchlist)
+      : [];
 
     const errors = [];
     let grafanaResult = { kubeEvents: [], redis: [], grafanaAlerts: [], errors: [] };
@@ -114,43 +131,46 @@ export function createObservabilityRoutes(ctx) {
 
     const tasks = [];
 
-    tasks.push(
-      (async () => {
-        let gClient;
-        try {
-          const gEnv = getGrafanaEnv(installDir, env).env;
-          gClient = await clients.createGrafana(gEnv);
-          const org = effectiveScope.org || undefined;
-          const [graf, svc] = await Promise.all([
-            collectGrafanaSignals(gClient, {
-              org,
-              namespaces: effectiveScope.namespaces,
-            }),
-            serviceTargets.length > 0
-              ? collectServiceHealthSignals(gClient, {
-                  org,
-                  services: serviceTargets,
-                  namespaces: effectiveScope.namespaces,
-                  window: effectiveScope.serviceHealthWindow,
-                })
-              : Promise.resolve({ services: [], errors: [] }),
-          ]);
-          grafanaResult = graf;
-          svcHealthResult = svc;
-          errors.push(...grafanaResult.errors, ...svcHealthResult.errors);
-        } catch (err) {
-          if (effectiveScope.namespaces.length > 0 || serviceTargets.length > 0) {
-            errors.push(
-              `Grafana sweep skipped: ${err instanceof Error ? err.message : String(err)}`
-            );
+    if (isCore || serviceTargets.length > 0) {
+      tasks.push(
+        (async () => {
+          let gClient;
+          try {
+            const gEnv = getGrafanaEnv(installDir, env).env;
+            gClient = await clients.createGrafana(gEnv);
+            const org = effectiveScope.org || undefined;
+            if (isCore) {
+              grafanaResult = await collectGrafanaSignals(gClient, {
+                org,
+                namespaces: effectiveScope.namespaces,
+              });
+              errors.push(...grafanaResult.errors);
+            }
+            if (isServices && serviceTargets.length > 0) {
+              svcHealthResult = await collectServiceHealthSignals(gClient, {
+                org,
+                services: serviceTargets,
+                namespaces: effectiveScope.namespaces,
+                window: effectiveScope.serviceHealthWindow,
+              });
+              errors.push(...svcHealthResult.errors);
+            }
+          } catch (err) {
+            if ((isCore && effectiveScope.namespaces.length > 0) || (isServices && serviceTargets.length > 0)) {
+              errors.push(
+                `${isServices ? "Service Health" : "Grafana"} sweep skipped: ${
+                  err instanceof Error ? err.message : String(err)
+                }`
+              );
+            }
+          } finally {
+            gClient?.close?.();
           }
-        } finally {
-          gClient?.close?.();
-        }
-      })()
-    );
+        })()
+      );
+    }
 
-    if (effectiveScope.gcpProjects.length > 0) {
+    if (isCore && effectiveScope.gcpProjects.length > 0) {
       tasks.push(
         (async () => {
           try {
@@ -171,8 +191,11 @@ export function createObservabilityRoutes(ctx) {
     await Promise.all(tasks);
 
     const prevState = readWatchState();
+    const prevSig = prevState.lastSignals || {};
     const evaluated = evaluateSweep({
       prevState,
+      includeCore: isCore,
+      includeServiceHealth: isServices,
       signals: {
         kubeEvents: grafanaResult.kubeEvents,
         redis: grafanaResult.redis,
@@ -184,15 +207,32 @@ export function createObservabilityRoutes(ctx) {
       nowMs: nowFn(),
     });
 
+    // Keep errors per track so a core sweep does not erase Service Health errors and vice versa.
+    const coreErrors = isCore
+      ? errors
+      : Array.isArray(prevSig.coreErrors)
+      ? prevSig.coreErrors
+      : [];
+    const serviceErrors = isServices
+      ? errors
+      : Array.isArray(prevSig.serviceErrors)
+      ? prevSig.serviceErrors
+      : [];
     const nextWatchState = {
       ...evaluated.nextState,
       lastSignals: {
-        kubeEvents: evaluated.kubeEvents,
-        pubsub: evaluated.pubsub,
-        sql: evaluated.sql,
-        redis: evaluated.redis,
-        serviceHealth: evaluated.serviceHealth,
-        errors,
+        kubeEvents: isCore ? evaluated.kubeEvents : Array.isArray(prevSig.kubeEvents) ? prevSig.kubeEvents : [],
+        pubsub: isCore ? evaluated.pubsub : Array.isArray(prevSig.pubsub) ? prevSig.pubsub : [],
+        sql: isCore ? evaluated.sql : Array.isArray(prevSig.sql) ? prevSig.sql : [],
+        redis: isCore ? evaluated.redis : Array.isArray(prevSig.redis) ? prevSig.redis : [],
+        serviceHealth: isServices
+          ? evaluated.serviceHealth
+          : Array.isArray(prevSig.serviceHealth)
+          ? prevSig.serviceHealth
+          : [],
+        coreErrors,
+        serviceErrors,
+        errors: [...coreErrors, ...serviceErrors],
       },
     };
     writeWatchState(nextWatchState);
@@ -412,11 +452,22 @@ export function createObservabilityRoutes(ctx) {
     if (method === "POST" && pathname === "/api/observability/sweep") {
       const body = await readJsonBody(req);
       if (!inFlightSweep) {
-        inFlightSweep = runSweepOnce(body).finally(() => {
+        inFlightSweep = runSweepOnce("core", body).finally(() => {
           inFlightSweep = null;
         });
       }
       const snapshot = await inFlightSweep;
+      return sendJson(res, 200, snapshot);
+    }
+
+    if (method === "POST" && pathname === "/api/observability/sweep-services") {
+      const body = await readJsonBody(req);
+      if (!inFlightServiceSweep) {
+        inFlightServiceSweep = runSweepOnce("services", body).finally(() => {
+          inFlightServiceSweep = null;
+        });
+      }
+      const snapshot = await inFlightServiceSweep;
       return sendJson(res, 200, snapshot);
     }
 

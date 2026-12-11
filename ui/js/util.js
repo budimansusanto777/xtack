@@ -146,6 +146,16 @@ export function formatInline(text) {
     .replace(/\[([^\]]+)\]\((file:\/\/[^)\s]+)\)/g, "<code>$1</code>");
 }
 
+/**
+ * Ask before an action replaces an editor that holds unsaved edits.
+ * @param {boolean} dirty
+ * @param {string} what Short noun for the prompt, e.g. "persona edits".
+ * @returns {boolean} true when the caller may go ahead.
+ */
+export function confirmDiscardChanges(dirty, what) {
+  return !dirty || window.confirm(`You have unsaved ${what}. Discard them?`);
+}
+
 export function setResultBox(el, kind, message) {
   el.hidden = false;
   el.className = `result-box ${kind}`;

@@ -4,7 +4,8 @@ export const VALID_WATCH_KINDS = new Set(["k8s", "pubsub", "sql", "redis"]);
 export const VALID_IDENTIFIER_RE = /^[a-zA-Z0-9._-]+$/;
 export const DEFAULT_COOLDOWN_MS = 60 * 60 * 1000;
 export const DEFAULT_MAX_SIGNAL_AGE_MS = 2 * 24 * 60 * 60 * 1000;
-export const MAX_SERVICE_HEALTH_TARGETS = 25;
+export const MAX_SERVICE_HEALTH_TARGETS = 100;
+export const SERVICE_HEALTH_BATCH_SIZE = 25;
 export const VALID_SERVICE_WINDOWS = new Set(["5m", "15m", "1h"]);
 export const INFRA_SIDECAR_CONTAINERS = new Set([
   "pod",
@@ -18,6 +19,22 @@ export const INFRA_SIDECAR_CONTAINERS = new Set([
   "fluent-bit",
   "prometheus-to-sd",
 ]);
+
+/**
+ * Memory-trend (24h OOM projection) breach: already >= 60% of limit and the 6h
+ * predict_linear projection reaches the limit within 24h.
+ * @param {any} sh Service Health row
+ */
+export function isMemTrendBreached(sh) {
+  return (
+    typeof sh?.memPct === "number" &&
+    sh.memPct >= 60 &&
+    typeof sh.memProjected24hPct === "number" &&
+    sh.memProjected24hPct >= 100 &&
+    typeof sh.memHoursToLimit === "number" &&
+    sh.memHoursToLimit > 0
+  );
+}
 
 /**
  * Return true when an event timestamp is absent/unparseable or within `maxAgeMs` of `nowMs`.
@@ -82,6 +99,7 @@ export function normalizeScope(raw, fallbackOrg = "") {
       MAX_SERVICE_HEALTH_TARGETS
     ),
     serviceHealthWindow,
+    serviceHealthAutoSweep: src.serviceHealthAutoSweep === true,
     watchlistOnly: src.watchlistOnly === true,
     intervalSec,
     adaptiveOnFiring: src.adaptiveOnFiring === true,
@@ -471,10 +489,41 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
 }
 
 /**
+ * Execute async thunks with bounded concurrency while preserving result order.
+ * @template T
+ * @param {Array<() => Promise<T>>} tasks
+ * @param {number} limit
+ * @returns {Promise<Array<PromiseSettledResult<T>>>}
+ */
+async function runWithConcurrency(tasks, limit = 3) {
+  const cap = Math.max(1, Math.trunc(limit));
+  /** @type {Array<PromiseSettledResult<T>>} */
+  const results = new Array(tasks.length);
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < tasks.length) {
+      const idx = cursor;
+      cursor += 1;
+      try {
+        results[idx] = { status: "fulfilled", value: await tasks[idx]() };
+      } catch (reason) {
+        results[idx] = { status: "rejected", reason };
+      }
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(cap, tasks.length) }, () => worker())
+  );
+  return results;
+}
+
+/**
  * Fetch per-service Golden Signals (Restarts, RPS, 5xx, 4xx, CPU %, Memory %, Throttle %,
  * p95/p99 latency) strictly for explicitly selected services (never scanning whole clusters).
  * @param {any} grafanaClient
- * @param {{ org?: string, services?: string[], namespaces?: string[], window?: string }} opts
+ * @param {{ org?: string, services?: string[], namespaces?: string[], window?: string, concurrency?: number, batchSize?: number }} opts
  */
 export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
   const org = opts.org ? String(opts.org).trim() : undefined;
@@ -485,6 +534,14 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
   const namespaces = normalizeIdentifierList(opts.namespaces);
   const rawWin = String(opts.window || "5m").trim();
   const win = VALID_SERVICE_WINDOWS.has(rawWin) ? rawWin : "5m";
+  const concurrency =
+    Number.isFinite(Number(opts.concurrency)) && Number(opts.concurrency) > 0
+      ? Math.trunc(Number(opts.concurrency))
+      : 3;
+  const batchSize =
+    Number.isFinite(Number(opts.batchSize)) && Number(opts.batchSize) > 0
+      ? Math.trunc(Number(opts.batchSize))
+      : SERVICE_HEALTH_BATCH_SIZE;
   const errors = [];
   /** @type {any[]} */
   const rows = [];
@@ -493,63 +550,85 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
     return { services: rows, errors };
   }
 
-  const svcRe = escapePromRegex(services);
   const nsRe = escapePromRegex(namespaces);
   const nsClause = nsRe ? `, namespace=~"${nsRe}"` : "";
+  const envList = Array.from(
+    new Set(namespaces.map((ns) => inferEnvFromNamespace(ns)).filter(Boolean))
+  );
+  const envClause =
+    envList.length === 1
+      ? `, environment="${envList[0]}"`
+      : envList.length > 1
+      ? `, environment=~"${escapePromRegex(envList)}"`
+      : "";
   const wantedSet = new Set(services);
 
-  const jobs = [
-    {
-      key: "envoyRq",
-      query: `sum by (service, environment, envoy_response_code_class) (rate(envoy_cluster_upstream_rq_xx{service=~"${svcRe}"}[${win}]))`,
-    },
-    {
-      key: "envoyP95",
-      query: `histogram_quantile(0.95, sum by (service, environment, le) (rate(envoy_cluster_upstream_rq_time_bucket{service=~"${svcRe}"}[${win}])))`,
-    },
-    {
-      key: "envoyP99",
-      query: `histogram_quantile(0.99, sum by (service, environment, le) (rate(envoy_cluster_upstream_rq_time_bucket{service=~"${svcRe}"}[${win}])))`,
-    },
-    {
-      key: "restarts6h",
-      query: `sum by (namespace, container) (increase(kube_pod_container_status_restarts_total{container=~"${svcRe}"${nsClause}}[6h]))`,
-    },
-    {
-      key: "cpuUse",
-      query: `max by (namespace, container) (rate(container_cpu_usage_seconds_total{container=~"${svcRe}"${nsClause}}[${win}]))`,
-    },
-    {
-      key: "cpuLimit",
-      query: `max by (namespace, container) (kube_pod_container_resource_limits{container=~"${svcRe}", resource="cpu"${nsClause}})`,
-    },
-    {
-      key: "memUse",
-      query: `max by (namespace, container) (container_memory_working_set_bytes{container=~"${svcRe}"${nsClause}})`,
-    },
-    {
-      key: "memLimit",
-      query: `max by (namespace, container) (kube_pod_container_resource_limits{container=~"${svcRe}", resource="memory"${nsClause}})`,
-    },
-    {
-      key: "throttle",
-      query: `max by (namespace, container) (rate(container_cpu_cfs_throttled_periods_total{container=~"${svcRe}"${nsClause}}[${win}]) / clamp_min(rate(container_cpu_cfs_periods_total{container=~"${svcRe}"${nsClause}}[${win}]), 1) * 100)`,
-    },
-  ];
+  /** @type {Array<{ key: string, query: string }>} */
+  const jobs = [];
+  for (let i = 0; i < services.length; i += batchSize) {
+    const chunk = services.slice(i, i + batchSize);
+    const svcRe = escapePromRegex(chunk);
+    jobs.push(
+      {
+        key: "envoyRq",
+        query: `sum by (service, environment, envoy_response_code_class) (rate(envoy_cluster_upstream_rq_xx{service=~"${svcRe}"${envClause}}[${win}]))`,
+      },
+      {
+        key: "envoyP95",
+        query: `histogram_quantile(0.95, sum by (service, environment, le) (rate(envoy_cluster_upstream_rq_time_bucket{service=~"${svcRe}"${envClause}}[${win}])))`,
+      },
+      {
+        key: "envoyP99",
+        query: `histogram_quantile(0.99, sum by (service, environment, le) (rate(envoy_cluster_upstream_rq_time_bucket{service=~"${svcRe}"${envClause}}[${win}])))`,
+      },
+      {
+        key: "restarts6h",
+        query: `sum by (namespace, container) (increase(kube_pod_container_status_restarts_total{container=~"${svcRe}"${nsClause}}[6h]))`,
+      },
+      {
+        key: "cpuUse",
+        query: `max by (namespace, container) (rate(container_cpu_usage_seconds_total{container=~"${svcRe}"${nsClause}}[${win}]))`,
+      },
+      {
+        key: "cpuLimit",
+        query: `max by (namespace, container) (kube_pod_container_resource_limits{container=~"${svcRe}", resource="cpu"${nsClause}})`,
+      },
+      {
+        key: "memUse",
+        query: `max by (namespace, container) (container_memory_working_set_bytes{container=~"${svcRe}"${nsClause}})`,
+      },
+      {
+        key: "memLimit",
+        query: `max by (namespace, container) (kube_pod_container_resource_limits{container=~"${svcRe}", resource="memory"${nsClause}})`,
+      },
+      {
+        key: "memProj24h",
+        query: `max by (namespace, container) (predict_linear(container_memory_working_set_bytes{container=~"${svcRe}"${nsClause}}[6h], 86400))`,
+      },
+      {
+        key: "throttle",
+        query: `max by (namespace, container) (rate(container_cpu_cfs_throttled_periods_total{container=~"${svcRe}"${nsClause}}[${win}]) / clamp_min(rate(container_cpu_cfs_periods_total{container=~"${svcRe}"${nsClause}}[${win}]), 1) * 100)`,
+      }
+    );
+  }
 
-  const settled = await Promise.allSettled(
-    jobs.map((j) => grafanaClient.queryPrometheus({ org, query: j.query }))
+  const settled = await runWithConcurrency(
+    jobs.map((j) => () => grafanaClient.queryPrometheus({ org, query: j.query })),
+    concurrency
   );
 
-  /** @type {Record<string, any>} */
+  /** @type {Record<string, { data: { result: any[] } }>} */
   const resByKey = {};
   for (let i = 0; i < jobs.length; i += 1) {
     const r = settled[i];
+    const key = jobs[i].key;
     if (r.status === "fulfilled") {
-      resByKey[jobs[i].key] = r.value;
+      const vec = Array.isArray(r.value?.data?.result) ? r.value.data.result : [];
+      if (!resByKey[key]) resByKey[key] = { data: { result: [] } };
+      resByKey[key].data.result.push(...vec);
     } else {
       errors.push(
-        `Service Health (${jobs[i].key}): ${r.reason?.message || String(r.reason)}`
+        `Service Health (${key}): ${r.reason?.message || String(r.reason)}`
       );
     }
   }
@@ -577,6 +656,10 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
         memBytes: null,
         memLimitBytes: null,
         memPct: null,
+        memProjected24hBytes: null,
+        memProjected24hPct: null,
+        memGrowthMbPerHour: null,
+        memHoursToLimit: null,
         throttlePct: null,
         p95Ms: null,
         p99Ms: null,
@@ -609,6 +692,11 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
     const svc = metric.container || "";
     if (!wantedSet.has(svc) || value <= 0) continue;
     getRow(metric.namespace, svc).memLimitBytes = Math.round(value);
+  }
+  for (const { metric, value } of extractPromVector(resByKey.memProj24h)) {
+    const svc = metric.container || "";
+    if (!wantedSet.has(svc) || !Number.isFinite(value)) continue;
+    getRow(metric.namespace, svc).memProjected24hBytes = Math.max(0, Math.round(value));
   }
   for (const { metric, value } of extractPromVector(resByKey.throttle)) {
     const svc = metric.container || "";
@@ -683,6 +771,19 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
     }
     if (typeof row.memBytes === "number" && typeof row.memLimitBytes === "number" && row.memLimitBytes > 0) {
       row.memPct = Math.round((row.memBytes / row.memLimitBytes) * 1000) / 10;
+      if (typeof row.memProjected24hBytes === "number") {
+        row.memProjected24hPct =
+          Math.round((row.memProjected24hBytes / row.memLimitBytes) * 1000) / 10;
+        const growthBytesPerHour = (row.memProjected24hBytes - row.memBytes) / 24;
+        row.memGrowthMbPerHour =
+          Math.round((growthBytesPerHour / (1024 * 1024)) * 10) / 10;
+        if (growthBytesPerHour > 0 && row.memLimitBytes > row.memBytes) {
+          const hoursToLimit = (row.memLimitBytes - row.memBytes) / growthBytesPerHour;
+          if (hoursToLimit > 0 && hoursToLimit <= 48) {
+            row.memHoursToLimit = Math.round(hoursToLimit * 10) / 10;
+          }
+        }
+      }
     }
     rows.push(row);
   }
@@ -891,7 +992,7 @@ export function computeTrendDirection(history) {
 
 /**
  * Pure stateful rule evaluator comparing current deterministic sweep against prior state.
- * @param {{ prevState?: any, signals: any, nowMs: number, cooldownMs?: number, maxSignalAgeMs?: number }} params
+ * @param {{ prevState?: any, signals: any, nowMs: number, cooldownMs?: number, maxSignalAgeMs?: number, includeCore?: boolean, includeServiceHealth?: boolean }} params
  */
 export function evaluateSweep({
   prevState,
@@ -899,27 +1000,46 @@ export function evaluateSweep({
   nowMs,
   cooldownMs = DEFAULT_COOLDOWN_MS,
   maxSignalAgeMs = DEFAULT_MAX_SIGNAL_AGE_MS,
+  includeCore = true,
+  includeServiceHealth = true,
 }) {
   const prevRulesById =
     prevState?.rulesById && typeof prevState.rulesById === "object"
       ? prevState.rulesById
       : {};
-  const sweepNumber = Number(prevState?.sweepNumber || 0) + 1;
+  const sweepNumber = includeCore
+    ? Number(prevState?.sweepNumber || 0) + 1
+    : Number(prevState?.sweepNumber || 0);
+  const lastSweepAt = includeCore
+    ? new Date(nowMs).toISOString()
+    : prevState?.lastSweepAt || null;
+  const serviceSweepNumber = includeServiceHealth
+    ? Number(prevState?.serviceSweepNumber || 0) + 1
+    : Number(prevState?.serviceSweepNumber || 0);
+  const lastServiceSweepAt = includeServiceHealth
+    ? new Date(nowMs).toISOString()
+    : prevState?.lastServiceSweepAt || null;
 
-  const kubeEvents = (signals?.kubeEvents || [])
-    .filter(
-      (k) =>
-        k?.kind !== "OOMKilled" ||
-        isWithinSignalWindow(k?.eventTime, nowMs, maxSignalAgeMs)
-    )
-    .map((k) => ({ ...k }));
-  const pubsub = (signals?.pubsub || []).map((p) => ({ ...p }));
-  const sql = (signals?.sql || []).map((s) => ({ ...s }));
-  const redis = (signals?.redis || []).map((r) => ({ ...r }));
-  const grafanaAlerts = (signals?.grafanaAlerts || [])
-    .filter((a) => isWithinSignalWindow(a?.newStateDate, nowMs, maxSignalAgeMs))
-    .map((a) => ({ ...a }));
-  const serviceHealth = (signals?.serviceHealth || []).map((s) => ({ ...s }));
+  const kubeEvents = includeCore
+    ? (signals?.kubeEvents || [])
+        .filter(
+          (k) =>
+            k?.kind !== "OOMKilled" ||
+            isWithinSignalWindow(k?.eventTime, nowMs, maxSignalAgeMs)
+        )
+        .map((k) => ({ ...k }))
+    : [];
+  const pubsub = includeCore ? (signals?.pubsub || []).map((p) => ({ ...p })) : [];
+  const sql = includeCore ? (signals?.sql || []).map((s) => ({ ...s })) : [];
+  const redis = includeCore ? (signals?.redis || []).map((r) => ({ ...r })) : [];
+  const grafanaAlerts = includeCore
+    ? (signals?.grafanaAlerts || [])
+        .filter((a) => isWithinSignalWindow(a?.newStateDate, nowMs, maxSignalAgeMs))
+        .map((a) => ({ ...a }))
+    : [];
+  const serviceHealth = includeServiceHealth
+    ? (signals?.serviceHealth || []).map((s) => ({ ...s }))
+    : [];
 
   /** @type {any[]} */
   const candidates = [];
@@ -1077,6 +1197,13 @@ export function evaluateSweep({
         symptom: `${sh.service} (${ns}) memory at ${sh.memPct ?? "-"}% of limit`,
       },
       {
+        suffix: "mem-trend",
+        breached: isMemTrendBreached(sh),
+        value: typeof sh.memProjected24hPct === "number" ? sh.memProjected24hPct : 0,
+        ruleText: "Memory projected >= 100% of limit within 24h (6h predict_linear)",
+        symptom: `${sh.service} (${ns}) memory at ${sh.memPct ?? "-"}% (+${sh.memGrowthMbPerHour ?? "-"} MiB/h), projected ${sh.memProjected24hPct ?? "-"}% in 24h (~${sh.memHoursToLimit ?? "-"}h to 100%)`,
+      },
+      {
         suffix: "cpu",
         breached: typeof sh.cpuPct === "number" && sh.cpuPct >= 85,
         value: typeof sh.cpuPct === "number" ? sh.cpuPct : 0,
@@ -1107,8 +1234,11 @@ export function evaluateSweep({
       (sh.rps >= 0.5 && sh.err5xxPct >= 1) ||
       (sh.rps >= 0.5 && typeof sh.p95Ms === "number" && sh.p95Ms >= 1000);
     for (const chk of svcChecks) {
-      if (chk.breached && chk.suffix !== "latency") hasCritical = true;
-      else if (chk.breached && chk.suffix === "latency") hasWarn = true;
+      if (chk.breached && chk.suffix !== "latency" && chk.suffix !== "mem-trend") {
+        hasCritical = true;
+      } else if (chk.breached) {
+        hasWarn = true;
+      }
       candidates.push({
         id: `svc:${ns}:${sh.service}:${chk.suffix}`,
         kind: "service",
@@ -1240,10 +1370,20 @@ export function evaluateSweep({
     (a, b) => (Date.parse(b.eventTime || "") || 0) - (Date.parse(a.eventTime || "") || 0)
   );
 
-  // Carry over previously muted/investigating rules absent from the current partial sweep
-  // so mute/session links survive transient API errors.
+  // Carry over previously muted/investigating rules absent from the current partial sweep,
+  // and keep untouched track rules verbatim when running core-only or services-only sweeps.
+  const isServiceRule = (id, prev) =>
+    prev?.kind === "service" || String(id).startsWith("svc:");
   for (const [id, prev] of Object.entries(prevRulesById)) {
     if (nextRulesById[id]) continue;
+    if (
+      (isServiceRule(id, prev) && !includeServiceHealth) ||
+      (!isServiceRule(id, prev) && !includeCore)
+    ) {
+      nextRulesById[id] = prev;
+      rules.push(prev);
+      continue;
+    }
     const stillMuted = Boolean(prev?.mutedUntil && prev.mutedUntil > nowMs);
     if (stillMuted || prev?.lastSessionId) {
       nextRulesById[id] = {
@@ -1257,7 +1397,9 @@ export function evaluateSweep({
   const nextState = {
     schemaVersion: 1,
     sweepNumber,
-    lastSweepAt: new Date(nowMs).toISOString(),
+    lastSweepAt,
+    serviceSweepNumber,
+    lastServiceSweepAt,
     rulesById: nextRulesById,
   };
 

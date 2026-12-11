@@ -1,9 +1,14 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, setResultBox } from "./util.js";
+import { $, confirmDiscardChanges, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 
-export async function loadWorkspaceMemory() {
+/**
+ * Refresh workspace memory. Background refreshes keep unsaved editor text;
+ * only `force` (an explicit Reload or a compaction) replaces it.
+ * @param {{ force?: boolean }} [opts]
+ */
+export async function loadWorkspaceMemory({ force = false } = {}) {
   const dir =
     state.workspaceMemory?.workspaceDir ||
     state.projectsRoot ||
@@ -12,9 +17,14 @@ export async function loadWorkspaceMemory() {
   const data = await apiJson(
     `/api/memory?workspaceDir=${encodeURIComponent(dir)}`
   );
-  state.workspaceMemory = data;
-  state.dirtyMemory = false;
-  $("memory-editor").value = data.content || "";
+  if (force || !state.dirtyMemory) {
+    state.workspaceMemory = data;
+    state.dirtyMemory = false;
+    $("memory-editor").value = data.content || "";
+  } else {
+    // Keep the version the edits are based on so saving still detects conflicts.
+    state.workspaceMemory = { ...data, version: state.workspaceMemory?.version };
+  }
   $("memory-meta").textContent = `${data.workspaceDir} (${data.memoryPath})`;
   $("memory-entries-badge").textContent = `${data.entriesCount || 0} pending notes`;
   const preview = $("memory-entries-preview");
@@ -52,6 +62,8 @@ export async function saveWorkspaceMemory() {
 }
 
 export async function compactWorkspaceMemory() {
+  // Compaction rewrites MEMORY.md, so the editor has to reload afterwards.
+  if (!confirmDiscardChanges(state.dirtyMemory, "memory edits")) return;
   const box = $("memory-save-result");
   const dir =
     state.workspaceMemory?.workspaceDir ||
@@ -62,7 +74,7 @@ export async function compactWorkspaceMemory() {
       method: "POST",
       body: JSON.stringify({ workspaceDir: dir }),
     });
-    await loadWorkspaceMemory();
+    await loadWorkspaceMemory({ force: true });
     setResultBox(
       box,
       "ok",

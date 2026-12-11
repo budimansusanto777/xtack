@@ -29,7 +29,7 @@ Runtime rules in `rules/AGENTS.md` enforce plain English writing, comment hygien
 
 Each role in `agents/<role>.md` has a strict, non-overlapping scope. Communication style lives separately in `personas/<role>.md` (`Voice` = perspective/archetype, `Style` = delivery format, `Priority` = decision tiebreaker), and can be customized locally without modifying tracked files by adding `personas.local/<role>.md` (gitignored). Persona paths are relative to the xtack plugin root (`${CLAUDE_PLUGIN_ROOT}` in Claude Code; `$XTACK_INSTALL_DIR`, default `~/.gemini/config/plugins/xtack`, in Antigravity), not the workspace you are editing.
 
-In Claude Code, the read-only roles (`investigator`, `architect`, `challenger`, `reviewer`) declare `disallowedTools: Edit, Write, NotebookEdit` in their frontmatter so the boundary is enforced, not only described. `explorer` keeps write access because it writes `ticket-*.md`.
+In Claude Code, the non-editing roles (`investigator`, `architect`, `challenger`, `reviewer`, `verifier`) declare `disallowedTools: Edit, Write, NotebookEdit` in their frontmatter so the boundary is enforced, not only described. `explorer` keeps write access because it writes `ticket-*.md`.
 
 | Role | Scope | Access |
 | :--- | :--- | :--- |
@@ -89,7 +89,7 @@ The Phabricator URL must use `https://`. `http://` URLs and scheme-less `~/.arcr
 
 If Phabricator sits behind mTLS, `xtack-phabricator` loads `https.user-cert` and `https.user-key` from `~/.arcrc` (or `PHABRICATOR_CERT_PATH` / `PHABRICATOR_KEY_PATH` / `PHABRICATOR_CA_PATH`) and reloads rotated certs on disk automatically.
 
-Tools exposed: `phab_get_task`, `phab_search_tasks`, `phab_get_diff` (read-only), and `phab_create_task` (two-phase). The first call (no `confirm_token`) never writes: it returns `{preview, task, duplicateFound, duplicate, confirmToken, message}`. If an open task with the same title exists and `allow_duplicate` is false, `confirmToken` is `null`. A second call with the identical payload plus `confirm_token` creates the task via `maniphest.edit`. Tokens are held per MCP server process, so a restart invalidates them. Changing the payload requires a new preview and token.
+Tools exposed: `phab_get_task`, `phab_search_tasks`, `phab_get_diff` (read-only), and `phab_create_task` (two-phase). The first call (no `confirm_token`) never writes: it returns `{preview, task, duplicateFound, duplicate, confirmToken, message}`. If an open task with the same title exists and `allow_duplicate` is false, `confirmToken` is `null`. A second call with the identical payload plus `confirm_token` creates the task via `maniphest.edit`. Each token is single-use and held per MCP server process, so a restart invalidates it. Changing the payload, or retrying after a used token, requires a new preview and token. `phab_get_diff` caps `rawDiff` at 200,000 characters and reports `rawDiffTruncated` / `rawDiffOriginalLength` when it cuts.
 
 #### GitHub Integration (Optional, via `gh` CLI)
 

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -8,6 +10,9 @@ import {
   createConduitClient,
   createMtlsAgentProvider,
   filterRawDiffByFiles,
+  httpsPostForm,
+  MAX_RAW_DIFF_CHARS,
+  MAX_RESPONSE_BYTES,
   normalizeApiUrl,
   parsePhabId,
   resolveConduitConfig,
@@ -405,7 +410,7 @@ test("createTask is two-phase: preview without token never calls maniphest.edit"
     parentPhid: null,
     allowDuplicate: false,
   });
-  assert.match(preview.confirmToken ?? "", /^[0-9a-f]{64}$/);
+  assert.match(preview.confirmToken ?? "", /^[0-9a-f]{32}\.[0-9a-f]{64}$/);
   assert.deepEqual(calls.map((c) => c.method), ["maniphest.search"]);
 
   // Tampered payload with the old token: refused, no write.
@@ -616,4 +621,158 @@ test("getDiff supports summaryOnly and files filter without breaking full rawDif
   assert.deepEqual(filteredRes.matchedFiles, ["src/Worker.java"]);
   assert.match(filteredRes.rawDiff || "", /void stop/);
   assert.doesNotMatch(filteredRes.rawDiff || "", /package-lock/);
+});
+
+test("createTask confirm_token is single-use and each preview issues a fresh token", async () => {
+  const { calls, fakeFetch } = fakeConduit({
+    "maniphest.search": () => ({ data: [] }),
+    "maniphest.edit": () => ({ object: { id: 6001, phid: "PHID-TASK-6001" } }),
+  });
+  const client = createConduitClient(
+    { apiUrl: "https://phab.internal/api/", token: "cli-test" },
+    fakeFetch
+  );
+  const draft = {
+    title: "Rotate expiring cert",
+    description: "Body",
+    allowDuplicate: true,
+  };
+
+  const first = await client.createTask(draft);
+  const second = await client.createTask(draft);
+  assert.ok("preview" in first && first.confirmToken);
+  assert.ok("preview" in second && second.confirmToken);
+  assert.notEqual(first.confirmToken, second.confirmToken);
+
+  const created = await client.createTask({ ...draft, confirmToken: first.confirmToken });
+  assert.equal(created.created, true);
+
+  // Replaying a spent token is refused and never reaches maniphest.edit.
+  calls.length = 0;
+  await assert.rejects(
+    () => client.createTask({ ...draft, confirmToken: first.confirmToken! }),
+    /confirm_token was already used; nothing was created.*fresh preview/
+  );
+  assert.equal(calls.length, 0);
+
+  // Concurrent double use of one token creates at most one task.
+  const results = await Promise.allSettled([
+    client.createTask({ ...draft, confirmToken: second.confirmToken! }),
+    client.createTask({ ...draft, confirmToken: second.confirmToken! }),
+  ]);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(results.filter((r) => r.status === "rejected").length, 1);
+  assert.equal(calls.filter((c) => c.method === "maniphest.edit").length, 1);
+
+  // A fresh preview yields a new token that works once.
+  const third = await client.createTask(draft);
+  assert.ok("preview" in third && third.confirmToken);
+  const again = await client.createTask({ ...draft, confirmToken: third.confirmToken });
+  assert.equal(again.created, true);
+});
+
+test("getDiff caps rawDiff and reports the original length when truncated", async () => {
+  const hugeDiff = `diff --git a/big.txt b/big.txt\n${"+x\n".repeat(100_000)}`;
+  let served = hugeDiff;
+  const { fakeFetch } = fakeConduit({
+    "differential.revision.search": () => ({
+      data: [{ id: 5, phid: "PHID-DREV-5", fields: { diffPHID: "PHID-DIFF-5" } }],
+    }),
+    "transaction.search": () => ({ data: [], cursor: { after: null } }),
+    "differential.diff.search": () => ({ data: [{ id: 50, phid: "PHID-DIFF-5" }] }),
+    "differential.getrawdiff": () => served,
+  });
+  const client = createConduitClient(
+    { apiUrl: "https://phab.internal", token: "tok" },
+    fakeFetch
+  );
+
+  const capped = await client.getDiff("D5");
+  assert.ok(hugeDiff.length > MAX_RAW_DIFF_CHARS);
+  assert.equal(capped.rawDiff?.length, MAX_RAW_DIFF_CHARS);
+  assert.equal(capped.rawDiffTruncated, true);
+  assert.equal(capped.rawDiffOriginalLength, hugeDiff.length);
+
+  served = "diff --git a/foo.ts b/foo.ts";
+  const small = await client.getDiff("D5");
+  assert.equal(small.rawDiff, served);
+  assert.equal(small.rawDiffTruncated, undefined);
+});
+
+test("Conduit fetch responses larger than MAX_RESPONSE_BYTES are rejected", async () => {
+  const client = createConduitClient(
+    { apiUrl: "https://phab.internal", token: "tok" },
+    async () => new Response("x".repeat(MAX_RESPONSE_BYTES + 1), { status: 200 })
+  );
+  await assert.rejects(
+    () => client.call("user.whoami"),
+    new RegExp(`user\\.whoami request failed: response exceeded ${MAX_RESPONSE_BYTES} bytes`)
+  );
+});
+
+async function withLocalHttpsServer(
+  handler: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void,
+  fn: (baseUrl: string, agent: https.Agent) => Promise<void>
+) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "xtack-phab-https-"));
+  const certPath = path.join(tmpDir, "server.pem");
+  const keyPath = path.join(tmpDir, "server.key");
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-keyout", keyPath, "-out", certPath,
+      "-days", "1", "-nodes", "-subj", "/CN=localhost"],
+    { stdio: "ignore" }
+  );
+  const server = https.createServer(
+    { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) },
+    handler
+  );
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  // Test-only agent for the self-signed local certificate.
+  const agent = new https.Agent({ rejectUnauthorized: false });
+  try {
+    await fn(`https://127.0.0.1:${port}`, agent);
+  } finally {
+    agent.destroy();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+test("httpsPostForm aborts responses over the byte cap and enforces a total deadline", async () => {
+  await withLocalHttpsServer(
+    (req, res) => {
+      res.writeHead(200);
+      if (req.url === "/drip") {
+        // Slow drip: one byte every 20ms for ~1s keeps the socket from ever going idle.
+        let sent = 0;
+        const interval = setInterval(() => {
+          if (sent++ >= 50) {
+            clearInterval(interval);
+            res.end();
+            return;
+          }
+          res.write("x");
+        }, 20);
+        res.on("close", () => clearInterval(interval));
+        return;
+      }
+      res.end("y".repeat(64 * 1024));
+    },
+    async (baseUrl, agent) => {
+      await assert.rejects(
+        () => httpsPostForm(`${baseUrl}/big`, "a=1", agent, 5_000, 1024),
+        /response exceeded 1024 bytes/
+      );
+
+      const startedAt = Date.now();
+      await assert.rejects(
+        () => httpsPostForm(`${baseUrl}/drip`, "a=1", agent, 200),
+        /request timed out after 200ms/
+      );
+      assert.ok(Date.now() - startedAt < 900, "deadline must fire before the drip finishes");
+    }
+  );
 });

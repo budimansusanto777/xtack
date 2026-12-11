@@ -31,12 +31,15 @@ const OBS_TITLES = {
 const obsState = {
   sweepNumber: 0,
   lastSweepAt: /** @type {string | null} */ (null),
+  serviceSweepNumber: 0,
+  lastServiceSweepAt: /** @type {string | null} */ (null),
   scope: {
     org: "",
     namespaces: /** @type {string[]} */ ([]),
     gcpProjects: /** @type {string[]} */ ([]),
     serviceHealthServices: /** @type {string[]} */ ([]),
     serviceHealthWindow: "5m",
+    serviceHealthAutoSweep: false,
     watchlistOnly: false,
     intervalSec: 300,
     adaptiveOnFiring: false,
@@ -62,6 +65,9 @@ const obsState = {
   paused: false,
   sweeping: false,
   countdownSec: 300,
+  serviceSweeping: false,
+  serviceCountdownSec: 300,
+  activeTabId: "",
   kubeFilter: "ALL",
   kubeSearch: "",
   svcSearch: "",
@@ -80,8 +86,14 @@ const obsState = {
 function hasActiveScope() {
   return (
     obsState.scope.namespaces.length > 0 ||
-    obsState.scope.gcpProjects.length > 0 ||
-    (obsState.scope.serviceHealthServices?.length || 0) > 0
+    obsState.scope.gcpProjects.length > 0
+  );
+}
+
+function hasServiceTargets() {
+  return (
+    (obsState.scope.serviceHealthServices?.length || 0) > 0 ||
+    obsState.watchlist.some((w) => w.kind === "k8s")
   );
 }
 
@@ -193,13 +205,22 @@ function currentIntervalSec() {
   return baseSec;
 }
 
+function isServiceHealthTabActive() {
+  return obsState.activeTabId === "tab-obs-services";
+}
+
 function syncChromeVisibility(tabId) {
+  obsState.activeTabId = tabId || "";
   const chrome = $("obs-shared-chrome");
   if (!chrome) return;
   const visible = OBS_LIVE_TABS.has(tabId);
   chrome.hidden = !visible;
   if (visible && $("obs-page-title")) {
     $("obs-page-title").textContent = OBS_TITLES[tabId] || "Observability";
+  }
+  if (visible) {
+    renderScopeAndHeader();
+    renderKpisAndBadges();
   }
 }
 
@@ -211,25 +232,46 @@ function formatCountdown(sec) {
 }
 
 function renderScopeAndHeader() {
+  const svcTab = isServiceHealthTabActive();
   const counterEl = $("obs-sweep-counter");
-  if (counterEl) counterEl.textContent = `Sweep #${obsState.sweepNumber}`;
-
   const countdownEl = $("obs-sweep-countdown");
-  if (countdownEl) {
-    countdownEl.textContent = !hasActiveScope()
-      ? "No scope"
-      : obsState.paused
-      ? "Paused"
-      : obsState.sweeping
-      ? "Sweeping..."
-      : formatCountdown(obsState.countdownSec);
-  }
-
   const pauseBtn = $("btn-obs-pause");
-  if (pauseBtn) pauseBtn.textContent = obsState.paused ? "Resume" : "Pause";
-
   const sweepBtn = /** @type {HTMLButtonElement | null} */ ($("btn-obs-sweep-now"));
-  if (sweepBtn) sweepBtn.disabled = obsState.sweeping;
+
+  if (svcTab) {
+    const autoOn = obsState.scope.serviceHealthAutoSweep === true;
+    if (counterEl) counterEl.textContent = `Svc #${obsState.serviceSweepNumber}`;
+    if (countdownEl) {
+      countdownEl.textContent = !hasServiceTargets()
+        ? "No services"
+        : obsState.serviceSweeping
+        ? "Sweeping..."
+        : !autoOn
+        ? "Paused"
+        : formatCountdown(obsState.serviceCountdownSec);
+    }
+    if (pauseBtn) pauseBtn.textContent = autoOn ? "Pause Auto" : "Resume Auto";
+    if (sweepBtn) {
+      sweepBtn.textContent = "Sweep Services";
+      sweepBtn.disabled = obsState.serviceSweeping || !hasServiceTargets();
+    }
+  } else {
+    if (counterEl) counterEl.textContent = `Core #${obsState.sweepNumber}`;
+    if (countdownEl) {
+      countdownEl.textContent = !hasActiveScope()
+        ? "No scope"
+        : obsState.paused
+        ? "Paused"
+        : obsState.sweeping
+        ? "Sweeping..."
+        : formatCountdown(obsState.countdownSec);
+    }
+    if (pauseBtn) pauseBtn.textContent = obsState.paused ? "Resume" : "Pause";
+    if (sweepBtn) {
+      sweepBtn.textContent = "Sweep Now";
+      sweepBtn.disabled = obsState.sweeping;
+    }
+  }
 
   const autoAiEl = /** @type {HTMLInputElement | null} */ ($("obs-toggle-auto-ai"));
   if (autoAiEl) autoAiEl.checked = obsState.scope.autoTriggerAi === true;
@@ -277,7 +319,18 @@ function renderKpisAndBadges() {
 
   const modeEl = $("obs-sweep-mode");
   if (modeEl) {
-    if (obsState.paused) {
+    if (isServiceHealthTabActive()) {
+      if (!hasServiceTargets()) {
+        modeEl.className = "badge badge-neutral";
+        modeEl.textContent = "Pick Services";
+      } else if (obsState.scope.serviceHealthAutoSweep === true) {
+        modeEl.className = "badge badge-ok";
+        modeEl.textContent = `${Math.round(currentIntervalSec() / 60)}m auto`;
+      } else {
+        modeEl.className = "badge badge-neutral";
+        modeEl.textContent = "On-Demand";
+      }
+    } else if (obsState.paused) {
       modeEl.className = "badge badge-neutral";
       modeEl.textContent = "Paused";
     } else if (firingCount + invCount > 0) {
@@ -331,7 +384,8 @@ function renderKpisAndBadges() {
     $("obs-kpi-services-val").textContent = `${svcDegraded} degraded`;
   }
   if ($("obs-kpi-services-sub")) {
-    $("obs-kpi-services-sub").textContent = `${svcTargetsCount} picked · ${svcRows.length} row(s)`;
+    const svcModeLabel = obsState.scope.serviceHealthAutoSweep === true ? "Auto" : "Paused";
+    $("obs-kpi-services-sub").textContent = `${svcTargetsCount} picked · ${svcRows.length} row(s) · ${svcModeLabel}`;
   }
   if ($("nav-obs-services-badge")) {
     $("nav-obs-services-badge").textContent = String(svcDegraded);
@@ -643,7 +697,7 @@ function renderServiceHealthInspector(row) {
   const win = obsState.scope.serviceHealthWindow || "5m";
   if (badgeEl) badgeEl.textContent = `${ns} / ${svc} (${win})`;
   const envoyQ = `# RPS & Error Classes (Envoy)\nsum by (service, environment, envoy_response_code_class) (\n  rate(envoy_cluster_upstream_rq_xx{service="${svc}", environment="${env}"}[${win}])\n)\n\n# Latency p95 / p99 (ms)\nhistogram_quantile(0.95,\n  sum by (le) (rate(envoy_cluster_upstream_rq_time_bucket{service="${svc}", environment="${env}"}[${win}]))\n)`;
-  const kubeQ = `# CPU %, Memory %, Throttle % & Restarts\nmax(rate(container_cpu_usage_seconds_total{container="${svc}", namespace="${ns}"}[${win}]))\n  / max(kube_pod_container_resource_limits{container="${svc}", namespace="${ns}", resource="cpu"}) * 100\n\nmax(rate(container_cpu_cfs_throttled_periods_total{container="${svc}", namespace="${ns}"}[${win}]))\n  / clamp_min(max(rate(container_cpu_cfs_periods_total{container="${svc}", namespace="${ns}"}[${win}])), 1) * 100\n\n# Triggers (2/2 sweeps): 5xx>=5% (rps>=0.5) | Mem>=85% | CPU>=85% | Throttle>=25% | p95>=2000ms`;
+  const kubeQ = `# CPU %, Memory %, 24h OOM Projection, Throttle % & Restarts\nmax(rate(container_cpu_usage_seconds_total{container="${svc}", namespace="${ns}"}[${win}]))\n  / max(kube_pod_container_resource_limits{container="${svc}", namespace="${ns}", resource="cpu"}) * 100\n\nmax(predict_linear(container_memory_working_set_bytes{container="${svc}", namespace="${ns}"}[6h], 86400))\n  / max(kube_pod_container_resource_limits{container="${svc}", namespace="${ns}", resource="memory"}) * 100\n\n# Triggers (2/2 sweeps): 5xx>=5% (rps>=0.5) | Mem>=85% | 24h Mem Proj>=100% | CPU>=85% | Throttle>=25% | p95>=2000ms`;
   queriesEl.innerHTML = `<pre class="obs-query-box">${escapeHtml(envoyQ)}</pre><pre class="obs-query-box">${escapeHtml(kubeQ)}</pre>`;
 }
 
@@ -689,7 +743,7 @@ function renderServiceHealthTable() {
     return;
   }
 
-  const meterHtml = (pct, subText, warnAt, errAt) => {
+  const meterHtml = (pct, subText, warnAt, errAt, extraHtml = "") => {
     if (typeof pct !== "number" || !Number.isFinite(pct)) {
       return '<span class="helper-text">-</span>';
     }
@@ -700,6 +754,7 @@ function renderServiceHealthTable() {
       <div class="obs-meter-val ${valCls}">${pct.toFixed(1)}%</div>
       <div class="obs-meter-track"><div class="obs-meter-fill ${fillCls}" style="width:${width}%"></div></div>
       ${subText ? `<div class="obs-meter-sub mono">${escapeHtml(subText)}</div>` : ""}
+      ${extraHtml}
     </div>`;
   };
 
@@ -732,6 +787,22 @@ function renderServiceHealthTable() {
           ? `${Number(s.cpuCores.toFixed(2))}/${Number(s.cpuLimitCores.toFixed(2))}c`
           : "";
       const memSub = formatMemPair(s.memBytes, s.memLimitBytes);
+      const hasOomEta =
+        typeof s.memPct === "number" &&
+        s.memPct >= 60 &&
+        typeof s.memHoursToLimit === "number" &&
+        s.memHoursToLimit > 0;
+      const memTrendHtml = hasOomEta
+        ? `<div class="obs-meter-sub mono ${
+            s.memHoursToLimit <= 6 ? "obs-val-err" : "obs-val-warn"
+          }" title="${escapeHtml(
+            `24h linear projection: ${s.memProjected24hPct ?? "-"}%`
+          )}">100% in ~${Number(s.memHoursToLimit).toFixed(1)}h${
+            typeof s.memGrowthMbPerHour === "number" && s.memGrowthMbPerHour > 0
+              ? ` (+${s.memGrowthMbPerHour} MiB/h)`
+              : ""
+          }</div>`
+        : "";
       const hasHttp = s.hasHttpMetrics !== false || Number(s.rps || 0) > 0;
       const rpsCell = hasHttp
         ? `<div><strong>${Number(s.rps || 0).toFixed(2)} rps</strong></div>`
@@ -739,7 +810,10 @@ function renderServiceHealthTable() {
       const errCell = hasHttp
         ? `<div class="${err5Cls}">5xx: ${Number(s.err5xxPct || 0).toFixed(2)}% <span class="helper-text">(${Number(s.err5xxRps || 0).toFixed(2)})</span></div><div class="${err4Cls}">4xx: ${Number(s.err4xxPct || 0).toFixed(2)}% <span class="helper-text">(${Number(s.err4xxRps || 0).toFixed(2)})</span></div>`
         : `<span class="helper-text">-</span>`;
-      const symptom = `${s.service} (${s.namespace}): 5xx=${s.err5xxPct}%, rps=${s.rps}, cpu=${s.cpuPct ?? "-"}%, mem=${s.memPct ?? "-"}%, throttle=${s.throttlePct ?? "-"}%, p95=${formatLatencyMs(s.p95Ms)}, restarts6h=${restarts}`;
+      const trendSymptom = hasOomEta
+        ? `, mem24hProj=${s.memProjected24hPct ?? "-"}% (~${s.memHoursToLimit}h to 100%)`
+        : "";
+      const symptom = `${s.service} (${s.namespace}): 5xx=${s.err5xxPct}%, rps=${s.rps}, cpu=${s.cpuPct ?? "-"}%, mem=${s.memPct ?? "-"}%${trendSymptom}, throttle=${s.throttlePct ?? "-"}%, p95=${formatLatencyMs(s.p95Ms)}, restarts6h=${restarts}`;
       return `<tr class="obs-svc-row${rowKey === obsState.selectedSvcKey ? " is-selected" : ""}" data-svc-key="${escapeHtml(rowKey)}">
         <td>
           <div class="obs-svc-head">
@@ -754,7 +828,7 @@ function renderServiceHealthTable() {
         </td>
         <td class="mono num obs-nowrap">${errCell}</td>
         <td>${meterHtml(s.cpuPct, cpuSub, 75, 85)}</td>
-        <td>${meterHtml(s.memPct, memSub, 80, 90)}</td>
+        <td>${meterHtml(s.memPct, memSub, 80, 90, memTrendHtml)}</td>
         <td>${meterHtml(s.throttlePct, "", 15, 25)}</td>
         <td class="mono num obs-nowrap"><div class="${latCls}">p95: ${formatLatencyMs(s.p95Ms)}</div><div class="helper-text">p99: ${formatLatencyMs(s.p99Ms)}</div></td>
         <td class="obs-right">
@@ -828,6 +902,8 @@ function applySnapshot(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return;
   obsState.sweepNumber = Number(snapshot.sweepNumber || 0);
   obsState.lastSweepAt = snapshot.lastSweepAt || null;
+  obsState.serviceSweepNumber = Number(snapshot.serviceSweepNumber || 0);
+  obsState.lastServiceSweepAt = snapshot.lastServiceSweepAt || null;
   if (snapshot.scope) obsState.scope = snapshot.scope;
   if (Array.isArray(snapshot.watchlist)) obsState.watchlist = snapshot.watchlist;
   if (Array.isArray(snapshot.rules)) obsState.rules = snapshot.rules;
@@ -952,11 +1028,33 @@ export async function triggerObservabilitySweep() {
   }
 }
 
+export async function triggerServiceHealthSweep() {
+  if (obsState.serviceSweeping) return;
+  obsState.serviceSweeping = true;
+  renderScopeAndHeader();
+  try {
+    const snapshot = await apiJson("/api/observability/sweep-services", {
+      method: "POST",
+      body: "{}",
+    });
+    applySnapshot(snapshot);
+    obsState.serviceCountdownSec = currentIntervalSec();
+    await handleAutoTriggers(snapshot.newlyEligibleRules);
+  } catch (err) {
+    showObsBanner("err", err.message);
+  } finally {
+    obsState.serviceSweeping = false;
+    obsState.serviceCountdownSec = currentIntervalSec();
+    renderScopeAndHeader();
+  }
+}
+
 export async function loadObservabilityState() {
   try {
     const snapshot = await apiJson("/api/observability/state");
     applySnapshot(snapshot);
     obsState.countdownSec = currentIntervalSec();
+    obsState.serviceCountdownSec = currentIntervalSec();
     renderScopeAndHeader();
   } catch {
     // Keep empty state on initial boot if route is unavailable.
@@ -1140,13 +1238,26 @@ async function runScopeDiscovery() {
 function startCountdownLoop() {
   if (obsState.timerId !== null) return;
   obsState.timerId = window.setInterval(() => {
-    if (obsState.paused || obsState.sweeping || !hasActiveScope()) return;
-    obsState.countdownSec -= 1;
-    if (obsState.countdownSec <= 0) {
-      triggerObservabilitySweep();
-    } else {
-      const countdownEl = $("obs-sweep-countdown");
-      if (countdownEl) countdownEl.textContent = formatCountdown(obsState.countdownSec);
+    const countdownEl = $("obs-sweep-countdown");
+    if (!obsState.paused && !obsState.sweeping && hasActiveScope()) {
+      obsState.countdownSec -= 1;
+      if (obsState.countdownSec <= 0) {
+        triggerObservabilitySweep();
+      } else if (countdownEl && !isServiceHealthTabActive()) {
+        countdownEl.textContent = formatCountdown(obsState.countdownSec);
+      }
+    }
+    if (
+      obsState.scope.serviceHealthAutoSweep === true &&
+      !obsState.serviceSweeping &&
+      hasServiceTargets()
+    ) {
+      obsState.serviceCountdownSec -= 1;
+      if (obsState.serviceCountdownSec <= 0) {
+        triggerServiceHealthSweep();
+      } else if (countdownEl && isServiceHealthTabActive()) {
+        countdownEl.textContent = formatCountdown(obsState.serviceCountdownSec);
+      }
     }
   }, 1000);
 }
@@ -1165,10 +1276,30 @@ export function wireObservabilityEvents() {
   });
 
   $("btn-obs-sweep-now")?.addEventListener("click", () => {
-    triggerObservabilitySweep();
+    if (isServiceHealthTabActive()) {
+      triggerServiceHealthSweep();
+    } else {
+      triggerObservabilitySweep();
+    }
   });
 
-  $("btn-obs-pause")?.addEventListener("click", () => {
+  $("btn-obs-pause")?.addEventListener("click", async () => {
+    if (isServiceHealthTabActive()) {
+      const nextAuto = !(obsState.scope.serviceHealthAutoSweep === true);
+      try {
+        const res = await apiJson("/api/observability/config", {
+          method: "PUT",
+          body: JSON.stringify({ serviceHealthAutoSweep: nextAuto }),
+        });
+        obsState.scope = res.scope;
+        obsState.serviceCountdownSec = currentIntervalSec();
+        renderScopeAndHeader();
+        renderKpisAndBadges();
+      } catch (err) {
+        showObsBanner("err", err.message);
+      }
+      return;
+    }
     obsState.paused = !obsState.paused;
     renderScopeAndHeader();
     renderKpisAndBadges();
@@ -1239,8 +1370,8 @@ export function wireObservabilityEvents() {
       });
       obsState.scope = res.scope;
       renderAll();
-      if ((obsState.scope.serviceHealthServices || []).length > 0) {
-        await triggerObservabilitySweep();
+      if (hasServiceTargets()) {
+        await triggerServiceHealthSweep();
       }
     } catch (err) {
       showObsBanner("err", err.message);
@@ -1320,7 +1451,9 @@ export function wireObservabilityEvents() {
       const modal = $("obs-svc-picker-modal");
       if (modal) modal.hidden = true;
       renderAll();
-      await triggerObservabilitySweep();
+      if (hasServiceTargets()) {
+        await triggerServiceHealthSweep();
+      }
     } catch (err) {
       showObsBanner("err", err.message);
     }

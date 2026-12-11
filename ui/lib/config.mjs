@@ -193,11 +193,10 @@ export function readMcpConfigFile(mcpConfigPath) {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(mcpConfigPath, "utf8"));
-    return {
-      exists: true,
-      data: parsed && typeof parsed === "object" ? parsed : { mcpServers: {} },
-      error: null,
-    };
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Top-level value must be a JSON object.");
+    }
+    return { exists: true, data: parsed, error: null };
   } catch (err) {
     return {
       exists: true,
@@ -205,6 +204,43 @@ export function readMcpConfigFile(mcpConfigPath) {
       error: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+let atomicWriteSeq = 0;
+
+/**
+ * Write through a temp file in the same directory, then rename, so readers
+ * never see a half-written file. `mode` is forced on the new file; without it
+ * the previous file's mode is kept (as plain writeFileSync would).
+ * @param {string} filePath
+ * @param {string} content
+ * @param {number} [mode]
+ */
+export function writeFileAtomic(filePath, content, mode) {
+  let fileMode = mode;
+  if (fileMode === undefined && fs.existsSync(filePath)) {
+    fileMode = fs.statSync(filePath).mode & 0o777;
+  }
+  atomicWriteSeq += 1;
+  const tmpPath = path.join(
+    path.dirname(filePath),
+    `.${path.basename(filePath)}.${process.pid}.${atomicWriteSeq}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, fileMode === undefined ? {} : { mode: fileMode });
+    // writeFileSync's mode is masked by umask; chmod sets it exactly.
+    if (fileMode !== undefined) fs.chmodSync(tmpPath, fileMode);
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
+/** mcp_config.json can hold GRAFANA_TOKEN, so it is always owner-only (0600). */
+export function writeMcpConfigFile(mcpConfigPath, data) {
+  fs.mkdirSync(path.dirname(mcpConfigPath), { recursive: true });
+  writeFileAtomic(mcpConfigPath, JSON.stringify(data, null, 2) + "\n", 0o600);
 }
 
 export function getGrafanaEnv(installDir, env) {
@@ -253,6 +289,9 @@ export function buildExportsText(grafanaEnv) {
   return lines.join("\n");
 }
 
+// URL.hostname keeps the brackets around IPv6 literals.
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 export function validateGrafanaPayload(body) {
   const urlStr = String(body.GRAFANA_URL || "").trim().replace(/\/+$/, "");
   if (!urlStr) {
@@ -266,9 +305,16 @@ export function validateGrafanaPayload(body) {
       status: 400,
     });
   }
-  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+  // The token is sent as a bearer header, so plain http:// is allowed only on loopback.
+  const isLoopback = LOOPBACK_HOSTNAMES.has(parsedUrl.hostname);
+  if (
+    parsedUrl.protocol !== "https:" &&
+    !(parsedUrl.protocol === "http:" && isLoopback)
+  ) {
     throw Object.assign(
-      new Error("GRAFANA_URL must use http:// or https://."),
+      new Error(
+        "GRAFANA_URL must use https:// (http:// is allowed only for localhost, 127.0.0.1, or ::1)."
+      ),
       { status: 400 }
     );
   }

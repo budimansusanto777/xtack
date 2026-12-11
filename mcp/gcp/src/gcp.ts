@@ -22,6 +22,9 @@ const JWT_RE = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g;
 const GH_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g;
 const GOOGLE_TOKEN_RE = /\bya29\.[A-Za-z0-9._-]+/g;
 const URL_SECRET_PARAM_RE = /([?&](?:access_token|key|token|password|secret)=)[^&\s]+/gi;
+// Plain-text `key=value` / `key: "value"` pairs in log lines; a separator is required so prose stays intact.
+const PLAIN_SECRET_PAIR_RE =
+  /((?:token|secret|password|passwd|pwd|api[_-]?key|access[_-]?key|client[_-]?secret)["']?[ \t]*[:=][ \t]*)("(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'&,;]+)/gi;
 const GOOGLE_API_KEY_RE = /AIza[0-9A-Za-z_-]{35}/g;
 const AWS_ACCESS_KEY_RE = /\bAKIA[0-9A-Z]{16}\b/g;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
@@ -34,6 +37,10 @@ export function redactText(raw: string): string {
     .replace(GH_TOKEN_RE, REDACTED)
     .replace(GOOGLE_TOKEN_RE, REDACTED)
     .replace(URL_SECRET_PARAM_RE, `$1${REDACTED}`)
+    .replace(PLAIN_SECRET_PAIR_RE, (_match, prefix: string, value: string) => {
+      const quote = value[0] === '"' || value[0] === "'" ? value[0] : "";
+      return `${prefix}${quote}${REDACTED}${quote}`;
+    })
     .replace(GOOGLE_API_KEY_RE, REDACTED)
     .replace(AWS_ACCESS_KEY_RE, REDACTED)
     .replace(EMAIL_RE, REDACTED);

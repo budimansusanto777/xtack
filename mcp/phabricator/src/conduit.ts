@@ -86,6 +86,8 @@ export function parsePhabId(raw: string, prefix: "T" | "D"): number {
 
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_TRANSACTION_PAGES = 10;
+export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+export const MAX_RAW_DIFF_CHARS = 200_000;
 
 export function normalizeApiUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, "");
@@ -272,9 +274,19 @@ export function httpsPostForm(
   url: string,
   bodyString: string,
   agent: https.Agent,
-  timeoutMs = REQUEST_TIMEOUT_MS
+  timeoutMs = REQUEST_TIMEOUT_MS,
+  maxBytes = MAX_RESPONSE_BYTES
 ): Promise<{ status: number; location?: string; body: string }> {
   return new Promise((resolve, reject) => {
+    // Overall deadline for the whole exchange, including slow-drip body reads.
+    const timer = setTimeout(() => {
+      fail(new Error(`request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    function fail(err: Error) {
+      clearTimeout(timer);
+      reject(err);
+      req.destroy(err);
+    }
     const req = https.request(
       url,
       {
@@ -287,8 +299,18 @@ export function httpsPostForm(
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        let received = 0;
+        res.on("data", (chunk: Buffer) => {
+          received += chunk.length;
+          if (received > maxBytes) {
+            fail(new Error(`response exceeded ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on("error", fail);
         res.on("end", () => {
+          clearTimeout(timer);
           resolve({
             status: res.statusCode ?? 0,
             location:
@@ -300,13 +322,30 @@ export function httpsPostForm(
         });
       }
     );
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`request timed out after ${timeoutMs}ms`));
-    });
-    req.on("error", reject);
+    req.on("error", fail);
     req.write(bodyString);
     req.end();
   });
+}
+
+async function readCappedText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.byteLength;
+    if (received > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`response exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export interface DiffFileSummary {
@@ -424,6 +463,22 @@ export function filterRawDiffByFiles(
   };
 }
 
+/** Caps a raw diff at MAX_RAW_DIFF_CHARS, reporting the original length when cut. */
+function capRawDiff(rawDiff: string | null): {
+  rawDiff: string | null;
+  rawDiffTruncated?: true;
+  rawDiffOriginalLength?: number;
+} {
+  if (rawDiff === null || rawDiff.length <= MAX_RAW_DIFF_CHARS) {
+    return { rawDiff };
+  }
+  return {
+    rawDiff: rawDiff.slice(0, MAX_RAW_DIFF_CHARS),
+    rawDiffTruncated: true,
+    rawDiffOriginalLength: rawDiff.length,
+  };
+}
+
 export function createConduitClient(
   config: ConduitConfig,
   fetchImpl?: typeof fetch
@@ -484,7 +539,12 @@ export function createConduitClient(
       });
       status = response.status;
       location = response.headers.get("location") ?? undefined;
-      rawText = await response.text();
+      try {
+        rawText = await readCappedText(response, MAX_RESPONSE_BYTES);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`Conduit ${method} request failed: ${msg}`);
+      }
     }
 
     if (status >= 300 && status < 400) {
@@ -528,6 +588,8 @@ export function createConduitClient(
 
   // Per-client random secret: confirm tokens are only valid within this server process.
   const confirmSecret = randomBytes(32);
+  // Nonces of confirm tokens already spent; each token creates at most one task.
+  const consumedConfirmNonces = new Set<string>();
 
   async function searchAllTransactions(objectIdentifier: string) {
     const data: Array<Record<string, unknown>> = [];
@@ -635,12 +697,15 @@ export function createConduitClient(
       : [];
     if (rawDiff && requestedFiles.length > 0) {
       const filtered = filterRawDiffByFiles(rawDiff, requestedFiles);
+      const capped = capRawDiff(filtered.rawDiff);
       return {
         revision,
         diffId,
         comments: transactions.data,
         commentsTruncated: transactions.truncated,
-        rawDiff: filtered.rawDiff,
+        rawDiff: capped.rawDiff,
+        rawDiffTruncated: capped.rawDiffTruncated,
+        rawDiffOriginalLength: capped.rawDiffOriginalLength,
         matchedFiles: filtered.matchedFiles,
       };
     }
@@ -658,25 +723,43 @@ export function createConduitClient(
       };
     }
 
+    const capped = capRawDiff(rawDiff);
     return {
       revision,
       diffId,
       comments: transactions.data,
       commentsTruncated: transactions.truncated,
-      rawDiff,
+      rawDiff: capped.rawDiff,
+      rawDiffTruncated: capped.rawDiffTruncated,
+      rawDiffOriginalLength: capped.rawDiffOriginalLength,
     };
   }
 
-  function signPayload(task: CreateTaskPreview["task"]): string {
+  function signPayload(nonce: string, task: CreateTaskPreview["task"]): string {
     return createHmac("sha256", confirmSecret)
+      .update(nonce)
       .update(JSON.stringify(task))
       .digest("hex");
   }
 
-  function tokenMatches(token: string, expected: string): boolean {
-    const a = Buffer.from(token.trim(), "utf8");
-    const b = Buffer.from(expected, "utf8");
-    return a.length === b.length && timingSafeEqual(a, b);
+  function issueConfirmToken(task: CreateTaskPreview["task"]): string {
+    const nonce = randomBytes(16).toString("hex");
+    return `${nonce}.${signPayload(nonce, task)}`;
+  }
+
+  /** Returns the token nonce when the token is bound to this exact payload, else null. */
+  function verifyConfirmToken(
+    token: string,
+    task: CreateTaskPreview["task"]
+  ): string | null {
+    const match = token.trim().match(/^([0-9a-f]{32})\.([0-9a-f]{64})$/);
+    if (!match) {
+      return null;
+    }
+    const [, nonce, signature] = match;
+    const a = Buffer.from(signature, "utf8");
+    const b = Buffer.from(signPayload(nonce, task), "utf8");
+    return a.length === b.length && timingSafeEqual(a, b) ? nonce : null;
   }
 
   async function findOpenDuplicate(
@@ -714,8 +797,8 @@ export function createConduitClient(
   }
 
   /**
-   * Two-phase create: without confirmToken returns a preview + token and writes nothing;
-   * with a token matching the exact same canonical payload, creates the task.
+   * Two-phase create: without confirmToken returns a preview + fresh single-use token and
+   * writes nothing; with an unused token bound to the exact same canonical payload, creates the task.
    */
   async function createTask(
     options: CreateTaskOptions
@@ -740,7 +823,6 @@ export function createConduitClient(
       parentPhid: options.parentPhid?.trim() || null,
       allowDuplicate: options.allowDuplicate === true,
     };
-    const expectedToken = signPayload(task);
     const baseUrl = apiUrl.replace(/\/api\/$/, "");
 
     if (options.confirmToken === undefined) {
@@ -752,18 +834,26 @@ export function createConduitClient(
         duplicateFound: duplicate !== null,
         duplicate,
         task,
-        confirmToken: blocked ? null : expectedToken,
+        confirmToken: blocked ? null : issueConfirmToken(task),
         message: blocked
           ? `Open task ${duplicate!.taskId} already has this title; nothing created. Reuse it, or re-preview with allow_duplicate=true if the user explicitly wants a second task.`
-          : "Preview only; nothing created. Show this preview to the user and, after explicit approval, call again with identical fields plus confirm_token.",
+          : "Preview only; nothing created. Show this preview to the user and, after explicit approval, call again with identical fields plus confirm_token (single use).",
       };
     }
 
-    if (!tokenMatches(options.confirmToken, expectedToken)) {
+    const nonce = verifyConfirmToken(options.confirmToken, task);
+    if (nonce === null) {
       throw new Error(
         "confirm_token does not match this exact task payload (or the server restarted). Nothing created. Call phab_create_task without confirm_token to get a fresh preview."
       );
     }
+    if (consumedConfirmNonces.has(nonce)) {
+      throw new Error(
+        "confirm_token was already used; nothing was created by this call. Each confirm_token is single-use: check whether the earlier call already created the task, then call phab_create_task without confirm_token to get a fresh preview."
+      );
+    }
+    // Consume before any await so concurrent calls with the same token cannot both create.
+    consumedConfirmNonces.add(nonce);
 
     if (!task.allowDuplicate) {
       const duplicate = await findOpenDuplicate(title, baseUrl);

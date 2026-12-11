@@ -6,7 +6,9 @@ import path from "node:path";
 import test from "node:test";
 import {
   createGoogleTokenProvider,
+  googleJsonRequest,
   inspectGcpAuth,
+  MAX_RESPONSE_BYTES,
 } from "../src/auth.js";
 import {
   checkSqlSafety,
@@ -493,4 +495,99 @@ test("GCP client redacts PII/secrets in logs and formats metrics/PromQL", async 
 
   const projects = await gcp.listProjects();
   assert.equal(projects.projects[0].projectId, "example-prod");
+});
+
+test("redactText masks plain-text secret key/value pairs but leaves prose alone", () => {
+  assert.equal(
+    redactText('db password=hunter2 api_key: abc123 client_secret="xyz" ok'),
+    'db password=<redacted> api_key: <redacted> client_secret="<redacted>" ok'
+  );
+  assert.equal(
+    redactText(`{"accessKey": "AK1", "pwd":'p w', "token" : "a\\"b"} DB_PASSWORD=s3cr3t;`),
+    `{"accessKey": "<redacted>", "pwd":'<redacted>', "token" : "<redacted>"} DB_PASSWORD=<redacted>;`
+  );
+  assert.equal(
+    redactText("password reset email sent; token expired for secret santa"),
+    "password reset email sent; token expired for secret santa"
+  );
+});
+
+test("googleJsonRequest rejects response bodies larger than MAX_RESPONSE_BYTES", async () => {
+  const tokenProvider = {
+    async getAccessToken() {
+      return { accessToken: "ya29.test" };
+    },
+  };
+  const oversized = JSON.stringify({ pad: "x".repeat(MAX_RESPONSE_BYTES) });
+
+  // Streaming body (real fetch Response) is aborted mid-read.
+  await assert.rejects(
+    () =>
+      googleJsonRequest(
+        async () => new Response(oversized, { status: 200 }),
+        tokenProvider,
+        "https://logging.googleapis.com/v2/entries:list"
+      ),
+    new RegExp(`response exceeded ${MAX_RESPONSE_BYTES} bytes`)
+  );
+
+  // Fakes without a stream are still refused.
+  await assert.rejects(
+    () =>
+      googleJsonRequest(
+        async () => ({ ok: true, status: 200, statusText: "OK", text: async () => oversized }),
+        tokenProvider,
+        "https://logging.googleapis.com/v2/entries:list"
+      ),
+    new RegExp(`response exceeded ${MAX_RESPONSE_BYTES} bytes`)
+  );
+
+  const ok = await googleJsonRequest<{ a: number }>(
+    async () => new Response(JSON.stringify({ a: 1 }), { status: 200 }),
+    tokenProvider,
+    "https://logging.googleapis.com/v2/entries:list"
+  );
+  assert.deepEqual(ok, { a: 1 });
+});
+
+test("BigQuery dry run fails closed when totalBytesProcessed is missing or non-numeric", async () => {
+  let statistics: Record<string, unknown> = {};
+  const requests: string[] = [];
+  const bq = createBigQueryClient({
+    tokenProvider: {
+      async getAccessToken() {
+        return { accessToken: "ya29.bq", defaultProjectId: "example-prod" };
+      },
+    },
+    fetchFn: async (url) => {
+      requests.push(url);
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async text() {
+          return JSON.stringify({ statistics });
+        },
+      };
+    },
+  });
+
+  for (const stats of [
+    { query: { statementType: "SELECT" } },
+    { query: { statementType: "SELECT", totalBytesProcessed: "" } },
+    { query: { statementType: "SELECT", totalBytesProcessed: "n/a" } },
+    { totalBytesProcessed: "-5", query: { statementType: "SELECT" } },
+  ]) {
+    statistics = stats;
+    requests.length = 0;
+    await assert.rejects(
+      () => bq.query({ sql: "SELECT * FROM ds.huge" }),
+      /did not report a numeric totalBytesProcessed/
+    );
+    assert.equal(requests.length, 1, "only the dry run may be sent");
+  }
+
+  statistics = { totalBytesProcessed: "2048", query: { statementType: "SELECT" } };
+  const dry = await bq.dryRun({ sql: "SELECT 1" });
+  assert.equal(dry.totalBytesProcessed, 2048);
 });

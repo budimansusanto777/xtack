@@ -1,6 +1,6 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, escapeHtml } from "./util.js";
+import { $, confirmDiscardChanges, escapeHtml } from "./util.js";
 import { apiJson } from "./api.js";
 
 export function renderRolesList() {
@@ -21,7 +21,10 @@ export function renderRolesList() {
     btn.innerHTML = `<span>${escapeHtml(role.name)}</span><span class="badge ${
       role.hasOverride ? "badge-warn" : "badge-neutral"
     }">${role.hasOverride ? "Override" : "Default"}</span>`;
-    btn.addEventListener("click", () => selectRole(role.name));
+    btn.addEventListener("click", () => {
+      if (!confirmDiscardChanges(state.dirtyPersona, "persona edits")) return;
+      selectRole(role.name);
+    });
     list.appendChild(btn);
   }
 }

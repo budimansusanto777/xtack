@@ -28,50 +28,31 @@ const EXPECTED_MCP_SERVERS = ["xtack-phabricator", "xtack-grafana", "xtack-gcp"]
 /** External integrations (gh, Phabricator, Grafana, GCP) and plugin/status helpers. */
 export function createClients(ctx) {
   const { options, repoDir, env, homeDir, installDir, arcrcPath, nowFn, defaultWorkspaceDir } = ctx;
-  let phabModPromise;
-  let grafanaModPromise;
-  let gcpAuthModPromise;
-  let gcpClientModPromise;
-
-  async function loadPhabMod() {
-    if (!phabModPromise) {
-      const modUrl = pathToFileURL(
-        path.join(repoDir, "mcp/phabricator/dist/src/conduit.js")
-      ).href;
-      phabModPromise = import(modUrl);
-    }
-    return phabModPromise;
+  /**
+   * Lazily import an MCP dist module once. A failed import (e.g. dist/ not
+   * built yet at boot) is not cached, so the next call retries.
+   * @param {string} relPath
+   * @returns {() => Promise<any>}
+   */
+  function cachedImport(relPath) {
+    /** @type {Promise<any> | null} */
+    let modPromise = null;
+    return () => {
+      if (!modPromise) {
+        const modUrl = pathToFileURL(path.join(repoDir, relPath)).href;
+        modPromise = import(modUrl).catch((err) => {
+          modPromise = null;
+          throw err;
+        });
+      }
+      return modPromise;
+    };
   }
 
-  async function loadGrafanaMod() {
-    if (!grafanaModPromise) {
-      const modUrl = pathToFileURL(
-        path.join(repoDir, "mcp/grafana/dist/src/grafana.js")
-      ).href;
-      grafanaModPromise = import(modUrl);
-    }
-    return grafanaModPromise;
-  }
-
-  async function loadGcpAuthMod() {
-    if (!gcpAuthModPromise) {
-      const modUrl = pathToFileURL(
-        path.join(repoDir, "mcp/gcp/dist/src/auth.js")
-      ).href;
-      gcpAuthModPromise = import(modUrl);
-    }
-    return gcpAuthModPromise;
-  }
-
-  async function loadGcpClientMod() {
-    if (!gcpClientModPromise) {
-      const modUrl = pathToFileURL(
-        path.join(repoDir, "mcp/gcp/dist/src/gcp.js")
-      ).href;
-      gcpClientModPromise = import(modUrl);
-    }
-    return gcpClientModPromise;
-  }
+  const loadPhabMod = cachedImport("mcp/phabricator/dist/src/conduit.js");
+  const loadGrafanaMod = cachedImport("mcp/grafana/dist/src/grafana.js");
+  const loadGcpAuthMod = cachedImport("mcp/gcp/dist/src/auth.js");
+  const loadGcpClientMod = cachedImport("mcp/gcp/dist/src/gcp.js");
 
   // Track spawned CLI children so shutdown() can kill them.
   const liveChildren = new Set();

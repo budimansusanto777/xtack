@@ -1,6 +1,6 @@
 // @ts-check
 import { CHAT_ROLES, state } from "./state.js";
-import { $, escapeHtml, setResultBox } from "./util.js";
+import { $, confirmDiscardChanges, escapeHtml, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { syncChatPresetOptions } from "./chat.js";
 import { syncPostDeployPresetOptions } from "./post-deploy.js";
@@ -107,7 +107,10 @@ export function renderPresetsList() {
     )}</div></div><span class="badge badge-neutral">${escapeHtml(
       p.engine === "claude" ? "CLAUDE" : p.engine === "hybrid" ? "HYBRID" : "AGY"
     )}</span>`;
-    btn.addEventListener("click", () => selectPreset(p.id));
+    btn.addEventListener("click", () => {
+      if (!confirmDiscardChanges(state.dirtyPreset, "preset edits")) return;
+      selectPreset(p.id);
+    });
     list.appendChild(btn);
   }
 }
@@ -132,7 +135,9 @@ export function selectPreset(id) {
     models: { ...(found.models || {}) },
     ...(found.roleEngines ? { roleEngines: { ...found.roleEngines } } : {}),
   };
+  state.dirtyPreset = false;
   $("preset-save-result").hidden = true;
+  $("preset-delete-confirm").hidden = true;
   renderPresetsList();
   renderPresetDetail();
 }
@@ -315,6 +320,7 @@ export function renderPresetRoleRows() {
 }
 
 export function createNewPreset() {
+  if (!confirmDiscardChanges(state.dirtyPreset, "preset edits")) return;
   const id = `custom-${Date.now().toString(36)}`;
   const agyOpts = modelOptionsForEngine("agy");
   const fallback = agyOpts[0]?.id || "gemini-4-hydrogen-medium";
@@ -329,7 +335,9 @@ export function createNewPreset() {
   };
   state.selectedPresetId = id;
   state.presetDraft = draft;
+  state.dirtyPreset = false;
   $("preset-save-result").hidden = true;
+  $("preset-delete-confirm").hidden = true;
   renderPresetsList();
   renderPresetDetail();
 }
@@ -355,9 +363,19 @@ export async function saveSelectedPreset() {
   }
 }
 
+/** Show the inline confirm bar before deleting the selected preset. */
+export function openDeletePresetConfirm() {
+  if (!state.selectedPresetId) return;
+  const saved = state.presets.find((p) => p.id === state.selectedPresetId);
+  const name = saved?.name || state.presetDraft?.name || state.selectedPresetId;
+  $("preset-delete-summary").textContent = `Delete preset "${name}" from presets.local.json?`;
+  $("preset-delete-confirm").hidden = false;
+}
+
 export async function deleteSelectedPreset() {
   if (!state.selectedPresetId) return;
   const box = $("preset-save-result");
+  $("preset-delete-confirm").hidden = true;
   try {
     const res = await apiJson(
       `/api/presets/${encodeURIComponent(state.selectedPresetId)}`,
@@ -365,6 +383,7 @@ export async function deleteSelectedPreset() {
     );
     state.presets = res.presets || [];
     state.selectedPresetId = state.presets[0]?.id || null;
+    state.dirtyPreset = false;
     if (state.selectedPresetId) selectPreset(state.selectedPresetId);
     renderPresetsList();
     syncChatPresetOptions();

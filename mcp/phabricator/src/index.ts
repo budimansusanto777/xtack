@@ -75,7 +75,7 @@ server.tool(
 
 server.tool(
   "phab_get_diff",
-  "Fetch a Phabricator Differential revision (metadata, comments, and optional raw diff, file summary, or filtered file diffs) by ID such as D12345.",
+  "Fetch a Phabricator Differential revision (metadata, comments, and optional raw diff, file summary, or filtered file diffs) by ID such as D12345. rawDiff is capped at 200000 characters (rawDiffTruncated: true plus rawDiffOriginalLength when cut).",
   getDiffShape,
   READ_ONLY_ANNOTATIONS,
   async ({ id, include_raw_diff, summary_only, files }) => {
@@ -94,7 +94,7 @@ server.tool(
 
 server.tool(
   "phab_create_task",
-  "Two-phase Maniphest task creation. Phase 1 (no confirm_token): returns a preview (title, description, priority, owner, projects, parent, open-title duplicate check) and a confirm_token; nothing is created. Show the preview to the user. Phase 2: only after the user explicitly approves, call again with the identical fields plus confirm_token to create the task via maniphest.edit. Any field change or a server restart invalidates the token.",
+  "Two-phase Maniphest task creation. Phase 1 (no confirm_token): returns a preview (title, description, priority, owner, projects, parent, open-title duplicate check) and a confirm_token; nothing is created. Show the preview to the user. Phase 2: only after the user explicitly approves, call again with the identical fields plus confirm_token to create the task via maniphest.edit. Each preview issues a fresh single-use token; reusing a token is refused, and any field change or a server restart invalidates it.",
   createTaskShape,
   {
     readOnlyHint: false,
@@ -131,5 +131,12 @@ server.tool(
   }
 );
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

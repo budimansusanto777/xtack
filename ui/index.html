@@ -1128,6 +1128,17 @@
                         Run in Agent Chat
                       </button>
                     </div>
+                    <div id="playbook-delete-confirm" class="confirm-bar" style="margin-top: 0.7rem;" hidden>
+                      <span id="playbook-delete-summary">Delete this local playbook file?</span>
+                      <div class="card-actions no-top-margin">
+                        <button type="button" class="btn btn-primary btn-sm" id="btn-confirm-delete-playbook">
+                          Confirm Delete
+                        </button>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-delete-playbook">
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
                     <div id="playbook-save-result" class="result-box" aria-live="polite" hidden></div>
                   </div>
                 </article>
@@ -1402,6 +1413,18 @@
                       </button>
                     </div>
                   </form>
+
+                  <div id="chat-delete-confirm" class="confirm-bar in-panel" hidden>
+                    <span id="chat-delete-summary">Delete this chat session?</span>
+                    <div class="card-actions no-top-margin">
+                      <button type="button" class="btn btn-primary btn-sm" id="btn-confirm-delete-chat">
+                        Confirm Delete
+                      </button>
+                      <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-delete-chat">
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
 
                   <div id="chat-messages" class="chat-stream"></div>
 
@@ -1767,6 +1790,18 @@
                   </div>
                 </div>
 
+                <div id="preset-delete-confirm" class="confirm-bar in-panel" hidden>
+                  <span id="preset-delete-summary">Delete this preset?</span>
+                  <div class="card-actions no-top-margin">
+                    <button type="button" class="btn btn-primary btn-sm" id="btn-confirm-delete-preset">
+                      Confirm Delete
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-cancel-delete-preset">
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+
                 <div class="pad-box border-bottom">
                   <div class="form-grid">
                     <div class="field">
@@ -1868,7 +1903,7 @@
               <div class="panel-head">
                 <div>
                   <h3>Service Golden Signals</h3>
-                  <p class="helper-text">Source: Grafana Thanos Envoy &amp; cAdvisor PromQL (scoped strictly to picked services)</p>
+                  <p class="helper-text">Source: Grafana Thanos Envoy &amp; cAdvisor PromQL (on-demand by default, max 3 concurrent queries)</p>
                 </div>
                 <div class="obs-filter-bar">
                   <button type="button" class="btn btn-primary btn-sm" id="btn-obs-pick-services">Pick Services (<span id="obs-svc-picked-count">0</span>)</button>
@@ -2183,7 +2218,7 @@
         <div class="panel-head">
           <div>
             <h3 id="obs-svc-picker-title">Pick Monitored Services</h3>
-            <p class="helper-text">Only selected services are queried for RPS, 5xx/4xx, CPU, Memory, Throttle, and Latency (max 25).</p>
+            <p class="helper-text">Only selected services are queried for RPS, 5xx/4xx, CPU, Memory, Throttle, and Latency (max 100, auto-batched per 25).</p>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-close-svc-picker">Close</button>
         </div>

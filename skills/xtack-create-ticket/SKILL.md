@@ -24,7 +24,7 @@ Turn freeform context, investigation findings, or a local `ticket-*.md` file int
 
 3. **Payload-Bound Confirmation Gate**:
    - Show the user the exact `Title`, `Description`, and metadata fields.
-   - `phab_create_task` is two-phase. The first call (without `confirm_token`) creates nothing: it returns `{preview: true, task, duplicateFound, duplicate, confirmToken, message}`, where `confirmToken` is bound to that exact payload. Tokens live in the MCP server process, so a server restart invalidates them (re-preview).
+   - `phab_create_task` is two-phase. The first call (without `confirm_token`) creates nothing: it returns `{preview: true, task, duplicateFound, duplicate, confirmToken, message}`, where `confirmToken` is bound to that exact payload and works only once. Tokens live in the MCP server process, so a server restart invalidates them (re-preview).
    - Show that preview to the user. **Never make the second call without explicit user confirmation.** If the user edits the title or description, make a new first call and confirm the new preview again (the old token does not cover the changed payload).
 
 4. **Create Task & Local Context File**:

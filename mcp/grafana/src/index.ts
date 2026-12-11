@@ -150,7 +150,7 @@ server.tool(
 
 server.tool(
   "grafana_query_loki",
-  "Run a LogQL query_range against a Loki datasource in Grafana (requires an exact '=' matcher on service/app/namespace/pod/job, max 24h span, max 2 concurrent queries). Response includes an exploreUrl deep link to view the live graph.",
+  "Run a LogQL query_range against a Loki datasource in Grafana (every stream selector requires an exact '=' matcher on service/app/namespace/pod/job, max 24h span, max 2 concurrent queries). Response includes an exploreUrl deep link to view the live graph.",
   queryLokiShape,
   READ_ONLY_ANNOTATIONS,
   async ({ query, datasource_id, start, end, limit, direction, org }) => {
@@ -172,5 +172,12 @@ server.tool(
   }
 );
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

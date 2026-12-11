@@ -1,13 +1,13 @@
 // @ts-check
 import { EM_PRESET, state } from "./state.js";
-import { $, setResultBox } from "./util.js";
+import { $, confirmDiscardChanges, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { loadGrafanaInspect, loadStatus, renderStatus } from "./setup.js";
 import { selectRole } from "./roles.js";
-import { closeNewPlaybookBar, createCustomPlaybook, deleteSelectedPlaybook, openNewPlaybookBar, runSelectedPlaybookInChat, saveSelectedPlaybook } from "./playbooks.js";
+import { closeNewPlaybookBar, createCustomPlaybook, deleteSelectedPlaybook, openDeletePlaybookConfirm, openNewPlaybookBar, runSelectedPlaybookInChat, saveSelectedPlaybook } from "./playbooks.js";
 import { deleteSelectedTicket, loadTickets, openSelectedTicketInChat } from "./tickets.js";
 import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishConfirm, postReview, renderFindings, saveCurrentReview, setVisibleFindingsSelected } from "./reviews.js";
-import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
+import { createNewPreset, deleteSelectedPreset, loadCliModels, openDeletePresetConfirm, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
 import { clearProjectsRoot, handleProjectChecklistChange, pickProjectsRoot, renderProjectChecklist, toggleProjectPopover } from "./projects.js";
 import { applySelectedPostDeployProfile, deleteSelectedPostDeployProfile, openPostDeployInChat, runPostDeployCheck, savePostDeployProfile, setObservabilityMode, stopPostDeployCheck } from "./post-deploy.js";
 import { wireObservabilityEvents } from "./observability.js";
@@ -304,6 +304,10 @@ export function wireEvents() {
   $("btn-sync-plugin").addEventListener("click", () => runPluginSync(false));
   $("btn-sync-plugin-fast").addEventListener("click", () => runPluginSync(true));
 
+  $("grafana-config-form").addEventListener("input", () => {
+    state.dirtyGrafanaConfig = true;
+  });
+
   $("grafana-config-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const box = $("grafana-save-result");
@@ -319,6 +323,7 @@ export function wireEvents() {
           GRAFANA_ORG: $("cfg-org").value.trim(),
         }),
       });
+      state.dirtyGrafanaConfig = false;
       renderStatus(data);
       $("cfg-token").value = "";
       setResultBox(box, "ok", `Saved to ${data.grafana.mcpConfigPath}`);
@@ -427,6 +432,7 @@ export function wireEvents() {
   $("review-overview").addEventListener("input", () => {
     if (state.currentReview) {
       state.currentReview.overview = $("review-overview").value;
+      state.dirtyReview = true;
     }
   });
 
@@ -473,6 +479,12 @@ export function wireEvents() {
 
   $("btn-refresh-cli-models").addEventListener("click", () => loadCliModels(true));
   $("btn-new-preset").addEventListener("click", createNewPreset);
+  // Every control in the preset editor edits the draft (selects fire "change").
+  for (const evName of ["input", "change"]) {
+    $("preset-detail").addEventListener(evName, () => {
+      if (state.presetDraft) state.dirtyPreset = true;
+    });
+  }
   $("preset-name").addEventListener("input", () => {
     if (state.presetDraft) {
       state.presetDraft.name = $("preset-name").value;
@@ -494,7 +506,11 @@ export function wireEvents() {
       $("preset-diff-mode").value === "summary" ? "summary" : "full";
   });
   $("btn-save-preset").addEventListener("click", saveSelectedPreset);
-  $("btn-delete-preset").addEventListener("click", deleteSelectedPreset);
+  $("btn-delete-preset").addEventListener("click", openDeletePresetConfirm);
+  $("btn-cancel-delete-preset").addEventListener("click", () => {
+    $("preset-delete-confirm").hidden = true;
+  });
+  $("btn-confirm-delete-preset").addEventListener("click", deleteSelectedPreset);
   $("btn-use-preset-chat").addEventListener("click", () => {
     const id = state.selectedPresetId || state.presets[0]?.id;
     if (id && state.currentSession) {
@@ -510,7 +526,9 @@ export function wireEvents() {
   $("btn-empty-edit-presets").addEventListener("click", () => state.activateTab?.("tab-presets"));
   $("btn-goto-presets").addEventListener("click", () => {
     const chosenId = $("chat-preset-select").value;
-    if (chosenId) selectPreset(chosenId);
+    if (chosenId && chosenId !== state.selectedPresetId && confirmDiscardChanges(state.dirtyPreset, "preset edits")) {
+      selectPreset(chosenId);
+    }
     state.activateTab?.("tab-presets");
   });
   $("btn-rename-chat").addEventListener("click", () => {
@@ -531,17 +549,25 @@ export function wireEvents() {
   });
   $("btn-delete-chat").addEventListener("click", () => {
     if ($("chat-more-menu")) $("chat-more-menu").hidden = true;
-    deleteCurrentChatSession();
+    if (!state.currentSession) return;
+    $("chat-delete-summary").textContent =
+      `Delete session "${state.currentSession.title || "New Chat"}" and its saved turns?`;
+    $("chat-delete-confirm").hidden = false;
+  });
+  $("btn-cancel-delete-chat").addEventListener("click", () => {
+    $("chat-delete-confirm").hidden = true;
+  });
+  $("btn-confirm-delete-chat").addEventListener("click", () => {
+    $("chat-delete-confirm").hidden = true;
+    deleteCurrentChatSession().catch((err) =>
+      setResultBox($("chat-banner"), "err", err.message)
+    );
   });
   $("btn-save-chat-summary").addEventListener("click", openSaveSummaryPanel);
   $("btn-summary-cancel").addEventListener("click", closeSaveSummaryPanel);
   $("btn-summary-save-memory").addEventListener("click", saveSummaryToMemory);
   $("btn-summary-save-ticket").addEventListener("click", saveSummaryToTicket);
   $("btn-goto-memory").addEventListener("click", () => {
-    const sessDir = state.currentSession?.workspaceDir;
-    if (sessDir && $("workspace-dir")) {
-      $("workspace-dir").value = sessDir;
-    }
     state.activateTab?.("tab-workspace");
     loadWorkspaceMemory().catch(() => {});
     $("workspace-memory-panel")?.scrollIntoView({ block: "start" });
@@ -552,7 +578,12 @@ export function wireEvents() {
   $("btn-cancel-prune-chats").addEventListener("click", () => {
     $("chat-prune-bar").hidden = true;
   });
-  $("btn-reload-memory").addEventListener("click", () => loadWorkspaceMemory());
+  $("btn-reload-memory").addEventListener("click", () => {
+    if (!confirmDiscardChanges(state.dirtyMemory, "memory edits")) return;
+    loadWorkspaceMemory({ force: true }).catch((err) =>
+      setResultBox($("memory-save-result"), "err", err.message)
+    );
+  });
   $("btn-compact-memory").addEventListener("click", compactWorkspaceMemory);
   $("btn-save-memory").addEventListener("click", saveWorkspaceMemory);
   $("memory-editor").addEventListener("input", () => {
@@ -629,6 +660,11 @@ export function wireEvents() {
   });
 
   $("btn-stop-chat").addEventListener("click", async () => {
+    // A post-deploy run shares the busy state but streams its own session.
+    if (!state.chatAbort) {
+      await stopPostDeployCheck();
+      return;
+    }
     const id = state.currentSession?.id;
     if (id) {
       try {
@@ -661,7 +697,11 @@ export function wireEvents() {
     $("playbook-save-result").hidden = true;
   });
   $("btn-save-playbook")?.addEventListener("click", saveSelectedPlaybook);
-  $("btn-delete-playbook")?.addEventListener("click", deleteSelectedPlaybook);
+  $("btn-delete-playbook")?.addEventListener("click", openDeletePlaybookConfirm);
+  $("btn-cancel-delete-playbook")?.addEventListener("click", () => {
+    $("playbook-delete-confirm").hidden = true;
+  });
+  $("btn-confirm-delete-playbook")?.addEventListener("click", deleteSelectedPlaybook);
   $("btn-run-playbook-chat")?.addEventListener("click", runSelectedPlaybookInChat);
   $("btn-new-playbook")?.addEventListener("click", openNewPlaybookBar);
   $("btn-cancel-new-playbook")?.addEventListener("click", closeNewPlaybookBar);

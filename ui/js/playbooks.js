@@ -1,6 +1,6 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, escapeHtml, setResultBox } from "./util.js";
+import { $, confirmDiscardChanges, escapeHtml, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { createNewChatSession } from "./chat.js";
 
@@ -49,7 +49,10 @@ export function renderPlaybooksList() {
       ? "Override"
       : "Default";
     btn.innerHTML = `<span>${escapeHtml(pb.name)}</span><span class="badge ${badgeCls}">${badgeLabel}</span>`;
-    btn.addEventListener("click", () => selectPlaybook(pb.name));
+    btn.addEventListener("click", () => {
+      if (!confirmDiscardChanges(state.dirtyPlaybook, "playbook edits")) return;
+      selectPlaybook(pb.name);
+    });
     list.appendChild(btn);
   }
 }
@@ -61,6 +64,7 @@ export function selectPlaybook(name) {
   state.dirtyPlaybook = false;
   $("playbook-dirty-badge").hidden = true;
   $("playbook-save-result").hidden = true;
+  if ($("playbook-delete-confirm")) $("playbook-delete-confirm").hidden = true;
 
   $("playbook-title").textContent = pb.title || pb.name;
   $("playbook-path-label").textContent = pb.hasOverride
@@ -131,10 +135,21 @@ export async function saveSelectedPlaybook() {
   }
 }
 
+/** Show the inline confirm bar for deleting a custom playbook or resetting an override. */
+export function openDeletePlaybookConfirm() {
+  const pb = state.playbooks.find((p) => p.name === state.selectedPlaybook);
+  if (!pb || !pb.hasOverride) return;
+  $("playbook-delete-summary").textContent = pb.isCustom
+    ? `Delete custom playbook "${pb.name}" from playbooks.local/?`
+    : `Delete the local override for "${pb.name}" and go back to the built-in default?`;
+  $("playbook-delete-confirm").hidden = false;
+}
+
 export async function deleteSelectedPlaybook() {
   if (!state.selectedPlaybook) return;
   const pb = state.playbooks.find((p) => p.name === state.selectedPlaybook);
   const box = $("playbook-save-result");
+  $("playbook-delete-confirm").hidden = true;
   try {
     const data = await apiJson(
       `/api/playbooks/${encodeURIComponent(state.selectedPlaybook)}`,
@@ -184,6 +199,7 @@ export async function createCustomPlaybook() {
     setResultBox(box, "err", "Enter a playbook name (e.g. db-migration).");
     return;
   }
+  if (!confirmDiscardChanges(state.dirtyPlaybook, "playbook edits")) return;
   try {
     const data = await apiJson(
       `/api/playbooks/${encodeURIComponent(rawName)}`,

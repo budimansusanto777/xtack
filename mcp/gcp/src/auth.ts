@@ -7,6 +7,7 @@ export const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
 const EXPIRY_BUFFER_MS = 60_000;
 const TOKEN_REQUEST_TIMEOUT_MS = 30_000;
+export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 const PROJECT_ID_RE = /^[a-z][a-z0-9.:-]{3,62}[a-z0-9]$/;
 
 export function assertProjectId(projectId: string): string {
@@ -15,6 +16,35 @@ export function assertProjectId(projectId: string): string {
     throw new Error(`Invalid GCP project ID: "${trimmed.slice(0, 80)}"`);
   }
   return trimmed;
+}
+
+/** Reads a response body, aborting once it exceeds maxBytes instead of buffering it all. */
+export async function readCappedText(
+  res: HttpFetchResponse,
+  maxBytes: number = MAX_RESPONSE_BYTES
+): Promise<string> {
+  if (!res.body) {
+    // Injected fetch fakes may not expose a stream; still refuse oversized text.
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`Google API response exceeded ${maxBytes} bytes`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.byteLength;
+    if (received > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error(`Google API response exceeded ${maxBytes} bytes`);
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 export async function googleJsonRequest<T>(
@@ -52,7 +82,7 @@ export async function googleJsonRequest<T>(
       ...(bodyStr !== undefined ? { body: bodyStr } : {}),
       signal: controller.signal,
     });
-    const text = await res.text();
+    const text = await readCappedText(res);
     if (!res.ok) {
       let msg = text.slice(0, 500);
       try {
@@ -106,10 +136,15 @@ export interface GcpAuthSummary {
   error: string | null;
 }
 
-export type HttpFetchFn = (
-  input: string,
-  init?: RequestInit
-) => Promise<{ ok: boolean; status: number; statusText: string; text(): Promise<string> }>;
+export interface HttpFetchResponse {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  body?: ReadableStream<Uint8Array> | null;
+  text(): Promise<string>;
+}
+
+export type HttpFetchFn = (input: string, init?: RequestInit) => Promise<HttpFetchResponse>;
 
 export function resolveAdcFilePath(
   env: NodeJS.ProcessEnv = process.env,
@@ -310,7 +345,7 @@ export function createGoogleTokenProvider(options?: {
       body: params.toString(),
       signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
     });
-    const text = await res.text();
+    const text = await readCappedText(res);
     if (!res.ok) {
       throw new Error(`Google OAuth token error (${res.status}): ${text.slice(0, 400)}`);
     }

@@ -267,17 +267,16 @@ export function renderStatus(data) {
 
   $("mcp-config-path").textContent = g.mcpConfigPath;
   $("config-file-badge").textContent = g.mcpConfigExists ? "Local file found" : "Will create on save";
-  $("cfg-url").value = g.url || "";
-  $("cfg-cert").value = g.certPath || "";
-  $("cfg-key").value = g.keyPath || "";
-  $("cfg-ca").value = g.caPath || "";
-  $("cfg-org").value = g.defaultOrg || "";
+  // Refresh and Plugin Sync re-render status; keep Grafana form edits not yet saved.
+  if (!state.dirtyGrafanaConfig) {
+    $("cfg-url").value = g.url || "";
+    $("cfg-cert").value = g.certPath || "";
+    $("cfg-key").value = g.keyPath || "";
+    $("cfg-ca").value = g.caPath || "";
+    $("cfg-org").value = g.defaultOrg || "";
+  }
   $("exports-preview").textContent =
     g.exportsText || "# Save or configure Grafana settings to generate exports.";
-
-  if ($("workspace-dir") && !$("workspace-dir").value) {
-    $("workspace-dir").value = data.defaultWorkspaceDir || data.repoDir;
-  }
 
   const readiness = [
     {

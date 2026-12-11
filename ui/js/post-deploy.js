@@ -425,8 +425,8 @@ export async function runPostDeployCheck() {
         workspaceDir: getPrimaryProjectDir() || undefined,
       }),
     });
+    // Leave state.currentSession alone: the Chat tab keeps the user's open session.
     lastSessionId = created.id;
-    state.currentSession = created;
     const openBtn = $("btn-post-deploy-open-chat");
     if (openBtn) openBtn.hidden = false;
 

@@ -737,13 +737,6 @@ details.drawer[open] > summary {
   color: var(--text);
 }
 
-.panel-grid.two-col {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
-  align-items: start;
-}
-
 .stack-col {
   display: flex;
   flex-direction: column;
@@ -907,20 +900,6 @@ details.drawer[open] > summary {
   border-radius: var(--radius);
   padding: 0.55rem 0.75rem;
   min-width: 0;
-}
-
-.list-row-btn {
-  width: 100%;
-  text-align: left;
-}
-
-.list-row-btn:hover {
-  background: var(--surface-alt);
-}
-
-.list-row-btn[aria-current="true"] {
-  border-color: var(--accent);
-  background: var(--accent-soft);
 }
 
 .list-row-main {
@@ -1425,10 +1404,6 @@ details.drawer[open] > summary {
   padding: 0.65rem;
 }
 
-.no-bottom-margin {
-  margin-bottom: 0;
-}
-
 .chat-panel > .panel-head {
   flex-shrink: 0;
 }
@@ -1814,10 +1789,6 @@ details.drawer[open] > summary {
   padding: 0 0.85rem;
 }
 
-.form-span-2 {
-  grid-column: 1 / -1;
-}
-
 .chat-picker-group {
   display: flex;
   align-items: flex-end;
@@ -1979,7 +1950,6 @@ details.drawer[open] > summary {
     display: none;
   }
 
-  .panel-grid.two-col,
   .roles-layout,
   .form-grid,
   .skill-row,
@@ -2475,6 +2445,16 @@ details.drawer[open] > summary {
   justify-content: space-between;
   gap: 0.75rem;
   flex-wrap: wrap;
+}
+
+.obs-head-top > div:first-child {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.obs-controls {
+  flex: 0 1 auto;
+  justify-content: flex-end;
 }
 
 .obs-scope-bar {

@@ -50,7 +50,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   for pkg in phabricator grafana gcp; do
     pkg_dir="${REPO_DIR}/mcp/${pkg}"
     if [[ ! -d "${pkg_dir}/node_modules" ]]; then
-      npm --prefix "$pkg_dir" install
+      npm --prefix "$pkg_dir" ci --no-audit --no-fund
     fi
     npm --prefix "$pkg_dir" run build
   done

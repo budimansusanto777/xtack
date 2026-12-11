@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createChatController } from "./chat.mjs";
 import { createClients } from "./lib/clients.mjs";
-import { checkRequestOrigin, sendJson, sendText } from "./lib/http.mjs";
+import { checkRequestOrigin, sendError, sendJson, sendText } from "./lib/http.mjs";
 import { createProjects } from "./lib/projects.mjs";
 import { createChatRoutes } from "./routes/chat.mjs";
 import { createConfigRoutes } from "./routes/config.mjs";
@@ -139,14 +139,26 @@ export function createAppHandler(options = {}) {
 
       return sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
-      const status =
-        typeof err?.status === "number" && err.status >= 400 ? err.status : 500;
-      return sendJson(res, status, {
-        error: err instanceof Error ? err.message : String(err),
-        ...(err?.currentVersion ? { currentVersion: err.currentVersion } : {}),
-      });
+      // An SSE route may have sent headers already; sendError handles both cases.
+      return sendError(res, err);
     }
   }
+}
+
+/**
+ * node:http server for the app handler. The final .catch keeps any request
+ * failure from becoming an unhandled rejection, which would kill the server.
+ */
+export function createHttpServer(handler) {
+  const server = http.createServer((req, res) => {
+    Promise.resolve()
+      .then(() => handler(req, res))
+      .catch((err) => sendError(res, err));
+  });
+  // Long-running SSE chat turns can exceed Node's default 5-minute requestTimeout.
+  server.requestTimeout = 0;
+  server.setTimeout(0);
+  return server;
 }
 
 if (
@@ -156,10 +168,7 @@ if (
   const port = Number(process.env.XTACK_UI_PORT) || 4317;
   const host = "127.0.0.1";
   const handler = createAppHandler();
-  const server = http.createServer(handler);
-  // Long-running SSE chat turns can exceed Node's default 5-minute requestTimeout.
-  server.requestTimeout = 0;
-  server.setTimeout(0);
+  const server = createHttpServer(handler);
   server.listen(port, host, () => {
     console.log(`xtack workbench running at http://${host}:${port}`);
   });
