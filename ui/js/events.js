@@ -10,6 +10,7 @@ import { addressReviewComments, deleteCurrentReview, loadReviews, openPublishCon
 import { createNewPreset, deleteSelectedPreset, loadCliModels, saveSelectedPreset, selectPreset, switchDraftEngine } from "./presets.js";
 import { clearProjectsRoot, handleProjectChecklistChange, pickProjectsRoot, renderProjectChecklist, toggleProjectPopover } from "./projects.js";
 import { applySelectedPostDeployProfile, deleteSelectedPostDeployProfile, openPostDeployInChat, runPostDeployCheck, savePostDeployProfile, setObservabilityMode, stopPostDeployCheck } from "./post-deploy.js";
+import { wireObservabilityEvents } from "./observability.js";
 import { compactWorkspaceMemory, loadWorkspaceMemory, saveWorkspaceMemory } from "./memory.js";
 import { closeSaveSummaryPanel, createNewChatSession, deleteCurrentChatSession, executePruneChats, openChatRenameBar, openSaveSummaryPanel, queueChatAttachments, refreshPrunePreview, renderChatHeader, saveChatRename, saveSummaryToMemory, saveSummaryToTicket, sendChatTurn, syncChatPresetOptions, togglePruneBar } from "./chat.js";
 
@@ -652,6 +653,7 @@ export function wireEvents() {
   $("btn-delete-pd-profile")?.addEventListener("click", deleteSelectedPostDeployProfile);
   $("btn-stop-post-deploy")?.addEventListener("click", stopPostDeployCheck);
   $("btn-post-deploy-open-chat")?.addEventListener("click", openPostDeployInChat);
+  wireObservabilityEvents();
 
   $("playbook-editor")?.addEventListener("input", () => {
     state.dirtyPlaybook = true;

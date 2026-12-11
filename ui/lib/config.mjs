@@ -300,3 +300,23 @@ export function validateGrafanaPayload(body) {
   if (org) out.GRAFANA_ORG = org;
   return out;
 }
+
+export function readSettingsJson(installDir) {
+  const settingsPath = path.join(installDir, "settings.local.json");
+  if (!fs.existsSync(settingsPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function writeSettingsJson(installDir, next) {
+  fs.mkdirSync(installDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(installDir, "settings.local.json"),
+    JSON.stringify(next, null, 2) + "\n",
+    "utf8"
+  );
+}

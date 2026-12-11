@@ -52,6 +52,14 @@ export function initTabs() {
       const panel = $(tab.getAttribute("aria-controls"));
       panel.hidden = !active;
     }
+    window.dispatchEvent(
+      new CustomEvent("xtack:tab-changed", {
+        detail: {
+          tabId: targetTab.id,
+          panelId: targetTab.getAttribute("aria-controls"),
+        },
+      })
+    );
     if (focusTab) targetTab.focus();
   };
 

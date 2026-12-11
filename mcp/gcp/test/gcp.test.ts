@@ -172,7 +172,7 @@ test("ADC authorized_user and service_account auth resolve and cache tokens", as
   }
 });
 
-test("BigQuery client dry-runs first, enforces 100 GiB cost gate, and sends maximumBytesBilled", async () => {
+test("BigQuery client dry-runs first, enforces 20 GiB cost gate, and sends maximumBytesBilled", async () => {
   const requests: Array<{ url: string; body: Record<string, unknown> }> = [];
   let scanBytes = "5368709120"; // 5 GiB
   let statementType = "SELECT";
@@ -239,7 +239,7 @@ test("BigQuery client dry-runs first, enforces 100 GiB cost gate, and sends maxi
     dryRun: true,
     query: { query: "SELECT count(*) AS cnt FROM ds.t", useLegacySql: false },
   });
-  // Estimate plus 10% headroom, below the 100 GiB gate.
+  // Estimate plus 10% headroom, below the 20 GiB gate.
   assert.equal(requests[1].body.maximumBytesBilled, String(Math.ceil(5368709120 * 1.1)));
   assert.equal(requests[1].body.timeoutMs, 30_000);
 
@@ -268,19 +268,19 @@ test("BigQuery client dry-runs first, enforces 100 GiB cost gate, and sends maxi
 
   // Raising max_bytes_billed above the gate requires confirm_large_scan.
   requests.length = 0;
-  const raised = await bq.query({ sql: "SELECT 1", maxBytesBilled: 500 * 1024 ** 3 });
+  const raised = await bq.query({ sql: "SELECT 1", maxBytesBilled: 25 * 1024 ** 3 });
   assert.equal(raised.executed, false);
   assert.equal(raised.requiresConfirmation, true);
   assert.equal(requests.length, 1);
   const raisedOk = await bq.query({
     sql: "SELECT 1",
-    maxBytesBilled: 500 * 1024 ** 3,
+    maxBytesBilled: 25 * 1024 ** 3,
     confirmLargeScan: true,
   });
   assert.equal(raisedOk.executed, true);
 
-  // Above 100 GiB pauses without executing until confirm_large_scan=true.
-  scanBytes = String(150 * 1024 ** 3);
+  // Above 20 GiB pauses without executing until confirm_large_scan=true.
+  scanBytes = String(25 * 1024 ** 3);
   requests.length = 0;
   const gated = await bq.query({ sql: "SELECT * FROM ds.huge LIMIT 10" });
   assert.equal(gated.executed, false);
@@ -293,13 +293,13 @@ test("BigQuery client dry-runs first, enforces 100 GiB cost gate, and sends maxi
   });
   assert.equal(confirmed.executed, true);
   assert.equal(requests.length, 3);
-  assert.equal(requests[2].body.maximumBytesBilled, String(Math.ceil(150 * 1024 ** 3 * 1.1)));
+  assert.equal(requests[2].body.maximumBytesBilled, String(Math.ceil(25 * 1024 ** 3 * 1.1)));
 
   // A confirmed scan above an explicit cap is still refused (cap is never exceeded).
   requests.length = 0;
   const overCap = await bq.query({
     sql: "SELECT * FROM ds.huge LIMIT 10",
-    maxBytesBilled: 120 * 1024 ** 3,
+    maxBytesBilled: 22 * 1024 ** 3,
     confirmLargeScan: true,
   });
   assert.equal(overCap.executed, false);
@@ -410,6 +410,86 @@ test("GCP client redacts PII/secrets in logs and formats metrics/PromQL", async 
     () => gcp.fetchLogs({ projectId: "example-prod", filter: "true) OR (true" }),
     /unbalanced/
   );
+  await assert.rejects(
+    () => gcp.fetchLogs({ projectId: "example-prod", filter: "a".repeat(2001) }),
+    /exceeds 2000 characters/
+  );
+  await assert.rejects(
+    () =>
+      gcp.fetchLogs({
+        projectId: "example-prod",
+        startTime: "2026-11-20T00:00:00Z",
+        endTime: "2026-12-04T12:00:00Z",
+      }),
+    /7-day limit/
+  );
+  await assert.rejects(
+    () =>
+      gcp.fetchMetrics({
+        projectId: "example-prod",
+        filter: 'metric.type="compute.googleapis.com/instance/cpu/utilization"',
+        startTime: "2026-11-20T00:00:00Z",
+        endTime: "2026-12-04T12:00:00Z",
+      }),
+    /7-day limit/
+  );
+
+  // High-cardinality metrics/PromQL payloads are sorted largest average first and capped to 20 KiB.
+  const manyClient = createGcpClient({
+    tokenProvider: {
+      async getAccessToken() {
+        return { accessToken: "ya29.gcp" };
+      },
+    },
+    nowFn: () => Date.parse("2026-12-04T12:00:00Z"),
+    fetchFn: async (url) => {
+      if (url.includes("/timeSeries")) {
+        const timeSeries = Array.from({ length: 20 }, (_, i) => ({
+          metric: { type: "custom.googleapis.com/big", labels: { idx: String(i), pad: "x".repeat(1200) } },
+          resource: { type: "k8s_container", labels: { pod: `pod-${i}` } },
+          unit: "1",
+          points: [{ interval: { endTime: "2026-12-04T12:00:00Z" }, value: { doubleValue: i + 1 } }],
+        }));
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          async text() {
+            return JSON.stringify({ timeSeries });
+          },
+        };
+      }
+      const result = Array.from({ length: 20 }, (_, i) => ({
+        metric: { pod: `pod-${i}`, pad: "y".repeat(1200) },
+        values: [[1700000000, String(i + 1)]],
+      }));
+      return {
+        ok: true,
+        status: 200,
+        statusText: "OK",
+        async text() {
+          return JSON.stringify({ status: "success", data: { resultType: "matrix", result } });
+        },
+      };
+    },
+  });
+
+  const cappedMetrics = await manyClient.fetchMetrics({
+    projectId: "example-prod",
+    filter: 'metric.type="custom.googleapis.com/big"',
+  });
+  assert.equal(cappedMetrics.totalSeries, 20);
+  assert.ok(cappedMetrics.omittedSeries > 0);
+  assert.equal(cappedMetrics.series[0].summary?.avg, 20);
+  assert.ok(Buffer.byteLength(JSON.stringify(cappedMetrics.series), "utf8") <= 22 * 1024);
+
+  const cappedProm = await manyClient.queryPromql({
+    projectId: "example-prod",
+    query: "up",
+  });
+  assert.equal(cappedProm.totalSeries, 20);
+  assert.ok(cappedProm.omittedSeries > 0);
+  assert.equal((cappedProm.result[0].metric as Record<string, string>).pod, "pod-19");
 
   const projects = await gcp.listProjects();
   assert.equal(projects.projects[0].projectId, "example-prod");

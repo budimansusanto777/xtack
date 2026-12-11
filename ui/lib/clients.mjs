@@ -269,6 +269,19 @@ export function createClients(ctx) {
     return mod.createGrafanaClient(config);
   }
 
+  async function createGcpClient() {
+    if (options.gcpClientFactory) {
+      return options.gcpClientFactory();
+    }
+    const authMod = await loadGcpAuthMod();
+    const clientMod = await loadGcpClientMod();
+    const tokenProvider = authMod.createGoogleTokenProvider({
+      env: getMergedGcpEnv(),
+      homeDir,
+    });
+    return clientMod.createGcpClient({ tokenProvider });
+  }
+
   async function getPhabStatus() {
     try {
       const mod = await loadPhabMod();
@@ -476,6 +489,7 @@ export function createClients(ctx) {
     createGitHubClient,
     createPhabClient,
     createGrafana,
+    createGcpClient,
     getMergedGcpEnv,
     runInstallScript,
     buildStatusPayload,

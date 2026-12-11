@@ -1,0 +1,403 @@
+// @ts-check
+import fs from "node:fs";
+import path from "node:path";
+import {
+  getGrafanaEnv,
+  readSettingsJson,
+  writeSettingsJson,
+} from "../lib/config.mjs";
+import { readJsonBody, sendJson } from "../lib/http.mjs";
+import {
+  VALID_WATCH_KINDS,
+  collectGcpSignals,
+  collectGrafanaSignals,
+  evaluateSweep,
+  extractPromVector,
+  normalizeScope,
+  normalizeWatchItem,
+  resolveWatchlist,
+} from "../lib/observability.mjs";
+
+/**
+ * Observability routes: scoped 5m/1m sweep, discovery, stateful rules, and watchlist.
+ * @param {any} ctx
+ */
+export function createObservabilityRoutes(ctx) {
+  const { env, installDir, nowFn, clients } = ctx;
+  const watchStatePath = path.join(installDir, "watch-state.local.json");
+
+  function readWatchState() {
+    if (!fs.existsSync(watchStatePath)) {
+      return {
+        schemaVersion: 1,
+        sweepNumber: 0,
+        lastSweepAt: null,
+        rulesById: {},
+        lastSignals: { kubeEvents: [], pubsub: [], sql: [], redis: [], errors: [] },
+      };
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(watchStatePath, "utf8"));
+      return parsed && typeof parsed === "object"
+        ? parsed
+        : { schemaVersion: 1, sweepNumber: 0, lastSweepAt: null, rulesById: {} };
+    } catch {
+      return { schemaVersion: 1, sweepNumber: 0, lastSweepAt: null, rulesById: {} };
+    }
+  }
+
+  function writeWatchState(next) {
+    fs.mkdirSync(installDir, { recursive: true });
+    fs.writeFileSync(watchStatePath, JSON.stringify(next, null, 2) + "\n", "utf8");
+  }
+
+  function getScopeAndWatchlist() {
+    const settings = readSettingsJson(installDir);
+    const defaultOrg = getGrafanaEnv(installDir, env).env.GRAFANA_ORG || "";
+    const scope = normalizeScope(settings.observabilityScope, defaultOrg);
+    const watchlist = resolveWatchlist(settings);
+    return { settings, scope, watchlist };
+  }
+
+  /** @type {Promise<any> | null} */
+  let inFlightSweep = null;
+
+  function buildSnapshotPayload(watchState, overrides = {}) {
+    const { scope, watchlist } = getScopeAndWatchlist();
+    const sig = watchState.lastSignals || {};
+    const rules = Object.values(watchState.rulesById || {}).sort((a, b) => {
+      const rank = { FIRING: 0, INVESTIGATING: 1, MUTED: 2, OK: 3 };
+      const ra = rank[a?.state] ?? 9;
+      const rb = rank[b?.state] ?? 9;
+      if (ra !== rb) return ra - rb;
+      return String(a?.service || "").localeCompare(String(b?.service || ""));
+    });
+    return {
+      sweepNumber: Number(watchState.sweepNumber || 0),
+      lastSweepAt: watchState.lastSweepAt || null,
+      scope,
+      watchlist,
+      rules,
+      kubeEvents: Array.isArray(sig.kubeEvents) ? sig.kubeEvents : [],
+      pubsub: Array.isArray(sig.pubsub) ? sig.pubsub : [],
+      sql: Array.isArray(sig.sql) ? sig.sql : [],
+      redis: Array.isArray(sig.redis) ? sig.redis : [],
+      errors: Array.isArray(sig.errors) ? sig.errors : [],
+      inFlight: Boolean(inFlightSweep),
+      ...overrides,
+    };
+  }
+
+  async function runSweepOnce(bodyOverride) {
+    const { scope } = getScopeAndWatchlist();
+    const effectiveScope =
+      bodyOverride && typeof bodyOverride === "object" && (bodyOverride.namespaces || bodyOverride.gcpProjects || bodyOverride.org !== undefined)
+        ? normalizeScope({ ...scope, ...bodyOverride }, scope.org)
+        : scope;
+
+    const errors = [];
+    let grafanaResult = { kubeEvents: [], redis: [], grafanaAlerts: [], errors: [] };
+    let gcpResult = { pubsub: [], sql: [], errors: [] };
+
+    const tasks = [];
+
+    tasks.push(
+      (async () => {
+        let gClient;
+        try {
+          const gEnv = getGrafanaEnv(installDir, env).env;
+          gClient = await clients.createGrafana(gEnv);
+          grafanaResult = await collectGrafanaSignals(gClient, {
+            org: effectiveScope.org || undefined,
+            namespaces: effectiveScope.namespaces,
+          });
+          errors.push(...grafanaResult.errors);
+        } catch (err) {
+          if (effectiveScope.namespaces.length > 0) {
+            errors.push(
+              `Grafana sweep skipped: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        } finally {
+          gClient?.close?.();
+        }
+      })()
+    );
+
+    if (effectiveScope.gcpProjects.length > 0) {
+      tasks.push(
+        (async () => {
+          try {
+            const gcpClient = await clients.createGcpClient();
+            gcpResult = await collectGcpSignals(gcpClient, {
+              gcpProjects: effectiveScope.gcpProjects,
+            });
+            errors.push(...gcpResult.errors);
+          } catch (err) {
+            errors.push(
+              `GCP sweep skipped: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+        })()
+      );
+    }
+
+    await Promise.all(tasks);
+
+    const prevState = readWatchState();
+    const evaluated = evaluateSweep({
+      prevState,
+      signals: {
+        kubeEvents: grafanaResult.kubeEvents,
+        redis: grafanaResult.redis,
+        grafanaAlerts: grafanaResult.grafanaAlerts,
+        pubsub: gcpResult.pubsub,
+        sql: gcpResult.sql,
+      },
+      nowMs: nowFn(),
+    });
+
+    const nextWatchState = {
+      ...evaluated.nextState,
+      lastSignals: {
+        kubeEvents: evaluated.kubeEvents,
+        pubsub: evaluated.pubsub,
+        sql: evaluated.sql,
+        redis: evaluated.redis,
+        errors,
+      },
+    };
+    writeWatchState(nextWatchState);
+    return buildSnapshotPayload(nextWatchState, {
+      newlyEligibleRules: evaluated.newlyEligibleRules,
+    });
+  }
+
+  /** @returns {Promise<boolean>} */
+  return async function handle(req, res, { method, pathname, reqUrl }) {
+    if (method === "GET" && pathname === "/api/observability/config") {
+      const { scope, watchlist } = getScopeAndWatchlist();
+      return sendJson(res, 200, { scope, watchlist });
+    }
+
+    if (method === "PUT" && pathname === "/api/observability/config") {
+      const body = await readJsonBody(req);
+      const existing = readSettingsJson(installDir);
+      const defaultOrg = getGrafanaEnv(installDir, env).env.GRAFANA_ORG || "";
+      const prevScope = normalizeScope(existing.observabilityScope, defaultOrg);
+      const nextScope = normalizeScope({ ...prevScope, ...(body || {}) }, defaultOrg);
+      writeSettingsJson(installDir, {
+        ...existing,
+        schemaVersion: existing.schemaVersion || 1,
+        observabilityScope: nextScope,
+      });
+      return sendJson(res, 200, {
+        scope: nextScope,
+        watchlist: resolveWatchlist(existing),
+      });
+    }
+
+    if (method === "GET" && pathname === "/api/observability/watchlist") {
+      const { watchlist } = getScopeAndWatchlist();
+      return sendJson(res, 200, { watchlist });
+    }
+
+    if (method === "PUT" && pathname === "/api/observability/watchlist") {
+      const body = await readJsonBody(req);
+      const name = String(body?.name || "").trim();
+      if (!name) {
+        return sendJson(res, 400, { error: "Service or resource name is required." });
+      }
+      const kind = String(body?.kind || "k8s").trim().toLowerCase();
+      if (!VALID_WATCH_KINDS.has(kind)) {
+        return sendJson(res, 400, {
+          error: "Invalid kind. Use one of: k8s, pubsub, sql, redis.",
+        });
+      }
+      const item = normalizeWatchItem({
+        name,
+        kind,
+        scope: body?.scope,
+        repo: body?.repo,
+        origin: body?.origin || "manual",
+        updatedAt: new Date(nowFn()).toISOString(),
+      });
+      const existing = readSettingsJson(installDir);
+      const current = resolveWatchlist(existing);
+      const nextList = [item, ...current.filter((w) => w.id !== item.id)];
+      writeSettingsJson(installDir, {
+        ...existing,
+        schemaVersion: existing.schemaVersion || 1,
+        watchlistServices: nextList,
+      });
+      return sendJson(res, 200, { item, watchlist: nextList });
+    }
+
+    const delWatchMatch =
+      method === "DELETE"
+        ? pathname.match(/^\/api\/observability\/watchlist\/([^/]+)$/)
+        : null;
+    if (delWatchMatch) {
+      const targetId = decodeURIComponent(delWatchMatch[1]).toLowerCase();
+      const existing = readSettingsJson(installDir);
+      const current = resolveWatchlist(existing);
+      const nextList = current.filter(
+        (w) => w.id.toLowerCase() !== targetId && w.name.toLowerCase() !== targetId
+      );
+      writeSettingsJson(installDir, {
+        ...existing,
+        schemaVersion: existing.schemaVersion || 1,
+        watchlistServices: nextList,
+      });
+      return sendJson(res, 200, { watchlist: nextList });
+    }
+
+    if (method === "GET" && pathname === "/api/observability/discover") {
+      const defaultOrg = getGrafanaEnv(installDir, env).env.GRAFANA_ORG || "";
+      const orgParam = (reqUrl.searchParams.get("org") || defaultOrg).trim() || undefined;
+      /** @type {any[]} */
+      let orgs = [];
+      /** @type {string[]} */
+      let namespaces = [];
+      /** @type {any[]} */
+      let gcpProjects = [];
+      /** @type {string[]} */
+      const errors = [];
+
+      const [grafRes, gcpRes] = await Promise.allSettled([
+        (async () => {
+          let gClient;
+          try {
+            const gEnv = getGrafanaEnv(installDir, env).env;
+            gClient = await clients.createGrafana(gEnv);
+            orgs = await gClient.listOrgs();
+            let nsVec = [];
+            try {
+              const nsResp = await gClient.queryPrometheus({
+                org: orgParam,
+                query: "group by (namespace) (kube_namespace_status_phase)",
+              });
+              nsVec = extractPromVector(nsResp);
+            } catch {
+              const podResp = await gClient.queryPrometheus({
+                org: orgParam,
+                query: "group by (namespace) (kube_pod_info)",
+              });
+              nsVec = extractPromVector(podResp);
+            }
+            if (nsVec.length === 0) {
+              const podResp = await gClient.queryPrometheus({
+                org: orgParam,
+                query: "group by (namespace) (kube_pod_info)",
+              });
+              nsVec = extractPromVector(podResp);
+            }
+            const nsSet = new Set();
+            for (const row of nsVec) {
+              const ns = String(row.metric?.namespace || "").trim();
+              if (ns) nsSet.add(ns);
+            }
+            namespaces = Array.from(nsSet).sort((a, b) => a.localeCompare(b));
+          } finally {
+            gClient?.close?.();
+          }
+        })(),
+        (async () => {
+          const gcpClient = await clients.createGcpClient();
+          const projResp = await gcpClient.listProjects({ pageSize: 50 });
+          gcpProjects = (projResp?.projects || []).map((p) => ({
+            projectId: p.projectId || "",
+            name: p.name || p.projectId || "",
+          })).filter((p) => p.projectId);
+        })(),
+      ]);
+
+      if (grafRes.status === "rejected") {
+        errors.push(
+          `Grafana discovery: ${grafRes.reason?.message || String(grafRes.reason)}`
+        );
+      }
+      if (gcpRes.status === "rejected") {
+        errors.push(
+          `GCP discovery: ${gcpRes.reason?.message || String(gcpRes.reason)}`
+        );
+      }
+
+      return sendJson(res, 200, { orgs, namespaces, gcpProjects, errors });
+    }
+
+    if (method === "GET" && pathname === "/api/observability/state") {
+      return sendJson(res, 200, buildSnapshotPayload(readWatchState()));
+    }
+
+    if (method === "POST" && pathname === "/api/observability/sweep") {
+      const body = await readJsonBody(req);
+      if (!inFlightSweep) {
+        inFlightSweep = runSweepOnce(body).finally(() => {
+          inFlightSweep = null;
+        });
+      }
+      const snapshot = await inFlightSweep;
+      return sendJson(res, 200, snapshot);
+    }
+
+    const ruleActionMatch =
+      method === "POST"
+        ? pathname.match(/^\/api\/observability\/rules\/([^/]+)\/action$/)
+        : null;
+    if (ruleActionMatch) {
+      const ruleId = decodeURIComponent(ruleActionMatch[1]);
+      const body = await readJsonBody(req);
+      const action = String(body?.action || "").trim().toLowerCase();
+      const validActions = new Set(["mute", "unmute", "resolve", "link-session"]);
+      if (!validActions.has(action)) {
+        return sendJson(res, 400, {
+          error: "Invalid rule action. Use mute, unmute, resolve, or link-session.",
+        });
+      }
+
+      const watchState = readWatchState();
+      const rulesById =
+        watchState.rulesById && typeof watchState.rulesById === "object"
+          ? { ...watchState.rulesById }
+          : {};
+      const existingRule = rulesById[ruleId];
+      if (!existingRule) {
+        return sendJson(res, 404, { error: `Rule not found: ${ruleId}` });
+      }
+
+      const nowMs = nowFn();
+      const updated = { ...existingRule };
+      if (action === "mute") {
+        const mins = Math.min(1440, Math.max(5, Number(body?.durationMinutes) || 60));
+        updated.mutedUntil = nowMs + mins * 60_000;
+        updated.state = "MUTED";
+        updated.cooldownNote = `Muted (${mins}m left)`;
+      } else if (action === "unmute") {
+        updated.mutedUntil = 0;
+        updated.state = updated.consecutiveSweeps >= (updated.requiredSweeps || 1) ? "FIRING" : "OK";
+        updated.cooldownNote = updated.state === "FIRING" ? "Eligible for AI trigger" : "Nominal";
+      } else if (action === "resolve") {
+        updated.mutedUntil = 0;
+        updated.consecutiveSweeps = 0;
+        updated.state = "OK";
+        updated.cooldownNote = "Marked resolved";
+      } else if (action === "link-session") {
+        const sessionId = String(body?.sessionId || "").trim();
+        updated.state = "INVESTIGATING";
+        updated.lastTriggeredAt = nowMs;
+        updated.lastSessionId = sessionId || updated.lastSessionId || null;
+        updated.cooldownNote = sessionId
+          ? `Investigating (${sessionId})`
+          : "Layer 2 running";
+      }
+
+      rulesById[ruleId] = updated;
+      const nextWatchState = { ...watchState, rulesById };
+      writeWatchState(nextWatchState);
+      return sendJson(res, 200, buildSnapshotPayload(nextWatchState));
+    }
+
+    return false;
+  };
+}

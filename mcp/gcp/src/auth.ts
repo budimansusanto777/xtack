@@ -63,7 +63,15 @@ export async function googleJsonRequest<T>(
       } catch {
         // Keep trimmed raw text when error body is not JSON.
       }
-      throw new Error(`Google API error (${res.status} ${res.statusText}): ${msg}`);
+      let hint = "";
+      if (res.status === 403) {
+        hint =
+          " (Check VPN / VPC-SC perimeter access and required read-only IAM roles such as roles/logging.viewer, roles/monitoring.viewer, roles/bigquery.jobUser + roles/bigquery.dataViewer, or roles/cloudsql.viewer.)";
+      } else if (res.status === 429) {
+        hint =
+          " (Rate limited; do not retry immediately. Narrow the time window, add label filters, or aggregate with sum by / reducer.)";
+      }
+      throw new Error(`Google API error (${res.status} ${res.statusText}): ${msg}${hint}`);
     }
     return (text.trim() ? JSON.parse(text) : {}) as T;
   } finally {

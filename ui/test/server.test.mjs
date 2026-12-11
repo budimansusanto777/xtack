@@ -8,6 +8,7 @@ import { PassThrough, Readable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  buildHybridHandoff,
   normalizeCliStreamLine,
   parseAgyModels,
   pickHybridEngine,
@@ -28,6 +29,7 @@ import {
 } from "../routes/reviews.mjs";
 import { findEditedSinceDraft } from "../js/reviews.js";
 import { buildInvestigatePrompt, buildPostDeployPrompt } from "../js/post-deploy.js";
+import { evaluateSweep } from "../lib/observability.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_REPO_DIR = path.resolve(__dirname, "../..");
@@ -77,10 +79,12 @@ async function invoke(handler, method, urlPath, body, reqHeaders = LOCAL_HEADERS
     });
   });
 
-  const text = Buffer.concat(chunks).toString("utf8");
+  const buffer = Buffer.concat(chunks);
+  const text = buffer.toString("utf8");
   return {
     status: statusCode,
     headers,
+    buffer,
     text,
     json: () => JSON.parse(text),
   };
@@ -182,7 +186,16 @@ test("static UI assets return 200 with expected content types", async () => {
     const html = await invoke(handler, "GET", "/");
     assert.equal(html.status, 200);
     assert.match(html.headers["Content-Type"], /text\/html/);
-    assert.match(html.text, /xtack Workbench/);
+    assert.match(html.text, /<title>xtack<\/title>/);
+    assert.match(html.text, /\/favicon\.png/);
+    assert.doesNotMatch(html.text, /brand-mark/);
+
+    for (const iconPath of ["/favicon.png", "/favicon.ico"]) {
+      const icon = await invoke(handler, "GET", iconPath);
+      assert.equal(icon.status, 200);
+      assert.equal(icon.headers["Content-Type"], "image/png");
+      assert.deepEqual([...icon.buffer.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+    }
 
     const css = await invoke(handler, "GET", "/styles.css");
     assert.equal(css.status, 200);
@@ -2661,12 +2674,19 @@ test("pickHybridEngine routes MCP turns to agy and non-MCP turns to claude", () 
   assert.equal(pickHybridEngine("/xtack-post-deploy service=bureau old=v1 new=v2"), "agy");
   assert.equal(pickHybridEngine("/xtack-review-pr D12345"), "agy");
   assert.equal(pickHybridEngine("/xtack-create-ticket timeout bug"), "agy");
+  assert.equal(pickHybridEngine("create ticket"), "agy");
+  assert.equal(pickHybridEngine("buat tiket untuk OOMKilled ini"), "agy");
+  assert.equal(pickHybridEngine("bikin ticket baru dari hasil ini"), "agy");
   assert.equal(pickHybridEngine("cek alert grafana untuk T12345"), "agy");
   assert.equal(pickHybridEngine("query bigquery table orders"), "agy");
   assert.equal(pickHybridEngine("review D98765 please"), "agy");
+  assert.equal(pickHybridEngine("1", "agy"), "agy");
+  assert.equal(pickHybridEngine("confirm", "agy"), "agy");
+  assert.equal(pickHybridEngine("ya boleh", "agy"), "agy");
 
   assert.equal(pickHybridEngine("/xtack-review-pr #123"), "claude");
   assert.equal(pickHybridEngine("refactor retry logic in service"), "claude");
+  assert.equal(pickHybridEngine("refactor retry logic in service", "agy"), "claude");
   assert.equal(pickHybridEngine("explain how auth middleware works"), "claude");
   assert.equal(pickHybridEngine("add unit test for parser"), "claude");
 });
@@ -2816,8 +2836,40 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
       spawned[0].args[spawned[0].args.indexOf("--settings") + 1]
     );
     assert.ok(
-      agySettings.permissions.allow.some((r) => /write_file\(.*reviews\.local\/\*\*\)/.test(r)),
+      spawned[0].args.includes("--sandbox"),
+      "agy headless turn should enable --sandbox"
+    );
+    assert.equal(agySettings.toolPermission, "proceed-in-sandbox");
+    assert.equal(agySettings.enableTerminalSandbox, true);
+    assert.ok(
+      agySettings.permissions.allow.some((r) =>
+        /read_file\(.*\.gemini\/antigravity-cli\/brain\)$/.test(r)
+      ),
+      "agy --settings should allow reading oversized step output files under antigravity-cli/brain"
+    );
+    assert.ok(
+      agySettings.permissions.allow.some((r) => /write_file\(.*reviews\.local\)$/.test(r)),
       "agy --settings should allow write_file inside reviews.local"
+    );
+    const gitRegex =
+      "regex:git(\\s+-C\\s+\\S+)?\\s+(status|log|diff|show|branch|rev-parse|ls-files)(\\s.*)?";
+    assert.ok(
+      agySettings.permissions.allow.includes(`command(${gitRegex})`),
+      "agy --settings should allow read-only git in sandbox"
+    );
+    assert.ok(
+      agySettings.permissions.allow.includes(`unsandboxed(${gitRegex})`),
+      "agy --settings should allow read-only git unsandboxed"
+    );
+    const ghRegex =
+      "regex:gh\\s+(pr\\s+(view|diff|list|checks|status)|issue\\s+(view|list)|repo\\s+view|search\\s+(prs|issues)|auth\\s+status)(\\s.*)?";
+    assert.ok(
+      agySettings.permissions.allow.includes(`unsandboxed(${ghRegex})`),
+      "agy --settings should allow read-only gh subcommands unsandboxed"
+    );
+    assert.equal(
+      agySettings.permissions.allow.some((r) => /git push|gh pr (create|merge)|\brm\b/.test(r)),
+      false
     );
     const expectedMcpAllow = [
       "mcp(xtack_xtack-grafana/*)",
@@ -2825,6 +2877,8 @@ test("hybrid preset routes turns across agy and claude, preserves per-engine res
       "mcp(xtack_xtack-phabricator/phab_get_task)",
       "mcp(xtack_xtack-phabricator/phab_search_tasks)",
       "mcp(xtack_xtack-phabricator/phab_get_diff)",
+      `read_file(${fs.realpathSync(fx.installDir)})`,
+      `read_file(${fs.realpathSync(fx.repoDir)})`,
       "mcp(xtack_xtack-phabricator/phab_create_task)",
     ];
     for (const rule of expectedMcpAllow) {
@@ -3070,11 +3124,11 @@ test("multi-workspace chat sessions persist workspaceDirs and pass all selected 
     assert.match(agyPrompt, /\[xtack selected repositories \(2\):/);
     const settingsObj = JSON.parse(agyArgs[agyArgs.indexOf("--settings") + 1]);
     assert.equal(
-      settingsObj.permissions.allow.includes(`write_file(${fs.realpathSync(repoA)}/**)`),
+      settingsObj.permissions.allow.includes(`write_file(${fs.realpathSync(repoA)})`),
       true
     );
     assert.equal(
-      settingsObj.permissions.allow.includes(`write_file(${fs.realpathSync(repoB)}/**)`),
+      settingsObj.permissions.allow.includes(`write_file(${fs.realpathSync(repoB)})`),
       true
     );
 
@@ -3442,4 +3496,347 @@ test("agy tool error capture marks empty failed turns as ERROR with MCP details 
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }
+});
+
+test("evaluateSweep detects ReplicaFailure, Pub/Sub rising vs draining suppression, and cooldown", () => {
+  const t0 = Date.UTC(2026, 11, 9, 12, 0, 0);
+  const signals1 = {
+    kubeEvents: [
+      {
+        kind: "ReplicaFailure",
+        namespace: "tmf-workflow-prod",
+        workload: "mmdwautoapprovetmf",
+        pod: "mmdwautoapprovetmf",
+        restarts: 0,
+        value: 1,
+        details: "Deployment mmdwautoapprovetmf ReplicaFailure=true",
+      },
+    ],
+    pubsub: [
+      {
+        project: "tmf-prod",
+        subscription: "athena-auto-approve-sub",
+        undelivered: 20_000,
+        oldestUnackedSec: 120,
+      },
+      {
+        project: "tmf-prod",
+        subscription: "draining-dlq",
+        undelivered: 40_000,
+        oldestUnackedSec: 60,
+      },
+    ],
+    sql: [],
+    redis: [],
+    grafanaAlerts: [
+      {
+        id: 18273,
+        name: "Database Disk Utilization alert",
+        state: "alerting",
+        newStateDate: "2025-09-25T09:58:10Z",
+      },
+    ],
+  };
+
+  const s1 = evaluateSweep({ prevState: null, signals: signals1, nowMs: t0 });
+  const k8sRule = s1.rules.find((r) => r.service === "mmdwautoapprovetmf");
+  assert.equal(k8sRule.state, "FIRING");
+  assert.equal(k8sRule.eligibleForAi, true);
+  assert.equal(k8sRule.firingSince, new Date(t0).toISOString());
+  const grafRule = s1.rules.find((r) => r.service === "Database Disk Utilization alert");
+  assert.equal(grafRule.firingSince, "2025-09-25T09:58:10.000Z");
+  // Pub/Sub requires 2 sweeps (warming on sweep #1)
+  const subRule1 = s1.rules.find((r) => r.service === "athena-auto-approve-sub");
+  assert.equal(subRule1.state, "OK");
+
+  const signals2 = {
+    ...signals1,
+    pubsub: [
+      {
+        project: "tmf-prod",
+        subscription: "athena-auto-approve-sub",
+        undelivered: 55_000,
+        oldestUnackedSec: 200,
+      },
+      {
+        project: "tmf-prod",
+        subscription: "draining-dlq",
+        undelivered: 12_000,
+        oldestUnackedSec: 30,
+      },
+    ],
+  };
+
+  const s2 = evaluateSweep({
+    prevState: s1.nextState,
+    signals: signals2,
+    nowMs: t0 + 5 * 60_000,
+  });
+  const k8sRule2 = s2.rules.find((r) => r.service === "mmdwautoapprovetmf");
+  assert.equal(k8sRule2.state, "FIRING");
+  assert.equal(k8sRule2.firingSince, new Date(t0).toISOString());
+  // Already FIRING -> should not re-trigger AI on sweep #2
+  assert.equal(k8sRule2.eligibleForAi, false);
+
+  const subRule2 = s2.rules.find((r) => r.service === "athena-auto-approve-sub");
+  assert.equal(subRule2.state, "FIRING");
+  assert.equal(subRule2.eligibleForAi, true);
+
+  const drainRule2 = s2.rules.find((r) => r.service === "draining-dlq");
+  assert.equal(drainRule2.state, "OK");
+  assert.match(drainRule2.cooldownNote, /Suppressed \(draining trend\)/);
+});
+
+test("observability routes manage scope, auto-seeded watchlist, discovery, sweep, and rule actions", async () => {
+  const fx = setupFixture();
+  try {
+    // Seed a post-deploy profile first to test watchlist auto-seeding.
+    fs.writeFileSync(
+      path.join(fx.installDir, "settings.local.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        postDeployProfiles: [
+          { id: "mmdwautoapprovetmf-prod", service: "mmdwautoapprovetmf", env: "prod" },
+        ],
+      })
+    );
+    fs.writeFileSync(
+      path.join(fx.installDir, "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          "xtack-grafana": {
+            env: {
+              GRAFANA_URL: "https://grafana.example.com",
+              GRAFANA_TOKEN: "glsa_test_token",
+              GRAFANA_ORG: "1032",
+            },
+          },
+        },
+      })
+    );
+
+    const nowMs = Date.UTC(2026, 11, 9, 14, 0, 0);
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      nowFn: () => nowMs,
+      grafanaClientFactory: () => ({
+        listOrgs: async () => [{ orgId: 1032, name: "TMF" }],
+        listAlerts: async () => [],
+        queryPrometheus: async ({ query }) => {
+          if (query.includes("kube_namespace_status_phase")) {
+            return {
+              data: {
+                result: [
+                  { metric: { namespace: "tmf-workflow-prod" }, value: [1, "1"] },
+                  { metric: { namespace: "tmf-athena-prod" }, value: [1, "1"] },
+                ],
+              },
+            };
+          }
+          if (query.includes("ReplicaFailure")) {
+            return {
+              exploreUrl: "https://grafana.example.com/explore?test=1",
+              data: {
+                result: [
+                  {
+                    metric: { namespace: "tmf-workflow-prod", deployment: "mmdwautoapprovetmf" },
+                    value: [1, "1"],
+                  },
+                ],
+              },
+            };
+          }
+          if (query.includes("last_terminated_reason")) {
+            return {
+              data: {
+                result: [
+                  {
+                    metric: { namespace: "tmf-workflow-prod", pod: "worker-oom-1", container: "worker", reason: "OOMKilled" },
+                    value: [1, "1"],
+                  },
+                ],
+              },
+            };
+          }
+          if (query.includes("last_terminated_timestamp_seconds")) {
+            return {
+              data: {
+                result: [
+                  {
+                    metric: { namespace: "tmf-workflow-prod", pod: "worker-oom-1", container: "worker" },
+                    value: [1, "1765285200"],
+                  },
+                ],
+              },
+            };
+          }
+          return { data: { result: [] } };
+        },
+        close() {},
+      }),
+      gcpClientFactory: () => ({
+        listProjects: async () => ({
+          projects: [{ projectId: "tmf-prod", name: "TMF Prod" }],
+        }),
+        fetchMetrics: async (params) => {
+          assert.equal(typeof params.filter, "string");
+          assert.match(params.filter, /^metric\.type\s*=\s*"/);
+          if (params.filter.includes("num_undelivered_messages")) {
+            return {
+              series: [
+                {
+                  resourceLabels: { subscription_id: "athena-auto-approve-sub" },
+                  summary: { latest: 4200, avg: 4200, max: 4200, min: 4200, points: 1 },
+                },
+              ],
+            };
+          }
+          if (params.filter.includes("oldest_unacked_message_age")) {
+            return {
+              series: [
+                {
+                  resourceLabels: { subscription_id: "athena-auto-approve-sub" },
+                  summary: { latest: 90, avg: 90, max: 90, min: 90, points: 1 },
+                },
+              ],
+            };
+          }
+          return { series: [] };
+        },
+        listCloudSqlInstances: async () => ({
+          instances: [
+            {
+              name: "tmf-athena-prod-pg",
+              databaseVersion: "POSTGRES_15",
+              region: "asia-southeast2",
+              state: "RUNNABLE",
+              tier: "db-custom-4-16384",
+              queryInsightsEnabled: true,
+            },
+          ],
+        }),
+      }),
+    });
+
+    const initCfg = await invoke(handler, "GET", "/api/observability/config");
+    assert.equal(initCfg.status, 200);
+    assert.equal(initCfg.json().scope.org, "1032");
+    assert.equal(initCfg.json().scope.adaptiveOnFiring, false);
+    assert.equal(initCfg.json().watchlist.length, 1);
+    assert.equal(initCfg.json().watchlist[0].origin, "postDeployProfiles");
+
+    const badWatch = await invoke(handler, "PUT", "/api/observability/watchlist", {
+      name: "foo",
+      kind: "invalid",
+    });
+    assert.equal(badWatch.status, 400);
+
+    const addWatch = await invoke(handler, "PUT", "/api/observability/watchlist", {
+      name: "athena-auto-approve-sub",
+      kind: "pubsub",
+      scope: "tmf-prod",
+      repo: "athena",
+    });
+    assert.equal(addWatch.status, 200);
+    assert.equal(addWatch.json().watchlist.length, 2);
+
+    const discRes = await invoke(handler, "GET", "/api/observability/discover");
+    assert.equal(discRes.status, 200);
+    assert.deepEqual(discRes.json().namespaces, ["tmf-athena-prod", "tmf-workflow-prod"]);
+    assert.equal(discRes.json().gcpProjects[0].projectId, "tmf-prod");
+
+    const saveCfg = await invoke(handler, "PUT", "/api/observability/config", {
+      namespaces: ["tmf-workflow-prod"],
+      gcpProjects: ["tmf-prod"],
+      watchlistOnly: true,
+      intervalSec: 300,
+      adaptiveOnFiring: true,
+      autoTriggerAi: false,
+    });
+    assert.equal(saveCfg.status, 200);
+    assert.equal(saveCfg.json().scope.watchlistOnly, true);
+    assert.equal(saveCfg.json().scope.adaptiveOnFiring, true);
+
+    const sweepRes = await invoke(handler, "POST", "/api/observability/sweep", {});
+    assert.equal(sweepRes.status, 200);
+    const snap = sweepRes.json();
+    assert.equal(snap.sweepNumber, 1);
+    assert.equal(snap.kubeEvents.length, 2);
+    const repEv = snap.kubeEvents.find((k) => k.kind === "ReplicaFailure");
+    const oomEv = snap.kubeEvents.find((k) => k.kind === "OOMKilled");
+    assert.equal(repEv.eventTime, new Date(nowMs).toISOString());
+    assert.equal(oomEv.eventTime, new Date(1765285200 * 1000).toISOString());
+    assert.equal(snap.pubsub.length, 1);
+    assert.equal(snap.sql.length, 1);
+    assert.equal(snap.newlyEligibleRules.length, 2);
+
+    const ruleId = snap.newlyEligibleRules[0].id;
+    const muteRes = await invoke(
+      handler,
+      "POST",
+      `/api/observability/rules/${encodeURIComponent(ruleId)}/action`,
+      { action: "mute", durationMinutes: 60 }
+    );
+    assert.equal(muteRes.status, 200);
+    assert.equal(
+      muteRes.json().rules.find((r) => r.id === ruleId).state,
+      "MUTED"
+    );
+
+    const linkRes = await invoke(
+      handler,
+      "POST",
+      `/api/observability/rules/${encodeURIComponent(ruleId)}/action`,
+      { action: "link-session", sessionId: "chat-xyz" }
+    );
+    assert.equal(linkRes.status, 200);
+    const linked = linkRes.json().rules.find((r) => r.id === ruleId);
+    assert.equal(linked.state, "INVESTIGATING");
+    assert.equal(linked.lastSessionId, "chat-xyz");
+
+    const delWatch = await invoke(
+      handler,
+      "DELETE",
+      `/api/observability/watchlist/${encodeURIComponent("pubsub:athena-auto-approve-sub")}`
+    );
+    assert.equal(delWatch.status, 200);
+    assert.equal(delWatch.json().watchlist.length, 1);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("buildHybridHandoff preserves long investigation reports across engine switches", () => {
+  const longReport = [
+    "### 1. Symptom & Timeline\nPod restarted after heap exhaustion.",
+    "### 2. Observed Evidence\n" + "EVIDENCE_LINE\n".repeat(700),
+    "### 3. Root Cause\nV8 heap limit exhausted at 1024 MiB.",
+    "### 4. Recommended Scoped Fix\nSet NODE_OPTIONS=--max-old-space-size=1536.",
+  ].join("\n\n");
+  assert.ok(longReport.length > 9000);
+
+  const block = buildHybridHandoff([
+    { who: "user", text: "/xtack-investigate n8ntmf restart" },
+    { who: "assistant", engine: "agy", text: longReport },
+  ]);
+
+  assert.match(block, /<prior-turns>/);
+  assert.match(block, /Root Cause/);
+  assert.match(block, /NODE_OPTIONS=--max-old-space-size=1536/);
+  assert.equal(block.includes("[truncated]"), false);
+
+  // When older turns exceed total budget, newest turn still keeps full priority up to maxLatestChars.
+  const hugeOld = "OLD_CONTEXT ".repeat(1800);
+  const capped = buildHybridHandoff([
+    { who: "assistant", engine: "agy", text: hugeOld },
+    { who: "user", text: "now check latest" },
+    { who: "assistant", engine: "agy", text: longReport },
+  ]);
+  assert.match(capped, /Recommended Scoped Fix/);
+  assert.ok(capped.length <= 25000);
 });

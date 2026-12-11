@@ -7,7 +7,9 @@ const MONITORING_V3_BASE = "https://monitoring.googleapis.com/v3";
 const MONITORING_V1_BASE = "https://monitoring.googleapis.com/v1";
 const SQLADMIN_BASE = "https://sqladmin.googleapis.com/v1";
 
-const MAX_LOG_RANGE_MINUTES = 43_200; // 30 days
+export const MAX_LOG_FILTER_CHARS = 2000;
+export const MAX_RANGE_MINUTES = 10_080; // 7 days
+export const MAX_METRIC_PAYLOAD_BYTES = 20 * 1024; // 20 KiB
 const MAX_LOG_LIMIT = 200;
 const MAX_LOG_TEXT_CHARS = 1500;
 const REDACTED = "<redacted>";
@@ -67,9 +69,14 @@ export const LOG_SEVERITIES = [
   "EMERGENCY",
 ] as const;
 
-// Rejects filters whose parentheses (outside "..." strings) do not balance, so they cannot close
-// the wrapping group and escape the timestamp bound.
+// Rejects oversized filters or unbalanced parentheses (outside "..." strings) so filters cannot
+// close the wrapping group and escape the timestamp bound.
 export function assertBalancedLogFilter(filter: string): string {
+  if (filter.length > MAX_LOG_FILTER_CHARS) {
+    throw new Error(
+      `Cloud Logging filter exceeds ${MAX_LOG_FILTER_CHARS} characters; narrow the filter.`
+    );
+  }
   let depth = 0;
   let inString = false;
   for (let i = 0; i < filter.length; i += 1) {
@@ -106,9 +113,12 @@ function resolveWindow(
     if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs >= endMs) {
       throw new Error("Invalid start_time / end_time ISO range.");
     }
+    if (endMs - startMs > MAX_RANGE_MINUTES * 60_000) {
+      throw new Error("Time range exceeds the 7-day limit; narrow start_time/end_time.");
+    }
   } else {
     const mins = Math.min(
-      MAX_LOG_RANGE_MINUTES,
+      MAX_RANGE_MINUTES,
       Math.max(1, params.rangeMinutes ?? 60)
     );
     endMs = nowMs;
@@ -125,6 +135,23 @@ function resolveWindow(
     endIso: new Date(endMs).toISOString(),
     alignmentSec,
   };
+}
+
+function capSeriesByBytes<T>(
+  items: T[],
+  maxBytes: number = MAX_METRIC_PAYLOAD_BYTES
+): { items: T[]; omittedSeries: number } {
+  const kept: T[] = [];
+  let bytes = 0;
+  for (const item of items) {
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
+    if (kept.length > 0 && bytes + itemBytes > maxBytes) {
+      break;
+    }
+    kept.push(item);
+    bytes += itemBytes;
+  }
+  return { items: kept, omittedSeries: items.length - kept.length };
 }
 
 export function createGcpClient(options: {
@@ -304,39 +331,44 @@ export function createGcpClient(options: {
       }>;
     }>(fetchFn, options.tokenProvider, url.toString());
 
-    const series = (data.timeSeries ?? []).slice(0, 20).map((ts) => {
-      const points = (ts.points ?? []).map((p) => {
-        const v = p.value ?? {};
-        const num =
-          v.doubleValue ??
-          (v.int64Value !== undefined ? Number(v.int64Value) : undefined) ??
-          v.boolValue ??
-          null;
-        return { time: p.interval?.endTime ?? "", value: num };
-      });
-      const nums = points
-        .map((p) => (typeof p.value === "number" && Number.isFinite(p.value) ? p.value : null))
-        .filter((n): n is number => n !== null);
-      const summary =
-        nums.length > 0
-          ? {
-              min: Math.min(...nums),
-              max: Math.max(...nums),
-              avg: Number((nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(4)),
-              latest: nums[0],
-              points: nums.length,
-            }
-          : null;
-      return {
-        metricType: ts.metric?.type ?? "",
-        metricLabels: redactValue(ts.metric?.labels ?? {}),
-        resourceType: ts.resource?.type ?? "",
-        resourceLabels: redactValue(ts.resource?.labels ?? {}),
-        unit: ts.unit ?? "",
-        summary,
-        samples: points.slice(0, 15),
-      };
-    });
+    const rawSeries = data.timeSeries ?? [];
+    const mapped = rawSeries
+      .map((ts) => {
+        const points = (ts.points ?? []).map((p) => {
+          const v = p.value ?? {};
+          const num =
+            v.doubleValue ??
+            (v.int64Value !== undefined ? Number(v.int64Value) : undefined) ??
+            v.boolValue ??
+            null;
+          return { time: p.interval?.endTime ?? "", value: num };
+        });
+        const nums = points
+          .map((p) => (typeof p.value === "number" && Number.isFinite(p.value) ? p.value : null))
+          .filter((n): n is number => n !== null);
+        const summary =
+          nums.length > 0
+            ? {
+                min: Math.min(...nums),
+                max: Math.max(...nums),
+                avg: Number((nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(4)),
+                latest: nums[0],
+                points: nums.length,
+              }
+            : null;
+        return {
+          metricType: ts.metric?.type ?? "",
+          metricLabels: redactValue(ts.metric?.labels ?? {}),
+          resourceType: ts.resource?.type ?? "",
+          resourceLabels: redactValue(ts.resource?.labels ?? {}),
+          unit: ts.unit ?? "",
+          summary,
+          samples: points.slice(0, 15),
+        };
+      })
+      .sort((a, b) => (b.summary?.avg ?? -Infinity) - (a.summary?.avg ?? -Infinity));
+
+    const capped = capSeriesByBytes(mapped.slice(0, 20));
 
     return {
       projectId: project,
@@ -344,8 +376,10 @@ export function createGcpClient(options: {
       startTime: window.startIso,
       endTime: window.endIso,
       alignmentSeconds: window.alignmentSec,
-      seriesCount: series.length,
-      series,
+      totalSeries: rawSeries.length,
+      seriesCount: capped.items.length,
+      omittedSeries: rawSeries.length - capped.items.length,
+      series: capped.items,
     };
   }
 
@@ -389,14 +423,29 @@ export function createGcpClient(options: {
       };
     }>(fetchFn, options.tokenProvider, url.toString());
 
-    const result = (data.data?.result ?? []).slice(0, 25).map((s) => ({
-      metric: redactValue(s.metric ?? {}),
-      pointsCount: s.values?.length ?? 0,
-      samples: (s.values ?? []).slice(-15).map(([ts, val]) => ({
-        time: new Date(ts * 1000).toISOString(),
-        value: val,
-      })),
-    }));
+    const rawResult = data.data?.result ?? [];
+    const mapped = rawResult
+      .map((s) => {
+        const nums = (s.values ?? [])
+          .map(([, v]) => Number(v))
+          .filter((n) => Number.isFinite(n));
+        const avg = nums.length > 0 ? nums.reduce((a, b) => a + b, 0) / nums.length : -Infinity;
+        return {
+          avg,
+          item: {
+            metric: redactValue(s.metric ?? {}),
+            pointsCount: s.values?.length ?? 0,
+            samples: (s.values ?? []).slice(-15).map(([ts, val]) => ({
+              time: new Date(ts * 1000).toISOString(),
+              value: val,
+            })),
+          },
+        };
+      })
+      .sort((a, b) => b.avg - a.avg)
+      .map((entry) => entry.item);
+
+    const capped = capSeriesByBytes(mapped.slice(0, 25));
 
     return {
       projectId: project,
@@ -404,8 +453,10 @@ export function createGcpClient(options: {
       startTime: window.startIso,
       endTime: window.endIso,
       stepSeconds: step,
-      resultCount: result.length,
-      result,
+      totalSeries: rawResult.length,
+      resultCount: capped.items.length,
+      omittedSeries: rawResult.length - capped.items.length,
+      result: capped.items,
     };
   }
 

@@ -1,28 +1,18 @@
 // @ts-check
 import fs from "node:fs";
 import path from "node:path";
-import { getGrafanaEnv, readMcpConfigFile, validateGrafanaPayload } from "../lib/config.mjs";
+import {
+  getGrafanaEnv,
+  readMcpConfigFile,
+  readSettingsJson,
+  validateGrafanaPayload,
+  writeSettingsJson,
+} from "../lib/config.mjs";
 import { readJsonBody, sendJson } from "../lib/http.mjs";
 
 /** Setup routes: status, Grafana config, connection tests, plugin sync, Grafana inspect. */
 export function createConfigRoutes(ctx) {
-  const { options, repoDir, env, homeDir, installDir, clients } = ctx;
-  const settingsPath = path.join(installDir, "settings.local.json");
-
-  function readSettingsJson() {
-    if (!fs.existsSync(settingsPath)) return {};
-    try {
-      const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
-      return parsed && typeof parsed === "object" ? parsed : {};
-    } catch {
-      return {};
-    }
-  }
-
-  function writeSettingsJson(next) {
-    fs.mkdirSync(installDir, { recursive: true });
-    fs.writeFileSync(settingsPath, JSON.stringify(next, null, 2) + "\n", "utf8");
-  }
+  const { repoDir, env, installDir, clients } = ctx;
 
   function makeProfileId(service, envName) {
     return `${service}:${envName}`
@@ -34,12 +24,10 @@ export function createConfigRoutes(ctx) {
 
   const {
     buildStatusPayload,
+    createGcpClient,
     createGitHubClient,
     createGrafana,
     createPhabClient,
-    getMergedGcpEnv,
-    loadGcpAuthMod,
-    loadGcpClientMod,
     runInstallScript,
   } = clients;
 
@@ -176,22 +164,7 @@ export function createConfigRoutes(ctx) {
 
     if (method === "POST" && pathname === "/api/test/gcp") {
       try {
-        if (options.gcpClientFactory) {
-          const client = options.gcpClientFactory();
-          const resProjects = await client.listProjects({ pageSize: 5 });
-          return sendJson(res, 200, {
-            ok: true,
-            projects: resProjects?.projects || [],
-            error: null,
-          });
-        }
-        const authMod = await loadGcpAuthMod();
-        const clientMod = await loadGcpClientMod();
-        const tokenProvider = authMod.createGoogleTokenProvider({
-          env: getMergedGcpEnv(),
-          homeDir,
-        });
-        const client = clientMod.createGcpClient({ tokenProvider });
+        const client = await createGcpClient();
         const resProjects = await client.listProjects({ pageSize: 5 });
         return sendJson(res, 200, {
           ok: true,
@@ -253,7 +226,7 @@ export function createConfigRoutes(ctx) {
     }
 
     if (method === "GET" && pathname === "/api/post-deploy/profiles") {
-      const data = readSettingsJson();
+      const data = readSettingsJson(installDir);
       const profiles = Array.isArray(data.postDeployProfiles)
         ? data.postDeployProfiles
         : [];
@@ -282,7 +255,7 @@ export function createConfigRoutes(ctx) {
         presetId,
         updatedAt: new Date().toISOString(),
       };
-      const existing = readSettingsJson();
+      const existing = readSettingsJson(installDir);
       const list = Array.isArray(existing.postDeployProfiles)
         ? existing.postDeployProfiles
         : [];
@@ -290,7 +263,7 @@ export function createConfigRoutes(ctx) {
         profile,
         ...list.filter((p) => p && p.id !== id),
       ];
-      writeSettingsJson({
+      writeSettingsJson(installDir, {
         ...existing,
         schemaVersion: existing.schemaVersion || 1,
         postDeployProfiles: nextProfiles,
@@ -304,12 +277,12 @@ export function createConfigRoutes(ctx) {
         : null;
     if (delMatch) {
       const targetId = decodeURIComponent(delMatch[1]);
-      const existing = readSettingsJson();
+      const existing = readSettingsJson(installDir);
       const list = Array.isArray(existing.postDeployProfiles)
         ? existing.postDeployProfiles
         : [];
       const nextProfiles = list.filter((p) => p && p.id !== targetId);
-      writeSettingsJson({
+      writeSettingsJson(installDir, {
         ...existing,
         schemaVersion: existing.schemaVersion || 1,
         postDeployProfiles: nextProfiles,

@@ -193,6 +193,26 @@ export function setObservabilityMode(mode) {
   if (resultBox) resultBox.hidden = true;
 }
 
+/**
+ * Switch to Observability Investigate mode and populate fields from a telemetry row.
+ * @param {{ service?: string, org?: string, symptom?: string }} opts
+ */
+export function prefillInvestigateForm(opts = {}) {
+  if (typeof state.activateTab === "function") {
+    state.activateTab("tab-post-deploy");
+  }
+  setObservabilityMode("investigate");
+  const drawer = /** @type {HTMLDetailsElement | null} */ ($("pd-params-drawer"));
+  if (drawer) drawer.open = true;
+  const svcEl = /** @type {HTMLInputElement | null} */ ($("pd-service"));
+  const orgEl = /** @type {HTMLInputElement | null} */ ($("pd-org"));
+  const symEl = /** @type {HTMLTextAreaElement | null} */ ($("pd-symptom"));
+  if (svcEl && opts.service !== undefined) svcEl.value = opts.service;
+  if (orgEl && opts.org !== undefined) orgEl.value = opts.org;
+  if (symEl && opts.symptom !== undefined) symEl.value = opts.symptom;
+  $("btn-run-post-deploy")?.focus();
+}
+
 export function applySelectedPostDeployProfile() {
   const sel = /** @type {HTMLSelectElement | null} */ ($("pd-profile-select"));
   const delBtn = $("btn-delete-pd-profile");

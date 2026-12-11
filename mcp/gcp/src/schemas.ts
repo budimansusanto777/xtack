@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { MAX_RETURN_ROWS } from "./bigquery.js";
-import { LOG_SEVERITIES } from "./gcp.js";
+import { LOG_SEVERITIES, MAX_LOG_FILTER_CHARS, MAX_RANGE_MINUTES } from "./gcp.js";
 
 export const LOCATION_SCHEMA = z
   .string()
@@ -51,7 +51,7 @@ export const queryShape = {
     .positive()
     .optional()
     .describe(
-      "Hard cap on bytes billed. Values above the confirmation gate (default 100 GiB) require confirm_large_scan: true"
+      "Hard cap on bytes billed. Values above the confirmation gate (default 20 GiB) require confirm_large_scan: true"
     ),
   confirm_large_scan: z
     .boolean()
@@ -66,7 +66,11 @@ export const listProjectsShape = {
 
 export const fetchLogsShape = {
   project_id: z.string().min(1).describe("GCP project ID"),
-  filter: z.string().optional().describe("Additional Cloud Logging filter expression"),
+  filter: z
+    .string()
+    .max(MAX_LOG_FILTER_CHARS)
+    .optional()
+    .describe(`Additional Cloud Logging filter expression (max ${MAX_LOG_FILTER_CHARS} chars)`),
   text: z.string().optional().describe("Plain text search in textPayload/jsonPayload.message"),
   severity: z
     .preprocess((v) => (typeof v === "string" ? v.trim().toUpperCase() : v), z.enum(LOG_SEVERITIES))
@@ -76,9 +80,9 @@ export const fetchLogsShape = {
     .number()
     .int()
     .min(1)
-    .max(43200)
+    .max(MAX_RANGE_MINUTES)
     .optional()
-    .describe("Lookback window in minutes (default 60, max 43200)"),
+    .describe(`Lookback window in minutes (default 60, max ${MAX_RANGE_MINUTES} / 7 days)`),
   start_time: z.string().optional().describe("Optional ISO-8601 start timestamp"),
   end_time: z.string().optional().describe("Optional ISO-8601 end timestamp"),
   limit: z
@@ -97,7 +101,7 @@ export const fetchMetricsShape = {
     .string()
     .min(1)
     .describe('Monitoring filter (e.g. metric.type = "compute.googleapis.com/instance/cpu/utilization")'),
-  range_minutes: z.number().int().min(1).max(43200).optional(),
+  range_minutes: z.number().int().min(1).max(MAX_RANGE_MINUTES).optional(),
   start_time: z.string().optional(),
   end_time: z.string().optional(),
   aligner: z
@@ -116,7 +120,7 @@ export const fetchMetricsShape = {
 export const queryPromqlShape = {
   project_id: z.string().min(1).describe("GCP project ID"),
   query: z.string().min(1).describe("PromQL expression"),
-  range_minutes: z.number().int().min(1).max(43200).optional(),
+  range_minutes: z.number().int().min(1).max(MAX_RANGE_MINUTES).optional(),
   start_time: z.string().optional(),
   end_time: z.string().optional(),
   step_seconds: z.number().int().min(10).optional(),

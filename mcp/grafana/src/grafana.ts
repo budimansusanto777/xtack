@@ -32,6 +32,167 @@ export interface ExploreUrlOptions {
   rangeTo: string;
 }
 
+export const MAX_LOKI_SPAN_MS = 24 * 60 * 60 * 1000;
+export const MAX_LOKI_IN_FLIGHT = 2;
+export const LOKI_QUEUE_TIMEOUT_MS = 30_000;
+
+const LOKI_NARROW_LABELS = new Set([
+  "service",
+  "app",
+  "app_kubernetes_io_name",
+  "kubernetes_namespace",
+  "namespace",
+  "kubernetes_pod",
+  "pod",
+  "kubernetes_container",
+  "container",
+  "job",
+  "application",
+  "component",
+]);
+
+function skipLokiQuoted(src: string, start: number): number {
+  const q = src[start];
+  let i = start + 1;
+  while (i < src.length) {
+    if (q === '"' && src[i] === "\\") {
+      i += 2;
+      continue;
+    }
+    if (src[i] === q) return i + 1;
+    i += 1;
+  }
+  return -1;
+}
+
+function unquoteLokiLiteral(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return null;
+  const q = trimmed[0];
+  if ((q !== '"' && q !== "`") || trimmed[trimmed.length - 1] !== q) return null;
+  const inner = trimmed.slice(1, -1);
+  return q === '"' ? inner.replace(/\\(.)/g, "$1") : inner;
+}
+
+function extractFirstSelector(query: string): string | null {
+  let i = 0;
+  while (i < query.length) {
+    const ch = query[i];
+    if (ch === '"' || ch === "`") {
+      const next = skipLokiQuoted(query, i);
+      if (next < 0) return null;
+      i = next;
+      continue;
+    }
+    if (ch === "{") {
+      let j = i + 1;
+      while (j < query.length) {
+        const inner = query[j];
+        if (inner === '"' || inner === "`") {
+          const next = skipLokiQuoted(query, j);
+          if (next < 0) return null;
+          j = next;
+          continue;
+        }
+        if (inner === "}") {
+          return query.slice(i + 1, j);
+        }
+        j += 1;
+      }
+      return null;
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function splitSelectorMatchers(selectorBody: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let i = 0;
+  while (i < selectorBody.length) {
+    const ch = selectorBody[i];
+    if (ch === '"' || ch === "`") {
+      const next = skipLokiQuoted(selectorBody, i);
+      if (next < 0) break;
+      i = next;
+      continue;
+    }
+    if (ch === ",") {
+      parts.push(selectorBody.slice(start, i));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  parts.push(selectorBody.slice(start));
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+/** Validates a LogQL query against full-cluster scans and match-everything line filters. */
+export function validateLokiQuery(rawQuery: string): string {
+  const query = rawQuery.trim();
+  if (!query) {
+    throw new Error("LogQL query cannot be empty");
+  }
+  const selectorBody = extractFirstSelector(query);
+  if (selectorBody === null) {
+    throw new Error(
+      'LogQL query must include a stream selector, for example: {service="api", environment="prod"} |= "error".'
+    );
+  }
+  const matchers = splitSelectorMatchers(selectorBody);
+  const hasNarrowEquality = matchers.some((m) => {
+    const match = m.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*([\s\S]+)$/);
+    if (!match) return false;
+    const [, label, op, valRaw] = match;
+    if (op !== "=" || !LOKI_NARROW_LABELS.has(label)) return false;
+    const val = unquoteLokiLiteral(valRaw);
+    return val !== null && val.trim().length > 0;
+  });
+  if (!hasNarrowEquality) {
+    throw new Error(
+      `LogQL selector must include an exact "=" matcher on at least one narrowing label (${Array.from(
+        LOKI_NARROW_LABELS
+      ).join(", ")}), for example: {service="api", environment="prod"} |= "error".`
+    );
+  }
+
+  let i = 0;
+  while (i < query.length) {
+    const ch = query[i];
+    if (ch === '"' || ch === "`") {
+      const next = skipLokiQuoted(query, i);
+      if (next < 0) break;
+      i = next;
+      continue;
+    }
+    if (ch === "|" && (query[i + 1] === "=" || query[i + 1] === "~")) {
+      const op = query.slice(i, i + 2);
+      let j = i + 2;
+      while (j < query.length && /\s/.test(query[j])) j += 1;
+      if (query[j] === '"' || query[j] === "`") {
+        const end = skipLokiQuoted(query, j);
+        if (end > j) {
+          const val = unquoteLokiLiteral(query.slice(j, end));
+          if (val !== null) {
+            if (op === "|=" && val === "") {
+              throw new Error('LogQL filter `|= ""` matches every line and is refused; omit it or use a specific substring.');
+            }
+            if (op === "|~" && (val === "" || /^(?:\^)?\.\+?(?:\$)?$|^(?:\^)?\.\*(?:\$)?$/.test(val))) {
+              throw new Error(`LogQL regex filter \`|~ "${val}"\` matches every line and is refused; use a specific pattern.`);
+            }
+          }
+          i = end;
+          continue;
+        }
+      }
+    }
+    i += 1;
+  }
+
+  return query;
+}
+
 /** Builds a Grafana Explore deep link (left-pane state) for a single query. */
 export function buildExploreUrl(
   baseUrl: string,
@@ -261,7 +422,8 @@ function compactPanels(panels: RawPanel[]): Array<Record<string, unknown>> {
 
 export function createGrafanaClient(
   config: GrafanaConfig,
-  requestImpl: GrafanaRequestFn = defaultHttpsRequest
+  requestImpl: GrafanaRequestFn = defaultHttpsRequest,
+  clientOpts: { maxLokiInFlight?: number; lokiQueueTimeoutMs?: number } = {}
 ) {
   const baseUrl = config.baseUrl.replace(/\/+$/, "");
   const agentProvider =
@@ -269,6 +431,43 @@ export function createGrafanaClient(
       ? createMtlsAgentProvider(config.certPath, config.keyPath, config.caPath)
       : undefined;
   let cachedOrgs: OrgInfo[] | undefined;
+
+  const maxLokiInFlight = Math.max(1, clientOpts.maxLokiInFlight ?? MAX_LOKI_IN_FLIGHT);
+  const lokiQueueTimeoutMs = Math.max(1, clientOpts.lokiQueueTimeoutMs ?? LOKI_QUEUE_TIMEOUT_MS);
+  let lokiInFlight = 0;
+  const lokiWaiters: Array<() => void> = [];
+
+  function acquireLokiSlot(): Promise<void> {
+    if (lokiInFlight < maxLokiInFlight) {
+      lokiInFlight += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onReady = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        lokiInFlight += 1;
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        const idx = lokiWaiters.indexOf(onReady);
+        if (idx >= 0) lokiWaiters.splice(idx, 1);
+        reject(new Error(`Loki busy: max ${maxLokiInFlight} concurrent queries in flight; retry shortly.`));
+      }, lokiQueueTimeoutMs);
+      timer.unref?.();
+      lokiWaiters.push(onReady);
+    });
+  }
+
+  function releaseLokiSlot() {
+    lokiInFlight = Math.max(0, lokiInFlight - 1);
+    const next = lokiWaiters.shift();
+    if (next) next();
+  }
 
   async function getJson<T>(apiPath: string, orgId?: number): Promise<T> {
     const headers: Record<string, string> = {
@@ -603,10 +802,22 @@ export function createGrafanaClient(
     direction?: "forward" | "backward";
     org?: string | number;
   }) {
-    const query = options.query.trim();
-    if (!query) {
-      throw new Error("LogQL query cannot be empty");
+    const query = validateLokiQuery(options.query);
+    const nowMs = Date.now();
+    const endNs = options.end
+      ? toLokiNs(options.end)
+      : (BigInt(nowMs) * 1_000_000n).toString();
+    const startNs = options.start
+      ? toLokiNs(options.start)
+      : (BigInt(nowMs - 60 * 60 * 1000) * 1_000_000n).toString();
+    const spanNs = BigInt(endNs) - BigInt(startNs);
+    if (spanNs <= 0n) {
+      throw new Error("Loki start time must be earlier than end time.");
     }
+    if (spanNs > BigInt(MAX_LOKI_SPAN_MS) * 1_000_000n) {
+      throw new Error("Loki query time span exceeds the 24h limit; narrow start/end.");
+    }
+
     const orgId = await resolveOrgId(options.org);
     const ds = await resolveDatasource(
       options.datasourceId,
@@ -615,14 +826,6 @@ export function createGrafanaClient(
       orgId
     );
     const dsId = ds.id;
-
-    const nowMs = Date.now();
-    const endNs = options.end
-      ? toLokiNs(options.end)
-      : (BigInt(nowMs) * 1_000_000n).toString();
-    const startNs = options.start
-      ? toLokiNs(options.start)
-      : (BigInt(nowMs - 60 * 60 * 1000) * 1_000_000n).toString();
 
     const limit = Math.min(Math.max(Math.trunc(options.limit ?? 50), 1), 500);
     const params = new URLSearchParams({
@@ -641,11 +844,16 @@ export function createGrafanaClient(
       rangeTo: (BigInt(endNs) / 1_000_000n).toString(),
     });
 
-    const result = await getJson(
-      `/api/datasources/proxy/${dsId}/loki/api/v1/query_range?${params.toString()}`,
-      orgId
-    );
-    return { ...(result as Record<string, unknown>), exploreUrl };
+    await acquireLokiSlot();
+    try {
+      const result = await getJson(
+        `/api/datasources/proxy/${dsId}/loki/api/v1/query_range?${params.toString()}`,
+        orgId
+      );
+      return { ...(result as Record<string, unknown>), exploreUrl };
+    } finally {
+      releaseLokiSlot();
+    }
   }
 
   function close() {

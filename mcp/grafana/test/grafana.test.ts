@@ -10,6 +10,7 @@ import {
   createMtlsAgentProvider,
   GrafanaRequestFn,
   resolveGrafanaConfig,
+  validateLokiQuery,
 } from "../src/grafana.js";
 
 test("resolveGrafanaConfig validates URL, mTLS pair, and token requirements", () => {
@@ -372,7 +373,7 @@ test("explicit datasource_id is checked against the expected datasource type", a
   );
 
   await assert.rejects(
-    () => client.queryLoki({ query: '{a="b"}', datasourceId: 8 }),
+    () => client.queryLoki({ query: '{service="api"}', datasourceId: 8 }),
     /datasource 8 \("Thanos"\) has type "prometheus", expected "loki"/
   );
   await assert.rejects(
@@ -385,7 +386,7 @@ test("explicit datasource_id is checked against the expected datasource type", a
   );
   assert.ok(requestedUrls.every((u) => !u.includes("/api/datasources/proxy/")));
 
-  await client.queryLoki({ query: '{a="b"}', datasourceId: 11 });
+  await client.queryLoki({ query: '{service="api"}', datasourceId: 11 });
   assert.match(requestedUrls.at(-1)!, /\/api\/datasources\/proxy\/11\/loki\//);
 });
 
@@ -522,4 +523,129 @@ test("org name cache refetches once on miss", async () => {
     /organization "missing" not found/
   );
   assert.equal(orgFetches, 3);
+});
+
+test("validateLokiQuery enforces narrow equality selectors and blocks match-everything filters", () => {
+  assert.equal(
+    validateLokiQuery('{service="api"} |= "err"'),
+    '{service="api"} |= "err"'
+  );
+  assert.equal(
+    validateLokiQuery('{kubernetes_cluster="c1", kubernetes_namespace="kube-system"}'),
+    '{kubernetes_cluster="c1", kubernetes_namespace="kube-system"}'
+  );
+  assert.equal(
+    validateLokiQuery('sum by (version) (count_over_time({service="api"}[30m]))'),
+    'sum by (version) (count_over_time({service="api"}[30m]))'
+  );
+
+  for (const bad of [
+    "",
+    "plain text without selector",
+    '{kubernetes_cluster="cluster01-tmf"}',
+    '{service=~".*"}',
+    '{service!="foo"}',
+    '{service=""}',
+    '{service="api"} |~ ".*"',
+    '{service="api"} |~ `.*`',
+    '{service="api"} |~ ".+"',
+    '{service="api"} |= ""',
+  ]) {
+    assert.throws(() => validateLokiQuery(bad), Error, bad);
+  }
+});
+
+test("queryLoki rejects >24h spans, inverted ranges, and caps concurrent in-flight queries", async () => {
+  let activeLoki = 0;
+  let maxConcurrentLoki = 0;
+  let releaseFirst: (() => void) | undefined;
+  let firstCall = true;
+
+  const fakeRequest: GrafanaRequestFn = async (url) => {
+    if (url.endsWith("/api/frontend/settings")) {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          datasources: { Loki: { id: 11, uid: "loki-uid", name: "Loki", type: "loki" } },
+        }),
+      };
+    }
+    activeLoki += 1;
+    maxConcurrentLoki = Math.max(maxConcurrentLoki, activeLoki);
+    try {
+      if (firstCall) {
+        firstCall = false;
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      return { status: 200, body: JSON.stringify({ status: "success", data: {} }) };
+    } finally {
+      activeLoki -= 1;
+    }
+  };
+
+  const client = createGrafanaClient(
+    { baseUrl: "https://grafana.internal", token: "tok" },
+    fakeRequest,
+    { maxLokiInFlight: 2, lokiQueueTimeoutMs: 500 }
+  );
+
+  await assert.rejects(
+    () =>
+      client.queryLoki({
+        query: '{service="api"}',
+        start: "2026-12-01T00:00:00Z",
+        end: "2026-12-02T00:00:01Z",
+      }),
+    /24h limit/
+  );
+  await assert.rejects(
+    () =>
+      client.queryLoki({
+        query: '{service="api"}',
+        start: "2026-12-02T01:00:00Z",
+        end: "2026-12-02T01:00:00Z",
+      }),
+    /earlier than end time/
+  );
+
+  const p1 = client.queryLoki({ query: '{service="api"}' });
+  const p2 = client.queryLoki({ query: '{service="api"}' });
+  const p3 = client.queryLoki({ query: '{service="api"}' });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  releaseFirst?.();
+  await Promise.all([p1, p2, p3]);
+  assert.equal(maxConcurrentLoki, 2);
+
+  // Queue timeout surfaces Loki busy error.
+  let holdForever: (() => void) | undefined;
+  const busyClient = createGrafanaClient(
+    { baseUrl: "https://grafana.internal", token: "tok" },
+    async (url) => {
+      if (url.endsWith("/api/frontend/settings")) {
+        return {
+          status: 200,
+          body: JSON.stringify({
+            datasources: { Loki: { id: 11, uid: "loki-uid", name: "Loki", type: "loki" } },
+          }),
+        };
+      }
+      await new Promise<void>((resolve) => {
+        holdForever = resolve;
+      });
+      return { status: 200, body: JSON.stringify({ status: "success", data: {} }) };
+    },
+    { maxLokiInFlight: 1, lokiQueueTimeoutMs: 25 }
+  );
+  const holder = busyClient.queryLoki({ query: '{service="api"}' });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await assert.rejects(
+    () => busyClient.queryLoki({ query: '{service="api"}' }),
+    /Loki busy/
+  );
+  holdForever?.();
+  await holder;
 });

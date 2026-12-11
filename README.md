@@ -120,7 +120,7 @@ Tools exposed (strictly read-only): `grafana_list_orgs`, `grafana_search_dashboa
 Optional environment variables:
 
 - `GOOGLE_CLOUD_PROJECT`: default GCP project ID for BigQuery datasets and queries
-- `BQ_CONFIRM_BYTES`: scan confirmation threshold in bytes (defaults to 100 GiB; `bq_query` always runs `dryRun` first, blocks DDL/write DML, sends `maximumBytesBilled`, and caps results at 1000 rows)
+- `BQ_CONFIRM_BYTES`: scan confirmation threshold in bytes (defaults to 20 GiB; `bq_query` always runs `dryRun` first, blocks DDL/write DML, sends `maximumBytesBilled`, and caps results at 1000 rows)
 
 Tools exposed (strictly read-only): `bq_list_datasets`, `bq_list_tables`, `bq_get_table`, `bq_dry_run`, `bq_query`, `gcp_list_projects`, `gcp_fetch_logs` (PII/secret-redacted), `gcp_fetch_metrics`, `gcp_query_promql`, `gcp_list_cloudsql`.
 

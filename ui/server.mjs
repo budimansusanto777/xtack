@@ -10,6 +10,7 @@ import { checkRequestOrigin, sendJson, sendText } from "./lib/http.mjs";
 import { createProjects } from "./lib/projects.mjs";
 import { createChatRoutes } from "./routes/chat.mjs";
 import { createConfigRoutes } from "./routes/config.mjs";
+import { createObservabilityRoutes } from "./routes/observability.mjs";
 import { createPersonasRoutes } from "./routes/personas.mjs";
 import { createPlaybooksRoutes } from "./routes/playbooks.mjs";
 import { createReviewsRoutes } from "./routes/reviews.mjs";
@@ -68,6 +69,7 @@ export function createAppHandler(options = {}) {
   ctx.projects = createProjects(ctx);
   const routeHandlers = [
     createConfigRoutes(ctx),
+    createObservabilityRoutes(ctx),
     createPersonasRoutes(ctx),
     createPlaybooksRoutes(ctx),
     createTicketsRoutes(ctx),
@@ -99,6 +101,13 @@ export function createAppHandler(options = {}) {
           "text/html; charset=utf-8",
           fs.readFileSync(path.join(uiDir, "index.html"), "utf8")
         );
+      }
+      if (method === "GET" && (pathname === "/favicon.png" || pathname === "/favicon.ico")) {
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Cache-Control": "public, max-age=3600",
+        });
+        return res.end(fs.readFileSync(path.join(uiDir, "favicon.png")));
       }
       if (method === "GET" && pathname === "/styles.css") {
         return sendText(

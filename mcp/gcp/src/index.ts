@@ -110,7 +110,7 @@ server.tool(
 
 server.tool(
   "bq_query",
-  "Run a strictly read-only BigQuery query. Always dry-runs first, blocks DDL/write DML, enforces maximumBytesBilled, and pauses above 100 GiB unless confirm_large_scan is true.",
+  "Run a strictly read-only BigQuery query. Always dry-runs first, blocks DDL/write DML, enforces maximumBytesBilled, and pauses above 20 GiB unless confirm_large_scan is true.",
   queryShape,
   READ_ONLY_ANNOTATIONS,
   async ({

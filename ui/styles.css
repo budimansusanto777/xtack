@@ -196,12 +196,6 @@ button:disabled {
   letter-spacing: -0.02em;
 }
 
-.brand-sub {
-  display: block;
-  color: var(--muted);
-  font-size: 0.8rem;
-}
-
 .tabs {
   display: flex;
   flex-direction: column;
@@ -656,7 +650,7 @@ details.drawer[open] > summary {
   font-weight: 600;
 }
 
-.field input,
+.field input:not([type="checkbox"]):not([type="radio"]),
 .field select,
 .field textarea {
   width: 100%;
@@ -668,7 +662,7 @@ details.drawer[open] > summary {
   line-height: 1.35;
 }
 
-.field input,
+.field input:not([type="checkbox"]):not([type="radio"]),
 .field select {
   height: 36px;
   padding: 0 0.65rem;
@@ -2372,4 +2366,227 @@ details.drawer[open] > summary {
 .theme-transitioning,
 .theme-transitioning * {
   transition: background-color 200ms ease, color 200ms ease, border-color 200ms ease !important;
+}
+
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.nav-group + .nav-group {
+  margin-top: 0.7rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.nav-group-label {
+  padding: 0 0.5rem 0.25rem;
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.obs-chrome {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  margin-bottom: 1rem;
+}
+
+.obs-header-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.obs-head-top,
+.obs-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.obs-scope-bar {
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.obs-title-row,
+.obs-controls,
+.obs-scope-left,
+.obs-scope-right,
+.obs-chips,
+.obs-filter-bar,
+.obs-pills {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.obs-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.84rem;
+  color: var(--text);
+}
+
+.obs-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.75rem;
+}
+
+.obs-kpi-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  text-align: left;
+  padding: 0.8rem 0.95rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface);
+  transition: border-color 140ms ease;
+}
+
+.obs-kpi-card:hover {
+  border-color: var(--accent);
+}
+
+.obs-kpi-val {
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.obs-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.obs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+}
+
+.obs-table th,
+.obs-table td {
+  padding: 0.6rem 0.75rem;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: middle;
+}
+
+.obs-table th {
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.obs-table tr:hover td {
+  background: var(--surface-alt);
+}
+
+.obs-right {
+  text-align: right !important;
+  white-space: nowrap;
+}
+
+.obs-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.obs-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.obs-watch-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.65rem;
+  align-items: end;
+}
+
+.obs-watch-submit-wrap {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.obs-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background: rgba(16, 19, 24, 0.55);
+}
+
+.obs-modal-dialog {
+  width: 100%;
+  max-width: 640px;
+  max-height: 85vh;
+  overflow-y: auto;
+}
+
+.obs-checklist {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.35rem 0.6rem;
+  max-height: 200px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0.5rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+}
+
+.obs-checklist label {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  font-size: 0.82rem;
+  font-weight: 500;
+  padding: 0.25rem 0.4rem;
+  border-radius: 4px;
+}
+
+.obs-checklist label:hover {
+  background: var(--surface);
+}
+
+.obs-checklist input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+  flex: 0 0 auto;
+}
+
+.obs-checklist span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: normal;
+}
+
+.obs-nowrap {
+  white-space: nowrap;
 }

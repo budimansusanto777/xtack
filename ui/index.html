@@ -3,17 +3,17 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>xtack Workbench</title>
+    <title>xtack</title>
+    <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?v=2" />
+    <link rel="shortcut icon" type="image/png" href="/favicon.png?v=2" />
+    <link rel="apple-touch-icon" href="/favicon.png?v=2" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div class="app-shell">
       <aside class="sidebar" aria-label="Workbench navigation">
         <div class="brand">
-          <div>
-            <h1 class="brand-title">xtack</h1>
-            <span class="brand-sub">Local Workbench</span>
-          </div>
+          <h1 class="brand-title">xtack</h1>
           <div class="brand-actions">
             <button
               type="button"
@@ -44,174 +44,279 @@
         </div>
 
         <nav class="tabs" role="tablist" aria-label="Workbench sections">
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-health"
-            role="tab"
-            aria-selected="true"
-            aria-controls="panel-health"
-            tabindex="0"
-            data-tab="health"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" />
-                <circle cx="8" cy="8" r="2.5" />
-              </svg>
-              <span>Setup &amp; Health</span>
-            </span>
-            <span id="nav-health-badge" class="badge badge-neutral num">0/5</span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-chat"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-chat"
-            tabindex="-1"
-            data-tab="chat"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M2.5 3h11v7.5H6l-3.5 2.5V3z" />
-              </svg>
-              <span>Agent Chat</span>
-            </span>
-            <span id="nav-chat-badge" class="badge badge-neutral num">0</span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-tickets"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-tickets"
-            tabindex="-1"
-            data-tab="tickets"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M3 2.5h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z" />
-                <path d="M5 6h6M5 9h6M5 12h3.5" />
-              </svg>
-              <span>Tickets</span>
-            </span>
-            <span id="nav-tickets-badge" class="badge badge-neutral num">0</span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-post-deploy"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-post-deploy"
-            tabindex="-1"
-            data-tab="post-deploy"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M2 10.5h2.5l2-5 3 7 2-4.5H14" />
-              </svg>
-              <span>Observability</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-presets"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-presets"
-            tabindex="-1"
-            data-tab="presets"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
-                <circle cx="5.5" cy="4.5" r="1.4" fill="currentColor" />
-                <circle cx="10.5" cy="8" r="1.4" fill="currentColor" />
-                <circle cx="6.5" cy="11.5" r="1.4" fill="currentColor" />
-              </svg>
-              <span>AI Presets</span>
-            </span>
-            <span id="nav-presets-badge" class="badge badge-neutral num">0</span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-reviews"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-reviews"
-            tabindex="-1"
-            data-tab="reviews"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M2.5 3h11v7.5H6l-3.5 2.5V3z" />
-              </svg>
-              <span>PR Reviews</span>
-            </span>
-            <span id="nav-reviews-badge" class="badge badge-neutral num">0</span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-workspace"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-workspace"
-            tabindex="-1"
-            data-tab="workspace"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
-                <path d="M2 6h12M6 6v7.5" />
-              </svg>
-              <span>Workspace</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-playbooks"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-playbooks"
-            tabindex="-1"
-            data-tab="playbooks"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <path d="M3 2.5h8.5L14 5v8.5H3z" />
-                <path d="M5.5 7h5M5.5 9.5h5M5.5 12h3" />
-              </svg>
-              <span>Playbooks</span>
-            </span>
-            <span id="playbooks-count-badge" class="badge badge-neutral num">0</span>
-          </button>
-          <button
-            type="button"
-            class="tab-btn"
-            id="tab-roles"
-            role="tab"
-            aria-selected="false"
-            aria-controls="panel-roles"
-            tabindex="-1"
-            data-tab="roles"
-          >
-            <span class="nav-label">
-              <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-                <circle cx="8" cy="5.5" r="2.5" />
-                <path d="M3 13.5c0-2.5 2.2-4 5-4s5 1.5 5 4" />
-              </svg>
-              <span>Roles &amp; Personas</span>
-            </span>
-            <span id="roles-count-badge" class="badge badge-neutral num">0</span>
-          </button>
+          <div class="nav-group">
+            <div class="nav-group-label">Workbench</div>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-health"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-health"
+              tabindex="0"
+              data-tab="health"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" />
+                  <circle cx="8" cy="8" r="2.5" />
+                </svg>
+                <span>Setup &amp; Health</span>
+              </span>
+              <span id="nav-health-badge" class="badge badge-neutral num">0/5</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-chat"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-chat"
+              tabindex="-1"
+              data-tab="chat"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M2.5 3h11v7.5H6l-3.5 2.5V3z" />
+                </svg>
+                <span>Agent Chat</span>
+              </span>
+              <span id="nav-chat-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-tickets"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-tickets"
+              tabindex="-1"
+              data-tab="tickets"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M3 2.5h10a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1z" />
+                  <path d="M5 6h6M5 9h6M5 12h3.5" />
+                </svg>
+                <span>Tickets</span>
+              </span>
+              <span id="nav-tickets-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-reviews"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-reviews"
+              tabindex="-1"
+              data-tab="reviews"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M2.5 3h11v7.5H6l-3.5 2.5V3z" />
+                </svg>
+                <span>PR Reviews</span>
+              </span>
+              <span id="nav-reviews-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-workspace"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-workspace"
+              tabindex="-1"
+              data-tab="workspace"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
+                  <path d="M2 6h12M6 6v7.5" />
+                </svg>
+                <span>Workspace</span>
+              </span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Observability</div>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-obs-rules"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-obs-rules"
+              tabindex="-1"
+              data-tab="obs-rules"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M2 10.5h2.5l2-5 3 7 2-4.5H14" />
+                </svg>
+                <span>Rule Triggers</span>
+              </span>
+              <span id="nav-obs-rules-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-obs-kube"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-obs-kube"
+              tabindex="-1"
+              data-tab="obs-kube"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <polygon points="8,1.5 14,5 14,11 8,14.5 2,11 2,5" />
+                </svg>
+                <span>Kube Events</span>
+              </span>
+              <span id="nav-obs-kube-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-obs-pubsub"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-obs-pubsub"
+              tabindex="-1"
+              data-tab="obs-pubsub"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <circle cx="4" cy="8" r="2" />
+                  <circle cx="12" cy="4" r="2" />
+                  <circle cx="12" cy="12" r="2" />
+                  <path d="M5.8 7l4.4-2.2M5.8 9l4.4 2.2" />
+                </svg>
+                <span>Pub/Sub</span>
+              </span>
+              <span id="nav-obs-pubsub-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-obs-sqlredis"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-obs-sqlredis"
+              tabindex="-1"
+              data-tab="obs-sqlredis"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <ellipse cx="8" cy="4" rx="5" ry="2" />
+                  <path d="M3 4v4c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8v4c0 1.1 2.2 2 5 2s5-.9 5-2V8" />
+                </svg>
+                <span>SQL &amp; Redis</span>
+              </span>
+              <span id="nav-obs-sqlredis-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-post-deploy"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-post-deploy"
+              tabindex="-1"
+              data-tab="post-deploy"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M8 2v8M5 7l3 3 3-3M3 13.5h10" />
+                </svg>
+                <span>Post-Deploy &amp; Investigate</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-obs-watchlist"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-obs-watchlist"
+              tabindex="-1"
+              data-tab="obs-watchlist"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M8 2.5l1.7 3.4 3.8.6-2.7 2.6.6 3.7L8 11l-3.4 1.8.6-3.7L2.5 6.5l3.8-.6z" />
+                </svg>
+                <span>Watchlist Services</span>
+              </span>
+              <span id="nav-obs-watchlist-badge" class="badge badge-neutral num">0</span>
+            </button>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-group-label">Config</div>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-presets"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-presets"
+              tabindex="-1"
+              data-tab="presets"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
+                  <circle cx="5.5" cy="4.5" r="1.4" fill="currentColor" />
+                  <circle cx="10.5" cy="8" r="1.4" fill="currentColor" />
+                  <circle cx="6.5" cy="11.5" r="1.4" fill="currentColor" />
+                </svg>
+                <span>AI Presets</span>
+              </span>
+              <span id="nav-presets-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-playbooks"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-playbooks"
+              tabindex="-1"
+              data-tab="playbooks"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M3 2.5h8.5L14 5v8.5H3z" />
+                  <path d="M5.5 7h5M5.5 9.5h5M5.5 12h3" />
+                </svg>
+                <span>Playbooks</span>
+              </span>
+              <span id="playbooks-count-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              id="tab-roles"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-roles"
+              tabindex="-1"
+              data-tab="roles"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <circle cx="8" cy="5.5" r="2.5" />
+                  <path d="M3 13.5c0-2.5 2.2-4 5-4s5 1.5 5 4" />
+                </svg>
+                <span>Roles &amp; Personas</span>
+              </span>
+              <span id="roles-count-badge" class="badge badge-neutral num">0</span>
+            </button>
+          </div>
         </nav>
 
         <div class="sidebar-footer">
@@ -244,6 +349,74 @@
         </div>
 
         <main class="main-wrap">
+          <div id="obs-shared-chrome" class="obs-chrome" hidden>
+            <div class="panel pad-box obs-header-panel">
+              <div class="obs-head-top">
+                <div>
+                  <div class="obs-title-row">
+                    <h2 id="obs-page-title">Rule Triggers</h2>
+                    <span id="obs-sweep-mode" class="badge badge-neutral">Idle</span>
+                  </div>
+                  <p class="helper-text">
+                    Layer 1 Deterministic Sweep -&gt; Stateful Trend Rules -&gt; Layer 2 Guardrailed AI Investigation
+                  </p>
+                </div>
+                <div class="obs-controls">
+                  <span class="service-pill mono num">
+                    <span id="obs-sweep-counter">Sweep #0</span>
+                    <span>|</span>
+                    <span id="obs-sweep-countdown">Paused</span>
+                  </span>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-obs-sweep-now">Sweep Now</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-pause">Pause</button>
+                  <label class="obs-inline-check">
+                    <input id="obs-toggle-auto-ai" type="checkbox" />
+                    <span>Auto-Trigger AI</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="obs-scope-bar">
+                <div class="obs-scope-left">
+                  <span class="helper-text">Scope:</span>
+                  <div id="obs-scope-chips" class="obs-chips"></div>
+                </div>
+                <div class="obs-scope-right">
+                  <label class="obs-inline-check">
+                    <input id="obs-toggle-watchlist-only" type="checkbox" />
+                    <span id="obs-watchlist-only-label">Watchlist Services Only (0)</span>
+                  </label>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-open-scope">Edit Scope / Discover</button>
+                </div>
+              </div>
+
+              <div id="obs-banner" class="result-box" aria-live="polite" hidden></div>
+            </div>
+
+            <div class="obs-kpi-grid">
+              <button type="button" class="obs-kpi-card" data-obs-goto="tab-obs-rules">
+                <span class="helper-text">Rule Triggers</span>
+                <strong id="obs-kpi-rules-val" class="obs-kpi-val num">0 firing</strong>
+                <span id="obs-kpi-rules-sub" class="helper-text">0 investigating · 0 muted</span>
+              </button>
+              <button type="button" class="obs-kpi-card" data-obs-goto="tab-obs-kube">
+                <span class="helper-text">Kube Events (6h)</span>
+                <strong id="obs-kpi-kube-val" class="obs-kpi-val num">0 issues</strong>
+                <span id="obs-kpi-kube-sub" class="helper-text">0 scoped namespace(s)</span>
+              </button>
+              <button type="button" class="obs-kpi-card" data-obs-goto="tab-obs-pubsub">
+                <span class="helper-text">Pub/Sub Backlog</span>
+                <strong id="obs-kpi-pubsub-val" class="obs-kpi-val num">0</strong>
+                <span id="obs-kpi-pubsub-sub" class="helper-text">0 rising subscription(s)</span>
+              </button>
+              <button type="button" class="obs-kpi-card" data-obs-goto="tab-obs-sqlredis">
+                <span class="helper-text">SQL &amp; Redis</span>
+                <strong id="obs-kpi-sqlredis-val" class="obs-kpi-val num">0 warnings</strong>
+                <span id="obs-kpi-sqlredis-sub" class="helper-text">0 SQL · 0 Redis</span>
+              </button>
+            </div>
+          </div>
+
           <section
             id="panel-health"
             class="tab-panel"
@@ -1596,7 +1769,298 @@
               </div>
             </div>
           </section>
+
+          <section
+            id="panel-obs-rules"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-obs-rules"
+            hidden
+          >
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Edge-Triggered Rule States</h3>
+                  <p class="helper-text">Source: xtack Rule Evaluator (watch-state.local.json) + Grafana /api/alerts</p>
+                </div>
+                <div class="obs-controls">
+                  <label class="obs-inline-check">
+                    <input id="obs-toggle-show-ok" type="checkbox" />
+                    <span id="obs-show-ok-label">Show OK (0)</span>
+                  </label>
+                  <span id="obs-rules-last-sweep" class="helper-text mono">Last sweep: never</span>
+                </div>
+              </div>
+              <div class="obs-table-wrap">
+                <table class="obs-table">
+                  <thead>
+                    <tr>
+                      <th>State</th>
+                      <th>Since</th>
+                      <th>Rule &amp; Target</th>
+                      <th>Source</th>
+                      <th>3-Sweep Trend</th>
+                      <th>Persistence / Cooldown</th>
+                      <th class="obs-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="obs-tbody-rules"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <section
+            id="panel-obs-kube"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-obs-kube"
+            hidden
+          >
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Kubernetes Pod &amp; Deployment Signals</h3>
+                  <p class="helper-text">Source: Grafana Thanos kube-state-metrics PromQL (mTLS)</p>
+                </div>
+                <div class="obs-filter-bar">
+                  <div id="obs-kube-pills" class="obs-pills">
+                    <button type="button" class="btn btn-secondary btn-sm obs-pill is-active" data-kube-filter="ALL">All</button>
+                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="ReplicaFailure">ReplicaFailure</button>
+                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="ErrImagePull">ErrImagePull</button>
+                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="CrashLoopBackOff">CrashLoopBackOff</button>
+                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="OOMKilled">OOMKilled</button>
+                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="Restart">Restart</button>
+                  </div>
+                  <input id="obs-kube-search" type="search" placeholder="Filter workload, pod, namespace..." />
+                </div>
+              </div>
+              <div class="obs-table-wrap">
+                <table class="obs-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Kind</th>
+                      <th>Namespace</th>
+                      <th>Workload</th>
+                      <th>Pod</th>
+                      <th>Details</th>
+                      <th class="obs-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="obs-tbody-kube"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <section
+            id="panel-obs-pubsub"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-obs-pubsub"
+            hidden
+          >
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Pub/Sub Subscription Backlog</h3>
+                  <p class="helper-text">Source: GCP Cloud Monitoring TimeSeries (ADC)</p>
+                </div>
+                <label class="obs-inline-check">
+                  <input id="obs-toggle-pubsub-alert" type="checkbox" />
+                  <span>Only rising or &gt;= 5k undelivered</span>
+                </label>
+              </div>
+              <div class="obs-table-wrap">
+                <table class="obs-table">
+                  <thead>
+                    <tr>
+                      <th>Subscription</th>
+                      <th>Project</th>
+                      <th class="obs-right">Undelivered</th>
+                      <th>3-Sweep Trend</th>
+                      <th>Oldest Unacked</th>
+                      <th>Status</th>
+                      <th class="obs-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="obs-tbody-pubsub"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+
+          <section
+            id="panel-obs-sqlredis"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-obs-sqlredis"
+            hidden
+          >
+            <div class="stack-col">
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h3>Cloud SQL Instances</h3>
+                    <p class="helper-text">Source: GCP Cloud SQL Admin + Cloud Monitoring API</p>
+                  </div>
+                </div>
+                <div class="obs-table-wrap">
+                  <table class="obs-table">
+                    <thead>
+                      <tr>
+                        <th>Instance</th>
+                        <th>Project</th>
+                        <th>State / Tier</th>
+                        <th class="obs-right">CPU %</th>
+                        <th class="obs-right">Connections</th>
+                        <th class="obs-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="obs-tbody-sql"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <div>
+                    <h3>Redis Instances</h3>
+                    <p class="helper-text">Source: Grafana Thanos redis_exporter PromQL</p>
+                  </div>
+                </div>
+                <div class="obs-table-wrap">
+                  <table class="obs-table">
+                    <thead>
+                      <tr>
+                        <th>Instance</th>
+                        <th>Namespace</th>
+                        <th class="obs-right">Memory %</th>
+                        <th class="obs-right">Evictions (5m)</th>
+                        <th class="obs-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="obs-tbody-redis"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section
+            id="panel-obs-watchlist"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-obs-watchlist"
+            hidden
+          >
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Watchlist Services</h3>
+                  <p class="helper-text">
+                    Saved locally in <code class="mono">settings.local.json -&gt; watchlistServices</code> (auto-seeded from <code class="mono">postDeployProfiles</code>).
+                  </p>
+                </div>
+              </div>
+              <form id="form-obs-add-watch" class="pad-box border-bottom obs-watch-form">
+                <div class="field">
+                  <label for="obs-watch-name">Service / Resource</label>
+                  <input id="obs-watch-name" type="text" placeholder="e.g. mmdwautoapprovetmf" required />
+                </div>
+                <div class="field">
+                  <label for="obs-watch-kind">Type</label>
+                  <select id="obs-watch-kind">
+                    <option value="k8s">K8s Workload</option>
+                    <option value="pubsub">Pub/Sub Subscription</option>
+                    <option value="sql">Cloud SQL Instance</option>
+                    <option value="redis">Redis Instance</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="obs-watch-scope">Namespace / Project</label>
+                  <input id="obs-watch-scope" type="text" placeholder="e.g. tmf-workflow-prod" />
+                </div>
+                <div class="field">
+                  <label for="obs-watch-repo">Local Repo (optional)</label>
+                  <input id="obs-watch-repo" type="text" placeholder="e.g. athena" />
+                </div>
+                <div class="field obs-watch-submit-wrap">
+                  <button type="submit" class="btn btn-primary btn-sm">+ Add to Watchlist</button>
+                </div>
+              </form>
+              <div class="obs-table-wrap">
+                <table class="obs-table">
+                  <thead>
+                    <tr>
+                      <th>Service / Resource</th>
+                      <th>Type</th>
+                      <th>Scope</th>
+                      <th>Local Repo</th>
+                      <th>Origin</th>
+                      <th class="obs-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="obs-tbody-watchlist"></tbody>
+                </table>
+              </div>
+            </div>
+          </section>
         </main>
+      </div>
+    </div>
+
+    <div id="obs-scope-modal" class="obs-modal" hidden>
+      <div class="obs-modal-dialog panel" role="dialog" aria-modal="true" aria-labelledby="obs-scope-modal-title">
+        <div class="panel-head">
+          <h3 id="obs-scope-modal-title">Ownership Scope &amp; Discovery</h3>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-close-scope">Close</button>
+        </div>
+        <div class="pad-box stack-col">
+          <div class="form-grid">
+            <div class="field">
+              <label for="obs-scope-org">Grafana Org ID</label>
+              <input id="obs-scope-org" type="text" placeholder="e.g. 1032 (blank = default)" />
+            </div>
+            <div class="field">
+              <label for="obs-scope-interval">Sweep Interval</label>
+              <select id="obs-scope-interval">
+                <option value="60">Every 1 min</option>
+                <option value="300" selected>Every 5 min</option>
+                <option value="600">Every 10 min</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="obs-inline-check">
+            <input id="obs-scope-adaptive" type="checkbox" />
+            <span>Adaptive 1m sweep when any rule is firing</span>
+          </label>
+
+          <div class="card-actions no-top-margin">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-discover">Discover Namespaces &amp; GCP Projects</button>
+            <span id="obs-discover-status" class="helper-text"></span>
+          </div>
+
+          <div class="field">
+            <label for="obs-scope-ns-filter">Kubernetes Namespaces (Thanos)</label>
+            <input id="obs-scope-ns-filter" type="search" placeholder="Filter namespaces..." />
+            <div id="obs-scope-ns-list" class="obs-checklist"></div>
+            <input id="obs-scope-ns-manual" type="text" placeholder="Add comma-separated namespaces manually..." />
+          </div>
+
+          <div class="field">
+            <label for="obs-scope-proj-filter">GCP Projects (Pub/Sub &amp; Cloud SQL)</label>
+            <input id="obs-scope-proj-filter" type="search" placeholder="Filter GCP projects..." />
+            <div id="obs-scope-proj-list" class="obs-checklist"></div>
+            <input id="obs-scope-proj-manual" type="text" placeholder="Add comma-separated GCP project IDs manually..." />
+          </div>
+
+          <div class="card-actions">
+            <button type="button" class="btn btn-primary" id="btn-obs-save-scope">Save Scope &amp; Sweep Now</button>
+          </div>
+        </div>
       </div>
     </div>
 

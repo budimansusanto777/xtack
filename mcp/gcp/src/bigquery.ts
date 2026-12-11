@@ -4,7 +4,7 @@ import { assertProjectId, googleJsonRequest } from "./auth.js";
 const BQ_BASE_URL = "https://bigquery.googleapis.com/bigquery/v2";
 const TIB_BYTES = 1024 ** 4;
 const ON_DEMAND_USD_PER_TIB = 5;
-export const DEFAULT_CONFIRM_BYTES = 100 * 1024 ** 3; // 100 GiB scan confirmation gate
+export const DEFAULT_CONFIRM_BYTES = 20 * 1024 ** 3; // 20 GiB scan confirmation gate
 export const MAX_RETURN_ROWS = 1000;
 const BQ_QUERY_TIMEOUT_MS = 30_000;
 // Client abort must outlive BigQuery's timeoutMs so the "did not complete" response can arrive.

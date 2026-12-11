@@ -23,7 +23,8 @@ test("fetchLogsShape severity is normalized to upper case and validated", () => 
     assert.equal(logs.safeParse({ project_id: "p", severity: bad }).success, false, String(bad));
   }
   assert.equal(logs.safeParse({ project_id: "", severity: "INFO" }).success, false);
-  assert.equal(logs.safeParse({ project_id: "p", range_minutes: 43201 }).success, false);
+  assert.equal(logs.safeParse({ project_id: "p", range_minutes: 10081 }).success, false);
+  assert.equal(logs.safeParse({ project_id: "p", filter: "a".repeat(2001) }).success, false);
   assert.equal(logs.safeParse({ project_id: "p", limit: 201 }).success, false);
 });
 
@@ -80,4 +81,38 @@ test("googleJsonRequest aborts the fetch when timeoutMs elapses", async () => {
   );
   assert.equal(seen?.aborted, true);
   assert.ok(Date.now() - started < 5000);
+});
+
+test("googleJsonRequest adds actionable hints on 403 and 429 responses", async () => {
+  await assert.rejects(
+    googleJsonRequest(
+      async () => ({
+        ok: false,
+        status: 403,
+        statusText: "Forbidden",
+        async text() {
+          return JSON.stringify({ error: { message: "VPC Service Controls" } });
+        },
+      }),
+      { getAccessToken: async () => ({ accessToken: "t" }) },
+      "https://example.invalid/x"
+    ),
+    /VPN \/ VPC-SC/
+  );
+
+  await assert.rejects(
+    googleJsonRequest(
+      async () => ({
+        ok: false,
+        status: 429,
+        statusText: "Too Many Requests",
+        async text() {
+          return JSON.stringify({ error: { message: "Quota exceeded" } });
+        },
+      }),
+      { getAccessToken: async () => ({ accessToken: "t" }) },
+      "https://example.invalid/x"
+    ),
+    /do not retry immediately/
+  );
 });

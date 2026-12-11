@@ -29,7 +29,7 @@ Environment overrides:
   GRAFANA_ORG         Optional default Grafana org name or numeric ID
   GOOGLE_CLOUD_PROJECT Optional default GCP project ID for xtack-gcp
   GOOGLE_APPLICATION_CREDENTIALS Optional service account JSON path
-  BQ_CONFIRM_BYTES    Optional BigQuery scan gate in bytes (default 100 GiB)
+  BQ_CONFIRM_BYTES    Optional BigQuery scan gate in bytes (default 20 GiB)
 EOF
       exit 0
       ;;

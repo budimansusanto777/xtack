@@ -10,11 +10,13 @@ import { loadProjects } from "./projects.js";
 import { loadWorkspaceMemory } from "./memory.js";
 import { loadChatSessions } from "./chat.js";
 import { loadPostDeployProfiles, syncPostDeployDefaults } from "./post-deploy.js";
+import { initObservability, loadObservabilityState } from "./observability.js";
 import { wireEvents } from "./events.js";
 
 async function boot() {
   initTheme();
   initTabs();
+  initObservability();
   wireEvents();
   try {
     await Promise.all([
@@ -26,6 +28,7 @@ async function boot() {
       loadWorkspaceMemory(),
       loadProjects(),
       loadPostDeployProfiles(),
+      loadObservabilityState(),
     ]);
   } catch (err) {
     setResultBox($("grafana-test-result"), "err", err.message);
