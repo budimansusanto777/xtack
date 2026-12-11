@@ -163,6 +163,26 @@
             <button
               type="button"
               class="tab-btn"
+              id="tab-obs-services"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-obs-services"
+              tabindex="-1"
+              data-tab="obs-services"
+            >
+              <span class="nav-label">
+                <svg class="nav-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="4" rx="1" />
+                  <rect x="2" y="9.5" width="12" height="4" rx="1" />
+                  <path d="M5 4.5h.01M5 11.5h.01" />
+                </svg>
+                <span>Service Health</span>
+              </span>
+              <span id="nav-obs-services-badge" class="badge badge-neutral num">0</span>
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
               id="tab-obs-kube"
               role="tab"
               aria-selected="false"
@@ -420,6 +440,11 @@
                 <span class="helper-text">Rule Triggers</span>
                 <strong id="obs-kpi-rules-val" class="obs-kpi-val num">0 firing</strong>
                 <span id="obs-kpi-rules-sub" class="helper-text">0 investigating · 0 muted</span>
+              </button>
+              <button type="button" class="obs-kpi-card" data-obs-goto="tab-obs-services">
+                <span class="helper-text">Service Health</span>
+                <strong id="obs-kpi-services-val" class="obs-kpi-val num">0 degraded</strong>
+                <span id="obs-kpi-services-sub" class="helper-text">0 picked service(s)</span>
               </button>
               <button type="button" class="obs-kpi-card" data-obs-goto="tab-obs-kube">
                 <span class="helper-text">Kube Events (6h)</span>
@@ -1833,6 +1858,73 @@
           </section>
 
           <section
+            id="panel-obs-services"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-obs-services"
+            hidden
+          >
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3>Service Golden Signals</h3>
+                  <p class="helper-text">Source: Grafana Thanos Envoy &amp; cAdvisor PromQL (scoped strictly to picked services)</p>
+                </div>
+                <div class="obs-filter-bar">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-obs-pick-services">Pick Services (<span id="obs-svc-picked-count">0</span>)</button>
+                  <label class="obs-inline-check">
+                    <input id="obs-svc-issues-only" type="checkbox" />
+                    <span>Degraded / Warning Only</span>
+                  </label>
+                  <input id="obs-svc-search" type="search" placeholder="Filter services..." />
+                  <select id="obs-svc-window" aria-label="Metric rate window">
+                    <option value="5m" selected>Window: 5m</option>
+                    <option value="15m">Window: 15m</option>
+                    <option value="1h">Window: 1h</option>
+                  </select>
+                  <select id="obs-svc-sort" aria-label="Sort services">
+                    <option value="severity">Sort: Severity</option>
+                    <option value="err5xx">Sort: 5xx %</option>
+                    <option value="latency">Sort: Latency p95</option>
+                    <option value="cpu">Sort: CPU %</option>
+                    <option value="mem">Sort: Memory %</option>
+                    <option value="throttle">Sort: Throttle %</option>
+                    <option value="restarts">Sort: Restarts (6h)</option>
+                    <option value="rps">Sort: RPS</option>
+                  </select>
+                </div>
+              </div>
+              <div class="obs-table-wrap">
+                <table class="obs-table obs-svc-table">
+                  <thead>
+                    <tr>
+                      <th>Service</th>
+                      <th>Traffic / Restarts</th>
+                      <th>Errors (5xx / 4xx)</th>
+                      <th>CPU</th>
+                      <th>Memory</th>
+                      <th>Throttle</th>
+                      <th>Latency</th>
+                      <th class="obs-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="obs-tbody-services"></tbody>
+                </table>
+              </div>
+              <div id="obs-svc-inspector" class="pad-box obs-svc-inspector" hidden>
+                <div class="obs-head-top">
+                  <div>
+                    <h4 id="obs-svc-inspector-title">PromQL &amp; Rule Thresholds</h4>
+                    <p class="helper-text">Envoy metrics filter by service + environment; container metrics filter by container + namespace.</p>
+                  </div>
+                  <span id="obs-svc-inspector-badge" class="badge badge-neutral"></span>
+                </div>
+                <div id="obs-svc-inspector-queries" class="obs-query-grid"></div>
+              </div>
+            </div>
+          </section>
+
+          <section
             id="panel-obs-kube"
             class="tab-panel"
             role="tabpanel"
@@ -2081,6 +2173,37 @@
 
           <div class="card-actions">
             <button type="button" class="btn btn-primary" id="btn-obs-save-scope">Save Scope &amp; Sweep Now</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="obs-svc-picker-modal" class="obs-modal" hidden>
+      <div class="obs-modal-dialog panel" role="dialog" aria-modal="true" aria-labelledby="obs-svc-picker-title">
+        <div class="panel-head">
+          <div>
+            <h3 id="obs-svc-picker-title">Pick Monitored Services</h3>
+            <p class="helper-text">Only selected services are queried for RPS, 5xx/4xx, CPU, Memory, Throttle, and Latency (max 25).</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-close-svc-picker">Close</button>
+        </div>
+        <div class="pad-box stack-col">
+          <div class="card-actions no-top-margin">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-discover-services">Refresh Services from Thanos</button>
+            <span id="obs-svc-discover-status" class="helper-text"></span>
+          </div>
+          <div class="field">
+            <label for="obs-svc-picker-filter">Available Services (Scoped Namespaces + Watchlist)</label>
+            <input id="obs-svc-picker-filter" type="search" placeholder="Filter by service name or namespace..." />
+            <div id="obs-svc-picker-list" class="obs-checklist"></div>
+            <input id="obs-svc-picker-manual" type="text" placeholder="Add comma-separated service names manually (e.g. approvalapp, n8ntmf)..." />
+          </div>
+          <div class="obs-head-top">
+            <span id="obs-svc-picker-count" class="helper-text">0 service(s) selected</span>
+            <div class="controls">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-clear-svc-picker">Clear</button>
+              <button type="button" class="btn btn-primary" id="btn-obs-save-services">Save &amp; Sweep Now</button>
+            </div>
           </div>
         </div>
       </div>

@@ -30,7 +30,10 @@ import {
 } from "../routes/reviews.mjs";
 import { findEditedSinceDraft } from "../js/reviews.js";
 import { buildInvestigatePrompt, buildPostDeployPrompt } from "../js/post-deploy.js";
-import { evaluateSweep } from "../lib/observability.mjs";
+import {
+  collectServiceHealthSignals,
+  evaluateSweep,
+} from "../lib/observability.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_REPO_DIR = path.resolve(__dirname, "../..");
@@ -192,6 +195,9 @@ test("static UI assets return 200 with expected content types", async () => {
     assert.doesNotMatch(html.text, /brand-mark/);
     assert.match(html.text, /id="btn-obs-toggle-scope"/);
     assert.match(html.text, /id="obs-header-body"/);
+    assert.match(html.text, /id="tab-obs-services"/);
+    assert.match(html.text, /id="panel-obs-services"/);
+    assert.match(html.text, /id="obs-svc-picker-modal"/);
 
     for (const iconPath of ["/favicon.png", "/favicon.ico"]) {
       const icon = await invoke(handler, "GET", iconPath);
@@ -3943,4 +3949,210 @@ test("buildAgyConfirmedShipAllowRules grants confirmed ship rules only after pay
     ),
     ["command(regex:(?:cd\\s+\\S+\\s+&&\\s+)?arc\\s+diff(?:\\s+.*)?)"]
   );
+});
+
+test("collectServiceHealthSignals correlates Envoy and cAdvisor metrics strictly for picked services", async () => {
+  let called = 0;
+  const mockClient = {
+    queryPrometheus: async ({ query }) => {
+      called += 1;
+      if (query.includes("envoy_cluster_upstream_rq_xx")) {
+        return {
+          data: {
+            result: [
+              { metric: { service: "approvalapp", environment: "prod", envoy_response_code_class: "2" }, value: [1, "8.0"] },
+              { metric: { service: "approvalapp", environment: "prod", envoy_response_code_class: "5" }, value: [1, "1.0"] },
+              { metric: { service: "approvalapp", environment: "prod", envoy_response_code_class: "4" }, value: [1, "1.0"] },
+              { metric: { service: "approvalapp", environment: "stg", envoy_response_code_class: "5" }, value: [1, "5.0"] },
+            ],
+          },
+        };
+      }
+      if (query.includes("0.95")) {
+        return {
+          data: {
+            result: [{ metric: { service: "approvalapp", environment: "prod" }, value: [1, "1420"] }],
+          },
+        };
+      }
+      if (query.includes("0.99")) {
+        return {
+          data: {
+            result: [{ metric: { service: "approvalapp", environment: "prod" }, value: [1, "2850"] }],
+          },
+        };
+      }
+      if (query.includes("restarts_total")) {
+        return {
+          data: {
+            result: [{ metric: { namespace: "indodana-mamunda-prod", container: "approvalapp" }, value: [1, "1"] }],
+          },
+        };
+      }
+      if (query.includes("container_cpu_usage_seconds_total")) {
+        return {
+          data: {
+            result: [{ metric: { namespace: "indodana-mamunda-prod", container: "approvalapp" }, value: [1, "0.16"] }],
+          },
+        };
+      }
+      if (query.includes('resource="cpu"')) {
+        return {
+          data: {
+            result: [{ metric: { namespace: "indodana-mamunda-prod", container: "approvalapp" }, value: [1, "0.2"] }],
+          },
+        };
+      }
+      if (query.includes("container_memory_working_set_bytes")) {
+        return {
+          data: {
+            result: [{ metric: { namespace: "indodana-mamunda-prod", container: "approvalapp" }, value: [1, String(800 * 1024 * 1024)] }],
+          },
+        };
+      }
+      if (query.includes('resource="memory"')) {
+        return {
+          data: {
+            result: [{ metric: { namespace: "indodana-mamunda-prod", container: "approvalapp" }, value: [1, String(896 * 1024 * 1024)] }],
+          },
+        };
+      }
+      if (query.includes("cfs_throttled_periods_total")) {
+        return {
+          data: {
+            result: [{ metric: { namespace: "indodana-mamunda-prod", container: "approvalapp" }, value: [1, "28.4"] }],
+          },
+        };
+      }
+      return { data: { result: [] } };
+    },
+  };
+
+  const empty = await collectServiceHealthSignals(mockClient, { services: [] });
+  assert.equal(empty.services.length, 0);
+  assert.equal(called, 0);
+
+  let seenWindow1h = false;
+  const winClient = {
+    queryPrometheus: async ({ query }) => {
+      if (query.includes("[1h]")) seenWindow1h = true;
+      return { data: { result: [] } };
+    },
+  };
+  await collectServiceHealthSignals(winClient, {
+    services: ["approvalapp"],
+    window: "1h",
+  });
+  assert.equal(seenWindow1h, true);
+
+  const res = await collectServiceHealthSignals(mockClient, {
+    org: "26",
+    services: ["approvalapp"],
+    namespaces: ["indodana-mamunda-prod"],
+  });
+  assert.equal(res.errors.length, 0);
+  assert.equal(res.services.length, 1);
+  const row = res.services[0];
+  assert.equal(row.service, "approvalapp");
+  assert.equal(row.namespace, "indodana-mamunda-prod");
+  assert.equal(row.hasHttpMetrics, true);
+  assert.equal(row.restarts6h, 1);
+
+  const workerRes = await collectServiceHealthSignals(winClient, {
+    services: ["atwgeocodeworker"],
+  });
+  assert.equal(workerRes.services[0].hasHttpMetrics, false);
+  assert.equal(row.rps, 10);
+  assert.equal(row.err5xxPct, 10);
+  assert.equal(row.err4xxPct, 10);
+  assert.equal(row.cpuPct, 80);
+  assert.equal(row.memPct, 89.3);
+  assert.equal(row.throttlePct, 28.4);
+  assert.equal(row.p95Ms, 1420);
+  assert.equal(row.p99Ms, 2850);
+
+  const t0 = Date.UTC(2026, 11, 10, 10, 0, 0);
+  const s1 = evaluateSweep({
+    prevState: null,
+    nowMs: t0,
+    signals: { serviceHealth: [row] },
+  });
+  assert.equal(s1.serviceHealth[0].severity, "CRITICAL");
+  assert.equal(
+    s1.rules.some((r) => r.id === "svc:indodana-mamunda-prod:approvalapp:5xx" && r.state === "OK"),
+    true
+  );
+  const s2 = evaluateSweep({
+    prevState: s1.nextState,
+    nowMs: t0 + 5 * 60_000,
+    signals: { serviceHealth: [row] },
+  });
+  const fired5xx = s2.rules.find((r) => r.id === "svc:indodana-mamunda-prod:approvalapp:5xx");
+  const firedMem = s2.rules.find((r) => r.id === "svc:indodana-mamunda-prod:approvalapp:mem");
+  const firedThr = s2.rules.find((r) => r.id === "svc:indodana-mamunda-prod:approvalapp:throttle");
+  assert.equal(fired5xx.state, "FIRING");
+  assert.equal(firedMem.state, "FIRING");
+  assert.equal(firedThr.state, "FIRING");
+});
+
+test("observability discover-services filters infra sidecars and persists picked serviceHealthServices", async () => {
+  const fx = setupFixture();
+  try {
+    fs.writeFileSync(
+      path.join(fx.installDir, "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          "xtack-grafana": {
+            env: { GRAFANA_URL: "https://grafana.example.com", GRAFANA_TOKEN: "glsa_test" },
+          },
+        },
+      })
+    );
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      grafanaClientFactory: () => ({
+        queryPrometheus: async ({ query }) => {
+          if (query.includes("kube_pod_container_info")) {
+            return {
+              data: {
+                result: [
+                  { metric: { namespace: "tmf-n8n-prod", container: "n8ntmf" }, value: [1, "1"] },
+                  { metric: { namespace: "tmf-n8n-prod", container: "envoy" }, value: [1, "1"] },
+                  { metric: { namespace: "tmf-n8n-prod", container: "POD" }, value: [1, "1"] },
+                ],
+              },
+            };
+          }
+          return { data: { result: [] } };
+        },
+        close() {},
+      }),
+    });
+
+    const saveCfg = await invoke(handler, "PUT", "/api/observability/config", {
+      namespaces: ["tmf-n8n-prod"],
+      serviceHealthServices: ["n8ntmf"],
+      serviceHealthWindow: "1h",
+    });
+    assert.equal(saveCfg.status, 200);
+    assert.deepEqual(saveCfg.json().scope.serviceHealthServices, ["n8ntmf"]);
+    assert.equal(saveCfg.json().scope.serviceHealthWindow, "1h");
+
+    const invalidWin = await invoke(handler, "PUT", "/api/observability/config", {
+      serviceHealthWindow: "30d",
+    });
+    assert.equal(invalidWin.status, 200);
+    assert.equal(invalidWin.json().scope.serviceHealthWindow, "5m");
+
+    const discSvc = await invoke(handler, "GET", "/api/observability/discover-services");
+    assert.equal(discSvc.status, 200);
+    assert.deepEqual(discSvc.json().services, [{ name: "n8ntmf", namespace: "tmf-n8n-prod" }]);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
 });

@@ -8,13 +8,17 @@ import {
 } from "../lib/config.mjs";
 import { readJsonBody, sendJson } from "../lib/http.mjs";
 import {
+  INFRA_SIDECAR_CONTAINERS,
   VALID_WATCH_KINDS,
   collectGcpSignals,
   collectGrafanaSignals,
+  collectServiceHealthSignals,
+  escapePromRegex,
   evaluateSweep,
   extractPromVector,
   normalizeScope,
   normalizeWatchItem,
+  resolveServiceHealthTargets,
   resolveWatchlist,
 } from "../lib/observability.mjs";
 
@@ -33,7 +37,7 @@ export function createObservabilityRoutes(ctx) {
         sweepNumber: 0,
         lastSweepAt: null,
         rulesById: {},
-        lastSignals: { kubeEvents: [], pubsub: [], sql: [], redis: [], errors: [] },
+        lastSignals: { kubeEvents: [], pubsub: [], sql: [], redis: [], serviceHealth: [], errors: [] },
       };
     }
     try {
@@ -82,6 +86,7 @@ export function createObservabilityRoutes(ctx) {
       pubsub: Array.isArray(sig.pubsub) ? sig.pubsub : [],
       sql: Array.isArray(sig.sql) ? sig.sql : [],
       redis: Array.isArray(sig.redis) ? sig.redis : [],
+      serviceHealth: Array.isArray(sig.serviceHealth) ? sig.serviceHealth : [],
       errors: Array.isArray(sig.errors) ? sig.errors : [],
       inFlight: Boolean(inFlightSweep),
       ...overrides,
@@ -89,14 +94,22 @@ export function createObservabilityRoutes(ctx) {
   }
 
   async function runSweepOnce(bodyOverride) {
-    const { scope } = getScopeAndWatchlist();
+    const { scope, watchlist } = getScopeAndWatchlist();
     const effectiveScope =
-      bodyOverride && typeof bodyOverride === "object" && (bodyOverride.namespaces || bodyOverride.gcpProjects || bodyOverride.org !== undefined)
+      bodyOverride &&
+      typeof bodyOverride === "object" &&
+      (bodyOverride.namespaces ||
+        bodyOverride.gcpProjects ||
+        bodyOverride.serviceHealthServices ||
+        bodyOverride.serviceHealthWindow !== undefined ||
+        bodyOverride.org !== undefined)
         ? normalizeScope({ ...scope, ...bodyOverride }, scope.org)
         : scope;
+    const serviceTargets = resolveServiceHealthTargets(effectiveScope, watchlist);
 
     const errors = [];
     let grafanaResult = { kubeEvents: [], redis: [], grafanaAlerts: [], errors: [] };
+    let svcHealthResult = { services: [], errors: [] };
     let gcpResult = { pubsub: [], sql: [], errors: [] };
 
     const tasks = [];
@@ -107,13 +120,26 @@ export function createObservabilityRoutes(ctx) {
         try {
           const gEnv = getGrafanaEnv(installDir, env).env;
           gClient = await clients.createGrafana(gEnv);
-          grafanaResult = await collectGrafanaSignals(gClient, {
-            org: effectiveScope.org || undefined,
-            namespaces: effectiveScope.namespaces,
-          });
-          errors.push(...grafanaResult.errors);
+          const org = effectiveScope.org || undefined;
+          const [graf, svc] = await Promise.all([
+            collectGrafanaSignals(gClient, {
+              org,
+              namespaces: effectiveScope.namespaces,
+            }),
+            serviceTargets.length > 0
+              ? collectServiceHealthSignals(gClient, {
+                  org,
+                  services: serviceTargets,
+                  namespaces: effectiveScope.namespaces,
+                  window: effectiveScope.serviceHealthWindow,
+                })
+              : Promise.resolve({ services: [], errors: [] }),
+          ]);
+          grafanaResult = graf;
+          svcHealthResult = svc;
+          errors.push(...grafanaResult.errors, ...svcHealthResult.errors);
         } catch (err) {
-          if (effectiveScope.namespaces.length > 0) {
+          if (effectiveScope.namespaces.length > 0 || serviceTargets.length > 0) {
             errors.push(
               `Grafana sweep skipped: ${err instanceof Error ? err.message : String(err)}`
             );
@@ -153,6 +179,7 @@ export function createObservabilityRoutes(ctx) {
         grafanaAlerts: grafanaResult.grafanaAlerts,
         pubsub: gcpResult.pubsub,
         sql: gcpResult.sql,
+        serviceHealth: svcHealthResult.services,
       },
       nowMs: nowFn(),
     });
@@ -164,6 +191,7 @@ export function createObservabilityRoutes(ctx) {
         pubsub: evaluated.pubsub,
         sql: evaluated.sql,
         redis: evaluated.redis,
+        serviceHealth: evaluated.serviceHealth,
         errors,
       },
     };
@@ -324,6 +352,57 @@ export function createObservabilityRoutes(ctx) {
       }
 
       return sendJson(res, 200, { orgs, namespaces, gcpProjects, errors });
+    }
+
+    if (method === "GET" && pathname === "/api/observability/discover-services") {
+      const { settings, scope, watchlist } = getScopeAndWatchlist();
+      const orgParam =
+        (reqUrl.searchParams.get("org") || scope.org || "").trim() || undefined;
+      const nsList = scope.namespaces;
+      const nsRe = escapePromRegex(nsList);
+      const errors = [];
+      /** @type {Map<string, { name: string, namespace: string }>} */
+      const svcMap = new Map();
+      const addSvc = (rawName, rawNs) => {
+        const name = String(rawName || "").trim();
+        const namespace = String(rawNs || "").trim();
+        if (!name || INFRA_SIDECAR_CONTAINERS.has(name.toLowerCase())) return;
+        const key = `${name}:${namespace}`;
+        if (!svcMap.has(key)) svcMap.set(key, { name, namespace });
+      };
+
+      for (const w of watchlist) {
+        if (w?.kind === "k8s") addSvc(w.name, w.scope || "");
+      }
+      for (const prof of Array.isArray(settings?.postDeployProfiles)
+        ? settings.postDeployProfiles
+        : []) {
+        addSvc(prof?.service, prof?.env || "");
+      }
+
+      let gClient;
+      try {
+        const gEnv = getGrafanaEnv(installDir, env).env;
+        gClient = await clients.createGrafana(gEnv);
+        const promQuery = nsRe
+          ? `group by (namespace, container) (kube_pod_container_info{namespace=~"${nsRe}"})`
+          : "group by (namespace, container) (kube_pod_container_info)";
+        const resp = await gClient.queryPrometheus({ org: orgParam, query: promQuery });
+        for (const row of extractPromVector(resp)) {
+          addSvc(row.metric?.container, row.metric?.namespace);
+        }
+      } catch (err) {
+        errors.push(
+          `Service discovery: ${err instanceof Error ? err.message : String(err)}`
+        );
+      } finally {
+        gClient?.close?.();
+      }
+
+      const services = Array.from(svcMap.values()).sort(
+        (a, b) => a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace)
+      );
+      return sendJson(res, 200, { services, errors });
     }
 
     if (method === "GET" && pathname === "/api/observability/state") {

@@ -12,6 +12,7 @@ import {
 
 const OBS_LIVE_TABS = new Set([
   "tab-obs-rules",
+  "tab-obs-services",
   "tab-obs-kube",
   "tab-obs-pubsub",
   "tab-obs-sqlredis",
@@ -20,6 +21,7 @@ const OBS_LIVE_TABS = new Set([
 
 const OBS_TITLES = {
   "tab-obs-rules": "Rule Triggers",
+  "tab-obs-services": "Service Health",
   "tab-obs-kube": "Kube Events",
   "tab-obs-pubsub": "Pub/Sub",
   "tab-obs-sqlredis": "SQL & Redis",
@@ -33,6 +35,8 @@ const obsState = {
     org: "",
     namespaces: /** @type {string[]} */ ([]),
     gcpProjects: /** @type {string[]} */ ([]),
+    serviceHealthServices: /** @type {string[]} */ ([]),
+    serviceHealthWindow: "5m",
     watchlistOnly: false,
     intervalSec: 300,
     adaptiveOnFiring: false,
@@ -40,6 +44,7 @@ const obsState = {
   },
   watchlist: /** @type {any[]} */ ([]),
   rules: /** @type {any[]} */ ([]),
+  serviceHealth: /** @type {any[]} */ ([]),
   kubeEvents: /** @type {any[]} */ ([]),
   pubsub: /** @type {any[]} */ ([]),
   sql: /** @type {any[]} */ ([]),
@@ -47,15 +52,22 @@ const obsState = {
   errors: /** @type {string[]} */ ([]),
   discoveredNamespaces: /** @type {string[]} */ ([]),
   discoveredProjects: /** @type {any[]} */ ([]),
+  discoveredServices: /** @type {Array<{ name: string, namespace: string }>} */ ([]),
   modalSelectedNs: new Set(),
   modalSelectedProj: new Set(),
+  modalSelectedServices: new Set(),
   modalNsFilter: "",
   modalProjFilter: "",
+  modalSvcFilter: "",
   paused: false,
   sweeping: false,
   countdownSec: 300,
   kubeFilter: "ALL",
   kubeSearch: "",
+  svcSearch: "",
+  svcIssuesOnly: false,
+  svcSort: "severity",
+  selectedSvcKey: "",
   pubsubAlertOnly: false,
   showOkRules: false,
   scopeCollapsed:
@@ -68,7 +80,8 @@ const obsState = {
 function hasActiveScope() {
   return (
     obsState.scope.namespaces.length > 0 ||
-    obsState.scope.gcpProjects.length > 0
+    obsState.scope.gcpProjects.length > 0 ||
+    (obsState.scope.serviceHealthServices?.length || 0) > 0
   );
 }
 
@@ -140,6 +153,7 @@ function syncScopeToggleUi() {
   const scopeCount =
     obsState.scope.namespaces.length +
     obsState.scope.gcpProjects.length +
+    (obsState.scope.serviceHealthServices?.length || 0) +
     (obsState.scope.org ? 1 : 0);
   const hasNotice = Boolean($("obs-banner") && !$("obs-banner")?.hidden);
   if (btn) {
@@ -240,6 +254,9 @@ function renderScopeAndHeader() {
     for (const proj of obsState.scope.gcpProjects) {
       chips.push(`<span class="service-pill mono">gcp:${escapeHtml(proj)}</span>`);
     }
+    for (const svc of obsState.scope.serviceHealthServices || []) {
+      chips.push(`<span class="service-pill mono">svc:${escapeHtml(svc)}</span>`);
+    }
     chipsEl.innerHTML =
       chips.join("") ||
       '<span class="helper-text">No namespaces or GCP projects selected. Click Edit Scope / Discover.</span>';
@@ -306,6 +323,18 @@ function renderKpisAndBadges() {
 
   if ($("nav-obs-rules-badge")) {
     $("nav-obs-rules-badge").textContent = String(firingCount + invCount);
+  }
+  const svcRows = obsState.serviceHealth;
+  const svcDegraded = svcRows.filter((s) => s.severity === "CRITICAL" || s.severity === "WARN").length;
+  const svcTargetsCount = (obsState.scope.serviceHealthServices || []).length;
+  if ($("obs-kpi-services-val")) {
+    $("obs-kpi-services-val").textContent = `${svcDegraded} degraded`;
+  }
+  if ($("obs-kpi-services-sub")) {
+    $("obs-kpi-services-sub").textContent = `${svcTargetsCount} picked · ${svcRows.length} row(s)`;
+  }
+  if ($("nav-obs-services-badge")) {
+    $("nav-obs-services-badge").textContent = String(svcDegraded);
   }
   if ($("nav-obs-kube-badge")) {
     $("nav-obs-kube-badge").textContent = String(kube.length);
@@ -576,6 +605,172 @@ function renderSqlRedisTables() {
   }
 }
 
+function formatLatencyMs(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "-";
+  return ms >= 1000 ? `${(ms / 1000).toFixed(2)}s` : `${Math.round(ms)}ms`;
+}
+
+function formatMemPair(usedBytes, limitBytes) {
+  if (
+    typeof usedBytes !== "number" ||
+    typeof limitBytes !== "number" ||
+    !Number.isFinite(usedBytes) ||
+    !Number.isFinite(limitBytes) ||
+    limitBytes <= 0
+  ) {
+    return "";
+  }
+  const gib = 1024 * 1024 * 1024;
+  if (limitBytes >= gib) {
+    return `${(usedBytes / gib).toFixed(2)}/${(limitBytes / gib).toFixed(1)} GiB`;
+  }
+  return `${Math.round(usedBytes / (1024 * 1024))}/${Math.round(limitBytes / (1024 * 1024))} MiB`;
+}
+
+function renderServiceHealthInspector(row) {
+  const wrap = $("obs-svc-inspector");
+  const queriesEl = $("obs-svc-inspector-queries");
+  const badgeEl = $("obs-svc-inspector-badge");
+  if (!wrap || !queriesEl) return;
+  if (!row) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  const svc = row.service;
+  const ns = row.namespace && row.namespace !== "-" ? row.namespace : "<namespace>";
+  const env = row.environment || "prod";
+  const win = obsState.scope.serviceHealthWindow || "5m";
+  if (badgeEl) badgeEl.textContent = `${ns} / ${svc} (${win})`;
+  const envoyQ = `# RPS & Error Classes (Envoy)\nsum by (service, environment, envoy_response_code_class) (\n  rate(envoy_cluster_upstream_rq_xx{service="${svc}", environment="${env}"}[${win}])\n)\n\n# Latency p95 / p99 (ms)\nhistogram_quantile(0.95,\n  sum by (le) (rate(envoy_cluster_upstream_rq_time_bucket{service="${svc}", environment="${env}"}[${win}]))\n)`;
+  const kubeQ = `# CPU %, Memory %, Throttle % & Restarts\nmax(rate(container_cpu_usage_seconds_total{container="${svc}", namespace="${ns}"}[${win}]))\n  / max(kube_pod_container_resource_limits{container="${svc}", namespace="${ns}", resource="cpu"}) * 100\n\nmax(rate(container_cpu_cfs_throttled_periods_total{container="${svc}", namespace="${ns}"}[${win}]))\n  / clamp_min(max(rate(container_cpu_cfs_periods_total{container="${svc}", namespace="${ns}"}[${win}])), 1) * 100\n\n# Triggers (2/2 sweeps): 5xx>=5% (rps>=0.5) | Mem>=85% | CPU>=85% | Throttle>=25% | p95>=2000ms`;
+  queriesEl.innerHTML = `<pre class="obs-query-box">${escapeHtml(envoyQ)}</pre><pre class="obs-query-box">${escapeHtml(kubeQ)}</pre>`;
+}
+
+function renderServiceHealthTable() {
+  const pickedEl = $("obs-svc-picked-count");
+  if (pickedEl) pickedEl.textContent = String((obsState.scope.serviceHealthServices || []).length);
+  const winSel = /** @type {HTMLSelectElement | null} */ ($("obs-svc-window"));
+  if (winSel) winSel.value = obsState.scope.serviceHealthWindow || "5m";
+
+  const tbody = $("obs-tbody-services");
+  if (!tbody) return;
+  const q = obsState.svcSearch.trim().toLowerCase();
+  const list = obsState.serviceHealth.filter((s) => {
+    if (obsState.svcIssuesOnly && s.severity === "OK") return false;
+    if (q && !`${s.service} ${s.namespace}`.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const sevRank = { CRITICAL: 3, WARN: 2, OK: 1 };
+  const sortBy = obsState.svcSort;
+  list.sort((a, b) => {
+    if (sortBy === "err5xx") return Number(b.err5xxPct || 0) - Number(a.err5xxPct || 0);
+    if (sortBy === "latency") return Number(b.p95Ms || 0) - Number(a.p95Ms || 0);
+    if (sortBy === "cpu") return Number(b.cpuPct || 0) - Number(a.cpuPct || 0);
+    if (sortBy === "mem") return Number(b.memPct || 0) - Number(a.memPct || 0);
+    if (sortBy === "throttle") return Number(b.throttlePct || 0) - Number(a.throttlePct || 0);
+    if (sortBy === "restarts") return Number(b.restarts6h || 0) - Number(a.restarts6h || 0);
+    if (sortBy === "rps") return Number(b.rps || 0) - Number(a.rps || 0);
+    return (
+      (sevRank[b.severity] || 0) - (sevRank[a.severity] || 0) ||
+      Number(b.err5xxPct || 0) - Number(a.err5xxPct || 0) ||
+      Number(b.memPct || 0) - Number(a.memPct || 0)
+    );
+  });
+
+  if (list.length === 0) {
+    const emptyMsg =
+      obsState.serviceHealth.length > 0
+        ? "No picked services match the current filter."
+        : 'No services monitored yet. Click "Pick Services" above, select the services to track, and click Save & Sweep Now.';
+    tbody.innerHTML = `<tr><td colspan="8" class="helper-text">${escapeHtml(emptyMsg)}</td></tr>`;
+    renderServiceHealthInspector(null);
+    return;
+  }
+
+  const meterHtml = (pct, subText, warnAt, errAt) => {
+    if (typeof pct !== "number" || !Number.isFinite(pct)) {
+      return '<span class="helper-text">-</span>';
+    }
+    const fillCls = pct >= errAt ? "is-err" : pct >= warnAt ? "is-warn" : "";
+    const width = Math.max(0, Math.min(100, pct));
+    const valCls = pct >= errAt ? "obs-val-err" : pct >= warnAt ? "obs-val-warn" : "";
+    return `<div class="obs-meter num">
+      <div class="obs-meter-val ${valCls}">${pct.toFixed(1)}%</div>
+      <div class="obs-meter-track"><div class="obs-meter-fill ${fillCls}" style="width:${width}%"></div></div>
+      ${subText ? `<div class="obs-meter-sub mono">${escapeHtml(subText)}</div>` : ""}
+    </div>`;
+  };
+
+  let activeRow = null;
+  tbody.innerHTML = list
+    .map((s) => {
+      const rowKey = `${s.namespace}:${s.service}`;
+      if (rowKey === obsState.selectedSvcKey) activeRow = s;
+      const sev = s.severity || "OK";
+      const sevCls =
+        sev === "CRITICAL"
+          ? "badge badge-err"
+          : sev === "WARN"
+          ? "badge badge-warn"
+          : "badge badge-ok";
+      const sevShort = sev === "CRITICAL" ? "CRIT" : sev;
+      const restarts = Number(s.restarts6h || 0);
+      const restartCls =
+        restarts >= 3 ? "obs-val-err" : restarts > 0 ? "obs-val-warn" : "helper-text";
+      const err5Cls = s.err5xxPct >= 5 ? "obs-val-err" : s.err5xxPct >= 1 ? "obs-val-warn" : "";
+      const err4Cls = s.err4xxPct >= 10 ? "obs-val-warn" : "";
+      const latCls =
+        typeof s.p95Ms === "number" && s.p95Ms >= 2000
+          ? "obs-val-warn"
+          : typeof s.p95Ms === "number" && s.p95Ms >= 1000
+          ? "obs-val-warn"
+          : "";
+      const cpuSub =
+        typeof s.cpuCores === "number" && typeof s.cpuLimitCores === "number"
+          ? `${Number(s.cpuCores.toFixed(2))}/${Number(s.cpuLimitCores.toFixed(2))}c`
+          : "";
+      const memSub = formatMemPair(s.memBytes, s.memLimitBytes);
+      const hasHttp = s.hasHttpMetrics !== false || Number(s.rps || 0) > 0;
+      const rpsCell = hasHttp
+        ? `<div><strong>${Number(s.rps || 0).toFixed(2)} rps</strong></div>`
+        : `<div class="helper-text">No Envoy HTTP</div>`;
+      const errCell = hasHttp
+        ? `<div class="${err5Cls}">5xx: ${Number(s.err5xxPct || 0).toFixed(2)}% <span class="helper-text">(${Number(s.err5xxRps || 0).toFixed(2)})</span></div><div class="${err4Cls}">4xx: ${Number(s.err4xxPct || 0).toFixed(2)}% <span class="helper-text">(${Number(s.err4xxRps || 0).toFixed(2)})</span></div>`
+        : `<span class="helper-text">-</span>`;
+      const symptom = `${s.service} (${s.namespace}): 5xx=${s.err5xxPct}%, rps=${s.rps}, cpu=${s.cpuPct ?? "-"}%, mem=${s.memPct ?? "-"}%, throttle=${s.throttlePct ?? "-"}%, p95=${formatLatencyMs(s.p95Ms)}, restarts6h=${restarts}`;
+      return `<tr class="obs-svc-row${rowKey === obsState.selectedSvcKey ? " is-selected" : ""}" data-svc-key="${escapeHtml(rowKey)}">
+        <td>
+          <div class="obs-svc-head">
+            <span class="${sevCls}" title="${escapeHtml(sev)}">${escapeHtml(sevShort)}</span>
+            <strong class="mono">${escapeHtml(s.service)}</strong>
+          </div>
+          <div class="helper-text mono">${escapeHtml(s.namespace || "-")}</div>
+        </td>
+        <td class="mono num obs-nowrap">
+          ${rpsCell}
+          <div class="${restartCls}">${restarts} restart(s) 6h</div>
+        </td>
+        <td class="mono num obs-nowrap">${errCell}</td>
+        <td>${meterHtml(s.cpuPct, cpuSub, 75, 85)}</td>
+        <td>${meterHtml(s.memPct, memSub, 80, 90)}</td>
+        <td>${meterHtml(s.throttlePct, "", 15, 25)}</td>
+        <td class="mono num obs-nowrap"><div class="${latCls}">p95: ${formatLatencyMs(s.p95Ms)}</div><div class="helper-text">p99: ${formatLatencyMs(s.p99Ms)}</div></td>
+        <td class="obs-right">
+          <div class="obs-actions">
+            ${watchButtonHtml(s.service, "k8s", s.namespace)}
+            <button type="button" class="btn btn-primary btn-sm" data-obs-action="investigate" data-service="${escapeHtml(
+              s.service
+            )}" data-symptom="${escapeHtml(symptom)}">Investigate</button>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join("");
+  renderServiceHealthInspector(activeRow);
+}
+
 function renderWatchlistTable() {
   const tbody = $("obs-tbody-watchlist");
   if (!tbody) return;
@@ -606,6 +801,7 @@ function renderAll() {
   renderScopeAndHeader();
   renderKpisAndBadges();
   renderRulesTable();
+  renderServiceHealthTable();
   renderKubeTable();
   renderPubsubTable();
   renderSqlRedisTables();
@@ -635,6 +831,7 @@ function applySnapshot(snapshot) {
   if (snapshot.scope) obsState.scope = snapshot.scope;
   if (Array.isArray(snapshot.watchlist)) obsState.watchlist = snapshot.watchlist;
   if (Array.isArray(snapshot.rules)) obsState.rules = snapshot.rules;
+  if (Array.isArray(snapshot.serviceHealth)) obsState.serviceHealth = snapshot.serviceHealth;
   if (Array.isArray(snapshot.kubeEvents)) obsState.kubeEvents = snapshot.kubeEvents;
   if (Array.isArray(snapshot.pubsub)) obsState.pubsub = snapshot.pubsub;
   if (Array.isArray(snapshot.sql)) obsState.sql = snapshot.sql;
@@ -836,6 +1033,83 @@ function renderScopeModalChecklists() {
   }
 }
 
+function renderSvcPickerChecklist() {
+  const q = obsState.modalSvcFilter.trim().toLowerCase();
+  const byName = new Map();
+  for (const item of obsState.discoveredServices) {
+    if (!item?.name) continue;
+    if (!byName.has(item.name)) byName.set(item.name, new Set());
+    if (item.namespace) byName.get(item.name).add(item.namespace);
+  }
+  for (const name of obsState.scope.serviceHealthServices || []) {
+    if (!byName.has(name)) byName.set(name, new Set());
+  }
+  for (const name of obsState.modalSelectedServices) {
+    if (!byName.has(name)) byName.set(name, new Set());
+  }
+
+  const items = Array.from(byName.entries())
+    .map(([name, nsSet]) => ({
+      name,
+      namespaces: Array.from(nsSet).sort().join(", "),
+    }))
+    .filter((entry) => {
+      if (!q) return true;
+      return `${entry.name} ${entry.namespaces}`.toLowerCase().includes(q);
+    })
+    .sort((a, b) => {
+      const ac = obsState.modalSelectedServices.has(a.name) ? 0 : 1;
+      const bc = obsState.modalSelectedServices.has(b.name) ? 0 : 1;
+      return ac - bc || a.name.localeCompare(b.name);
+    });
+
+  const listEl = $("obs-svc-picker-list");
+  if (listEl) {
+    listEl.innerHTML =
+      items.length === 0
+        ? '<span class="helper-text">Click "Refresh Services from Thanos" or add service names below.</span>'
+        : items
+            .map(
+              (entry) => `<label title="${escapeHtml(entry.namespaces || entry.name)}">
+                <input type="checkbox" data-obs-pick-svc="${escapeHtml(entry.name)}" ${
+                obsState.modalSelectedServices.has(entry.name) ? "checked" : ""
+              } />
+                <span class="mono"><strong>${escapeHtml(entry.name)}</strong>${
+                entry.namespaces
+                  ? ` <span class="helper-text">(${escapeHtml(entry.namespaces)})</span>`
+                  : ""
+              }</span>
+              </label>`
+            )
+            .join("");
+  }
+  const countEl = $("obs-svc-picker-count");
+  if (countEl) {
+    countEl.textContent = `${obsState.modalSelectedServices.size} service(s) selected`;
+  }
+}
+
+async function runServiceDiscovery() {
+  const statusEl = $("obs-svc-discover-status");
+  if (statusEl) statusEl.textContent = "Discovering services from Thanos...";
+  try {
+    const org = obsState.scope.org || "";
+    const qs = org ? `?org=${encodeURIComponent(org)}` : "";
+    const data = await apiJson(`/api/observability/discover-services${qs}`);
+    obsState.discoveredServices = Array.isArray(data.services) ? data.services : [];
+    renderSvcPickerChecklist();
+    if (statusEl) {
+      const errNote =
+        Array.isArray(data.errors) && data.errors.length > 0
+          ? ` (${data.errors.join("; ")})`
+          : "";
+      statusEl.textContent = `Found ${obsState.discoveredServices.length} service entry(s)${errNote}.`;
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = err.message;
+  }
+}
+
 async function runScopeDiscovery() {
   const statusEl = $("obs-discover-status");
   const orgInput = /** @type {HTMLInputElement | null} */ ($("obs-scope-org"));
@@ -939,6 +1213,117 @@ export function wireObservabilityEvents() {
   $("obs-toggle-show-ok")?.addEventListener("change", (ev) => {
     obsState.showOkRules = /** @type {HTMLInputElement} */ (ev.target).checked;
     renderRulesTable();
+  });
+
+  $("obs-svc-issues-only")?.addEventListener("change", (ev) => {
+    obsState.svcIssuesOnly = /** @type {HTMLInputElement} */ (ev.target).checked;
+    renderServiceHealthTable();
+  });
+
+  $("obs-svc-search")?.addEventListener("input", (ev) => {
+    obsState.svcSearch = /** @type {HTMLInputElement} */ (ev.target).value;
+    renderServiceHealthTable();
+  });
+
+  $("obs-svc-sort")?.addEventListener("change", (ev) => {
+    obsState.svcSort = /** @type {HTMLSelectElement} */ (ev.target).value;
+    renderServiceHealthTable();
+  });
+
+  $("obs-svc-window")?.addEventListener("change", async (ev) => {
+    const nextWin = /** @type {HTMLSelectElement} */ (ev.target).value || "5m";
+    try {
+      const res = await apiJson("/api/observability/config", {
+        method: "PUT",
+        body: JSON.stringify({ serviceHealthWindow: nextWin }),
+      });
+      obsState.scope = res.scope;
+      renderAll();
+      if ((obsState.scope.serviceHealthServices || []).length > 0) {
+        await triggerObservabilitySweep();
+      }
+    } catch (err) {
+      showObsBanner("err", err.message);
+    }
+  });
+
+  $("obs-tbody-services")?.addEventListener("click", (ev) => {
+    const target = /** @type {HTMLElement | null} */ (ev.target);
+    if (target?.closest("[data-obs-action]")) return;
+    const tr = /** @type {HTMLElement | null} */ (target?.closest("tr[data-svc-key]"));
+    if (!tr) return;
+    const key = tr.dataset.svcKey || "";
+    obsState.selectedSvcKey = obsState.selectedSvcKey === key ? "" : key;
+    renderServiceHealthTable();
+  });
+
+  $("btn-obs-pick-services")?.addEventListener("click", () => {
+    obsState.modalSelectedServices = new Set(obsState.scope.serviceHealthServices || []);
+    obsState.modalSvcFilter = "";
+    const filterEl = /** @type {HTMLInputElement | null} */ ($("obs-svc-picker-filter"));
+    const manualEl = /** @type {HTMLInputElement | null} */ ($("obs-svc-picker-manual"));
+    if (filterEl) filterEl.value = "";
+    if (manualEl) manualEl.value = "";
+    renderSvcPickerChecklist();
+    const modal = $("obs-svc-picker-modal");
+    if (modal) modal.hidden = false;
+    if (obsState.discoveredServices.length === 0) {
+      runServiceDiscovery();
+    }
+  });
+
+  $("btn-obs-close-svc-picker")?.addEventListener("click", () => {
+    const modal = $("obs-svc-picker-modal");
+    if (modal) modal.hidden = true;
+  });
+
+  $("btn-obs-discover-services")?.addEventListener("click", () => {
+    runServiceDiscovery();
+  });
+
+  $("obs-svc-picker-filter")?.addEventListener("input", (ev) => {
+    obsState.modalSvcFilter = /** @type {HTMLInputElement} */ (ev.target).value;
+    renderSvcPickerChecklist();
+  });
+
+  $("obs-svc-picker-list")?.addEventListener("change", (ev) => {
+    const input = /** @type {HTMLInputElement | null} */ (ev.target);
+    const svc = input?.dataset?.obsPickSvc;
+    if (!svc) return;
+    if (input.checked) obsState.modalSelectedServices.add(svc);
+    else obsState.modalSelectedServices.delete(svc);
+    const countEl = $("obs-svc-picker-count");
+    if (countEl) {
+      countEl.textContent = `${obsState.modalSelectedServices.size} service(s) selected`;
+    }
+  });
+
+  $("btn-obs-clear-svc-picker")?.addEventListener("click", () => {
+    obsState.modalSelectedServices.clear();
+    renderSvcPickerChecklist();
+  });
+
+  $("btn-obs-save-services")?.addEventListener("click", async () => {
+    const manualEl = /** @type {HTMLInputElement | null} */ ($("obs-svc-picker-manual"));
+    const services = Array.from(obsState.modalSelectedServices);
+    if (manualEl?.value.trim()) {
+      for (const part of manualEl.value.split(",")) {
+        if (part.trim()) services.push(part.trim());
+      }
+    }
+    try {
+      const res = await apiJson("/api/observability/config", {
+        method: "PUT",
+        body: JSON.stringify({ serviceHealthServices: services }),
+      });
+      obsState.scope = res.scope;
+      const modal = $("obs-svc-picker-modal");
+      if (modal) modal.hidden = true;
+      renderAll();
+      await triggerObservabilitySweep();
+    } catch (err) {
+      showObsBanner("err", err.message);
+    }
   });
 
   $("obs-kube-search")?.addEventListener("input", (ev) => {
