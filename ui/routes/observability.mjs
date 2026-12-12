@@ -9,6 +9,7 @@ import {
 import { readJsonBody, sendJson } from "../lib/http.mjs";
 import {
   INFRA_SIDECAR_CONTAINERS,
+  MIN_SWEEP_GAP_MS,
   VALID_WATCH_KINDS,
   collectGcpSignals,
   collectGrafanaSignals,
@@ -205,6 +206,12 @@ export function createObservabilityRoutes(ctx) {
         serviceHealth: svcHealthResult.services,
       },
       nowMs: nowFn(),
+      // Persistence needs breached sweeps at least half an interval apart, so manual
+      // "Sweep Now" clicks or a sweep right after saving scope cannot fire a rule early.
+      minSweepGapMs: Math.max(
+        MIN_SWEEP_GAP_MS,
+        Math.trunc((effectiveScope.intervalSec * 1000) / 2)
+      ),
     });
 
     // Keep errors per track so a core sweep does not erase Service Health errors and vice versa.

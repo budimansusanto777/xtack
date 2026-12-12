@@ -507,9 +507,12 @@ function renderKubeTable() {
   const rows = obsState.kubeEvents.filter((k) => {
     if (!passesWatchlistFilter(k)) return false;
     if (obsState.kubeFilter !== "ALL" && k.kind !== obsState.kubeFilter) return false;
+    const podNames = Array.isArray(k.pods) ? k.pods.join(" ") : "";
     if (
       q &&
-      !`${k.namespace} ${k.workload} ${k.pod} ${k.details}`.toLowerCase().includes(q)
+      !`${k.namespace} ${k.workload} ${k.pod} ${podNames} ${k.details}`
+        .toLowerCase()
+        .includes(q)
     ) {
       return false;
     }
@@ -533,7 +536,9 @@ function renderKubeTable() {
         <td><span class="${ruleStateBadgeClass(k.kind)}">${escapeHtml(k.kind)}</span></td>
         <td class="mono">${escapeHtml(k.namespace)}</td>
         <td class="mono"><strong>${escapeHtml(k.workload)}</strong></td>
-        <td class="mono">${escapeHtml(k.pod || "-")}</td>
+        <td class="mono" title="${escapeHtml(
+          Array.isArray(k.pods) && k.pods.length > 0 ? k.pods.join("\n") : k.pod || ""
+        )}">${escapeHtml(k.pod || "-")}</td>
         <td>${escapeHtml(k.details)}</td>
         <td class="obs-right">
           <div class="obs-actions">

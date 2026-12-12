@@ -4,6 +4,11 @@ export const VALID_WATCH_KINDS = new Set(["k8s", "pubsub", "sql", "redis"]);
 export const VALID_IDENTIFIER_RE = /^[a-zA-Z0-9._-]+$/;
 export const DEFAULT_COOLDOWN_MS = 60 * 60 * 1000;
 export const DEFAULT_MAX_SIGNAL_AGE_MS = 2 * 24 * 60 * 60 * 1000;
+// A breached sweep only advances a rule's persistence when it runs at least this long after the
+// last counted sweep, so back-to-back manual sweeps cannot satisfy `requiredSweeps` in seconds.
+// Just under the 60s minimum sweep interval to tolerate browser timer jitter.
+export const MIN_SWEEP_GAP_MS = 50_000;
+export const MAX_EVENT_POD_NAMES = 20;
 export const MAX_SERVICE_HEALTH_TARGETS = 100;
 export const SERVICE_HEALTH_BATCH_SIZE = 25;
 export const VALID_SERVICE_WINDOWS = new Set(["5m", "15m", "1h"]);
@@ -19,6 +24,37 @@ export const INFRA_SIDECAR_CONTAINERS = new Set([
   "fluent-bit",
   "prometheus-to-sd",
 ]);
+
+/**
+ * Best-effort owner name from a generated pod name: strips the Deployment/CronJob
+ * `-<hash>-<suffix>`, StatefulSet `-<ordinal>`, or DaemonSet/Job `-<suffix>` tail.
+ * @param {string} pod
+ */
+export function workloadFromPod(pod) {
+  const name = String(pod || "").trim();
+  const replicaSetPod = name.match(/^(.+)-[a-z0-9]{6,10}-[a-z0-9]{5}$/);
+  if (replicaSetPod) return replicaSetPod[1];
+  const statefulSetPod = name.match(/^(.+)-\d+$/);
+  if (statefulSetPod) return statefulSetPod[1];
+  const suffixedPod = name.match(/^(.+)-[a-z0-9]{5}$/);
+  if (suffixedPod) return suffixedPod[1];
+  return name;
+}
+
+/**
+ * Workload key for a kube-state-metrics series. App containers use their container name;
+ * shared sidecars (istio-proxy, cloud-sql-proxy, ...) are scoped to their pod's owner so
+ * restarts of the same sidecar in different deployments stay separate.
+ * @param {Record<string, string>} metric
+ */
+function resolveKubeWorkload(metric) {
+  const container = String(metric?.container || "").trim();
+  const owner = workloadFromPod(metric?.pod || "");
+  if (container && INFRA_SIDECAR_CONTAINERS.has(container.toLowerCase())) {
+    return owner ? `${owner}/${container}` : container;
+  }
+  return container || owner || "unknown";
+}
 
 /**
  * Memory-trend (24h OOM projection) breach: already >= 60% of limit and the 6h
@@ -291,7 +327,8 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
           fn: () =>
             grafanaClient.queryPrometheus({
               org,
-              query: `max by (namespace, instance) (redis_memory_used_bytes{namespace=~"${nsRe}"} / clamp_min(redis_memory_max_bytes{namespace=~"${nsRe}"}, 1) * 100)`,
+              // maxmemory=0 means "no limit": drop those series instead of dividing by a clamped 1 byte.
+              query: `max by (namespace, instance) (redis_memory_used_bytes{namespace=~"${nsRe}"} / (redis_memory_max_bytes{namespace=~"${nsRe}"} > 0) * 100)`,
             }),
         },
         {
@@ -364,28 +401,48 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
     );
   };
 
-  const seenKube = new Set();
-  const pushKubeEvent = (ev) => {
-    const key = `${ev.kind}:${ev.namespace}:${ev.workload}:${ev.pod}`;
-    if (seenKube.has(key)) return;
-    seenKube.add(key);
-    kubeEvents.push(ev);
+  // One event per (kind, namespace, workload): pods of the same workload are folded together so
+  // each event maps to exactly one rule id and the worst pod decides the rule.
+  /** @type {Map<string, any>} */
+  const kubeByKey = new Map();
+  /**
+   * @param {string} kind
+   * @param {Record<string, string>} metric
+   * @param {{ workload?: string, restarts?: number, eventTime?: string | null, exploreUrl?: string }} [extra]
+   */
+  const addKubeEvent = (kind, metric, extra = {}) => {
+    const namespace = metric.namespace || "";
+    const workload = extra.workload || resolveKubeWorkload(metric);
+    const key = `${kind}:${namespace}:${workload}`;
+    let ev = kubeByKey.get(key);
+    if (!ev) {
+      ev = {
+        kind,
+        namespace,
+        workload,
+        podSet: new Set(),
+        restarts: 0,
+        maxPodRestarts: 0,
+        eventTime: null,
+        exploreUrl: extra.exploreUrl || "",
+      };
+      kubeByKey.set(key, ev);
+    }
+    if (metric.pod) ev.podSet.add(metric.pod);
+    const restarts = Number(extra.restarts || 0);
+    ev.restarts = Math.round((ev.restarts + restarts) * 10) / 10;
+    ev.maxPodRestarts = Math.max(ev.maxPodRestarts, restarts);
+    const eventTime = extra.eventTime || null;
+    if (eventTime && (!ev.eventTime || Date.parse(eventTime) > Date.parse(ev.eventTime))) {
+      ev.eventTime = eventTime;
+    }
   };
 
   if (promResults.replicaFailure) {
     const exploreUrl = promResults.replicaFailure.exploreUrl || "";
-    for (const { metric, value } of extractPromVector(promResults.replicaFailure)) {
-      const namespace = metric.namespace || "";
-      const deployment = metric.deployment || "unknown";
-      pushKubeEvent({
-        kind: "ReplicaFailure",
-        namespace,
-        workload: deployment,
-        pod: deployment,
-        restarts: 0,
-        value,
-        eventTime: null,
-        details: `Deployment ${deployment} ReplicaFailure=true`,
+    for (const { metric } of extractPromVector(promResults.replicaFailure)) {
+      addKubeEvent("ReplicaFailure", metric, {
+        workload: metric.deployment || "unknown",
         exploreUrl,
       });
     }
@@ -393,19 +450,9 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
 
   if (promResults.waiting) {
     const exploreUrl = promResults.waiting.exploreUrl || "";
-    for (const { metric, value } of extractPromVector(promResults.waiting)) {
-      const reason = metric.reason || "Waiting";
-      const namespace = metric.namespace || "";
-      const workload = metric.container || metric.pod || "unknown";
-      pushKubeEvent({
-        kind: reason,
-        namespace,
-        workload,
-        pod: metric.pod || "",
-        restarts: 0,
-        value,
+    for (const { metric } of extractPromVector(promResults.waiting)) {
+      addKubeEvent(metric.reason || "Waiting", metric, {
         eventTime: lookupTermIso(metric),
-        details: `${metric.pod || workload} waiting: ${reason}`,
         exploreUrl,
       });
     }
@@ -413,41 +460,60 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
 
   if (promResults.oom) {
     const exploreUrl = promResults.oom.exploreUrl || "";
-    for (const { metric, value } of extractPromVector(promResults.oom)) {
-      const namespace = metric.namespace || "";
-      const workload = metric.container || metric.pod || "unknown";
-      pushKubeEvent({
-        kind: "OOMKilled",
-        namespace,
-        workload,
-        pod: metric.pod || "",
-        restarts: 0,
-        value,
-        eventTime: lookupTermIso(metric),
-        details: `${metric.pod || workload} last terminated: OOMKilled`,
-        exploreUrl,
-      });
+    for (const { metric } of extractPromVector(promResults.oom)) {
+      addKubeEvent("OOMKilled", metric, { eventTime: lookupTermIso(metric), exploreUrl });
     }
   }
 
   if (promResults.restarts) {
     const exploreUrl = promResults.restarts.exploreUrl || "";
     for (const { metric, value } of extractPromVector(promResults.restarts)) {
-      const count = Math.round(value * 10) / 10;
-      const namespace = metric.namespace || "";
-      const workload = metric.container || metric.pod || "unknown";
-      pushKubeEvent({
-        kind: "Restart",
-        namespace,
-        workload,
-        pod: metric.pod || "",
-        restarts: count,
-        value: count,
+      addKubeEvent("Restart", metric, {
+        restarts: Math.round(value * 10) / 10,
         eventTime: lookupTermIso(metric),
-        details: `${count} restart(s) in 6h (${metric.pod || workload})`,
         exploreUrl,
       });
     }
+  }
+
+  for (const ev of kubeByKey.values()) {
+    const pods = Array.from(ev.podSet).sort((a, b) => a.localeCompare(b));
+    const podCount = pods.length;
+    const podLabel =
+      ev.kind === "ReplicaFailure"
+        ? ev.workload
+        : podCount === 1
+        ? pods[0]
+        : podCount > 1
+        ? `${podCount} pods`
+        : ev.workload;
+    let details;
+    if (ev.kind === "ReplicaFailure") {
+      details = `Deployment ${ev.workload} ReplicaFailure=true`;
+    } else if (ev.kind === "Restart") {
+      details =
+        podCount > 1
+          ? `${ev.restarts} restart(s) in 6h across ${podCount} pods (max ${ev.maxPodRestarts} on one pod)`
+          : `${ev.restarts} restart(s) in 6h (${podLabel})`;
+    } else if (ev.kind === "OOMKilled") {
+      details = `${podLabel} last terminated: OOMKilled`;
+    } else {
+      details = `${podLabel} waiting: ${ev.kind}`;
+    }
+    kubeEvents.push({
+      kind: ev.kind,
+      namespace: ev.namespace,
+      workload: ev.workload,
+      pod: podLabel,
+      pods: pods.slice(0, MAX_EVENT_POD_NAMES),
+      podCount,
+      restarts: ev.restarts,
+      maxPodRestarts: ev.maxPodRestarts,
+      value: ev.kind === "Restart" ? ev.restarts : 1,
+      eventTime: ev.eventTime,
+      details,
+      exploreUrl: ev.exploreUrl,
+    });
   }
 
   const redisMap = new Map();
@@ -992,7 +1058,9 @@ export function computeTrendDirection(history) {
 
 /**
  * Pure stateful rule evaluator comparing current deterministic sweep against prior state.
- * @param {{ prevState?: any, signals: any, nowMs: number, cooldownMs?: number, maxSignalAgeMs?: number, includeCore?: boolean, includeServiceHealth?: boolean }} params
+ * `minSweepGapMs` is the minimum time between two breached sweeps that both count toward a
+ * rule's `requiredSweeps`; a breached sweep sooner than that keeps the current count.
+ * @param {{ prevState?: any, signals: any, nowMs: number, cooldownMs?: number, maxSignalAgeMs?: number, minSweepGapMs?: number, includeCore?: boolean, includeServiceHealth?: boolean }} params
  */
 export function evaluateSweep({
   prevState,
@@ -1000,6 +1068,7 @@ export function evaluateSweep({
   nowMs,
   cooldownMs = DEFAULT_COOLDOWN_MS,
   maxSignalAgeMs = DEFAULT_MAX_SIGNAL_AGE_MS,
+  minSweepGapMs = MIN_SWEEP_GAP_MS,
   includeCore = true,
   includeServiceHealth = true,
 }) {
@@ -1048,7 +1117,8 @@ export function evaluateSweep({
     const isRestart = k.kind === "Restart";
     const id = `k8s:${k.namespace}:${k.workload}:${k.kind}`;
     k.ruleId = id;
-    const val = isRestart ? Number(k.restarts || 0) : 1;
+    // Restart rule is per pod: the worst pod of the workload decides.
+    const val = isRestart ? Number(k.maxPodRestarts ?? k.restarts ?? 0) : 1;
     const breached = isRestart ? val >= 3 : true;
     candidates.push({
       id,
@@ -1058,8 +1128,8 @@ export function evaluateSweep({
       scopeKind: "ns",
       source: "Thanos",
       ruleText: isRestart
-        ? `Pod restarts >= 3 in 6h (${k.pod || k.workload})`
-        : `Kubernetes ${k.kind} (${k.pod || k.workload})`,
+        ? `Pod restarts >= 3 in 6h on one pod (${k.workload})`
+        : `Kubernetes ${k.kind} (${k.workload})`,
       value: val,
       requiredSweeps: isRestart ? 2 : 1,
       breached,
@@ -1138,10 +1208,12 @@ export function evaluateSweep({
   for (const r of redis) {
     const id = `redis:${r.namespace}:${r.name}`;
     r.ruleId = id;
+    // memoryPct is null when maxmemory is unset (no limit). Evictions are expected for LRU caches,
+    // so they only flag a warning; the rule fires on memory pressure against maxmemory.
     const highMem = typeof r.memoryPct === "number" && r.memoryPct >= 85;
     const evicting = Number(r.evictions5m || 0) > 0;
-    const breached = highMem || evicting;
-    r.warn = breached;
+    const breached = highMem;
+    r.warn = highMem || evicting;
     candidates.push({
       id,
       kind: "redis",
@@ -1149,8 +1221,8 @@ export function evaluateSweep({
       scope: r.namespace,
       scopeKind: "ns",
       source: "Thanos Redis",
-      ruleText: "Redis memory >= 85% or evictions > 0 in 5m",
-      value: typeof r.memoryPct === "number" ? r.memoryPct : Number(r.evictions5m || 0),
+      ruleText: "Redis memory >= 85% of maxmemory",
+      value: typeof r.memoryPct === "number" ? r.memoryPct : 0,
       requiredSweeps: 2,
       breached,
       suppressedReason: "",
@@ -1265,10 +1337,39 @@ export function evaluateSweep({
   /** @type {any[]} */
   const newlyEligibleRules = [];
 
+  // Collapse candidates sharing a rule id (e.g. several sources for one workload): a breached
+  // candidate beats a healthy one, then the higher value wins, independent of input order.
+  /** @type {Map<string, any>} */
+  const candidatesById = new Map();
   for (const c of candidates) {
+    const prior = candidatesById.get(c.id);
+    if (
+      !prior ||
+      (c.breached && !prior.breached) ||
+      (c.breached === prior.breached && Number(c.value) > Number(prior.value))
+    ) {
+      candidatesById.set(c.id, c);
+    }
+  }
+
+  const sweepGapMs =
+    Number.isFinite(Number(minSweepGapMs)) && Number(minSweepGapMs) >= 0
+      ? Number(minSweepGapMs)
+      : MIN_SWEEP_GAP_MS;
+
+  for (const c of candidatesById.values()) {
     const prev = prevRulesById[c.id] || {};
     const history = [...(Array.isArray(prev.history) ? prev.history : []), c.value].slice(-12);
-    const consecutiveSweeps = c.breached ? Number(prev.consecutiveSweeps || 0) + 1 : 0;
+    const prevConsecutive = Number(prev.consecutiveSweeps || 0);
+    const prevCountedAt = Number(prev.lastCountedAt || 0);
+    let consecutiveSweeps = 0;
+    let lastCountedAt = 0;
+    if (c.breached) {
+      const tooSoon =
+        prevConsecutive > 0 && prevCountedAt > 0 && nowMs - prevCountedAt < sweepGapMs;
+      consecutiveSweeps = tooSoon ? prevConsecutive : prevConsecutive + 1;
+      lastCountedAt = tooSoon ? prevCountedAt : nowMs;
+    }
     const isMuted = Boolean(prev.mutedUntil && prev.mutedUntil > nowMs);
 
     let nextState = "OK";
@@ -1343,6 +1444,7 @@ export function evaluateSweep({
       history,
       trendText: history.slice(-3).join(" -> "),
       consecutiveSweeps,
+      lastCountedAt,
       requiredSweeps: c.requiredSweeps,
       persistence: `${Math.min(consecutiveSweeps, c.requiredSweeps)}/${c.requiredSweeps} sweeps`,
       mutedUntil: isMuted ? prev.mutedUntil : 0,

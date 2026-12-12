@@ -34,10 +34,12 @@ import {
 import { findEditedSinceDraft } from "../js/reviews.js";
 import { buildInvestigatePrompt, buildPostDeployPrompt } from "../js/post-deploy.js";
 import {
+  collectGrafanaSignals,
   collectServiceHealthSignals,
   evaluateSweep,
   isMemTrendBreached,
   normalizeScope,
+  workloadFromPod,
 } from "../lib/observability.mjs";
 import { runProcess } from "../lib/run-process.mjs";
 import {
@@ -4321,6 +4323,171 @@ test("evaluateSweep preserves untouched track rules on partial core or services 
     svcOnly.nextState.rulesById["k8s:tmf-prod:app:OOMKilled"].state,
     "FIRING"
   );
+});
+
+test("workloadFromPod strips generated Deployment, StatefulSet, and DaemonSet pod suffixes", () => {
+  assert.equal(workloadFromPod("api-7d9f8b6c5d-x2k9p"), "api");
+  assert.equal(workloadFromPod("billing-worker-58c7b9d4f-abcde"), "billing-worker");
+  assert.equal(workloadFromPod("redis-0"), "redis");
+  assert.equal(workloadFromPod("node-agent-q8w2z"), "node-agent");
+  assert.equal(workloadFromPod("standalone"), "standalone");
+  assert.equal(workloadFromPod(""), "");
+});
+
+test("collectGrafanaSignals aggregates kube events per workload and keeps sidecars apart per deployment", async () => {
+  const tsSec = Math.floor(Date.UTC(2026, 11, 9, 12, 0, 0) / 1000);
+  const queries = [];
+  const client = {
+    listAlerts: async () => [],
+    queryPrometheus: async ({ query }) => {
+      queries.push(query);
+      if (query.includes("restarts_total")) {
+        return {
+          data: {
+            result: [
+              { metric: { namespace: "prod", pod: "api-7d9f8b6c5d-aaaaa", container: "api" }, value: [1, "1"] },
+              { metric: { namespace: "prod", pod: "api-7d9f8b6c5d-bbbbb", container: "api" }, value: [1, "4"] },
+              { metric: { namespace: "prod", pod: "api-7d9f8b6c5d-aaaaa", container: "istio-proxy" }, value: [1, "2"] },
+              { metric: { namespace: "prod", pod: "billing-58c7b9d4f-ccccc", container: "istio-proxy" }, value: [1, "3"] },
+            ],
+          },
+        };
+      }
+      if (query.includes("waiting_reason")) {
+        return {
+          data: {
+            result: [
+              { metric: { namespace: "prod", pod: "api-7d9f8b6c5d-aaaaa", container: "api", reason: "CrashLoopBackOff" }, value: [1, "1"] },
+              { metric: { namespace: "prod", pod: "api-7d9f8b6c5d-bbbbb", container: "api", reason: "CrashLoopBackOff" }, value: [1, "1"] },
+            ],
+          },
+        };
+      }
+      if (query.includes("last_terminated_timestamp_seconds")) {
+        return {
+          data: {
+            result: [
+              { metric: { namespace: "prod", pod: "api-7d9f8b6c5d-aaaaa", container: "api" }, value: [1, String(tsSec - 600)] },
+              { metric: { namespace: "prod", pod: "api-7d9f8b6c5d-bbbbb", container: "api" }, value: [1, String(tsSec)] },
+            ],
+          },
+        };
+      }
+      return { data: { result: [] } };
+    },
+  };
+
+  const out = await collectGrafanaSignals(client, { namespaces: ["prod"] });
+  assert.deepEqual(out.errors, []);
+
+  const apiRestart = out.kubeEvents.filter((k) => k.kind === "Restart" && k.workload === "api");
+  assert.equal(apiRestart.length, 1);
+  assert.equal(apiRestart[0].restarts, 5);
+  assert.equal(apiRestart[0].maxPodRestarts, 4);
+  assert.equal(apiRestart[0].podCount, 2);
+  assert.equal(apiRestart[0].pod, "2 pods");
+  assert.deepEqual(apiRestart[0].pods, ["api-7d9f8b6c5d-aaaaa", "api-7d9f8b6c5d-bbbbb"]);
+  assert.equal(apiRestart[0].eventTime, new Date(tsSec * 1000).toISOString());
+  assert.match(apiRestart[0].details, /5 restart\(s\) in 6h across 2 pods \(max 4 on one pod\)/);
+
+  const sidecars = out.kubeEvents
+    .filter((k) => k.kind === "Restart" && k.workload.endsWith("/istio-proxy"))
+    .map((k) => `${k.workload}=${k.restarts}`)
+    .sort();
+  assert.deepEqual(sidecars, ["api/istio-proxy=2", "billing/istio-proxy=3"]);
+
+  const crash = out.kubeEvents.filter((k) => k.kind === "CrashLoopBackOff");
+  assert.equal(crash.length, 1);
+  assert.equal(crash[0].podCount, 2);
+
+  const redisQuery = queries.find((q) => q.includes("redis_memory_used_bytes"));
+  assert.match(redisQuery, /\(redis_memory_max_bytes\{[^}]*\} > 0\)/);
+  assert.doesNotMatch(redisQuery, /clamp_min/);
+});
+
+test("evaluateSweep merges duplicate rule ids so the worst pod decides a Restart rule", () => {
+  const t0 = Date.UTC(2026, 11, 9, 12, 0, 0);
+  const ev = (pod, restarts) => ({
+    kind: "Restart",
+    namespace: "prod",
+    workload: "api",
+    pod,
+    restarts,
+    eventTime: null,
+    details: `${restarts} restart(s)`,
+  });
+  const orders = [
+    [ev("api-a", 5), ev("api-b", 1)],
+    [ev("api-b", 1), ev("api-a", 5)],
+  ];
+  let prev = null;
+  let eligible = 0;
+  orders.forEach((kubeEvents, i) => {
+    const res = evaluateSweep({ prevState: prev, signals: { kubeEvents }, nowMs: t0 + i * 5 * 60_000 });
+    const ids = res.rules.map((r) => r.id);
+    assert.equal(ids.length, new Set(ids).size, "rule ids must be unique");
+    eligible += res.newlyEligibleRules.length;
+    prev = res.nextState;
+  });
+  assert.equal(prev.rulesById["k8s:prod:api:Restart"].state, "FIRING");
+  assert.equal(prev.rulesById["k8s:prod:api:Restart"].consecutiveSweeps, 2);
+  assert.equal(eligible, 1);
+});
+
+test("evaluateSweep only advances persistence for sweeps at least minSweepGapMs apart", () => {
+  const t0 = Date.UTC(2026, 11, 9, 12, 0, 0);
+  const signals = { redis: [{ namespace: "cache", name: "r1", memoryPct: 92, evictions5m: 0 }] };
+  const id = "redis:cache:r1";
+
+  const s1 = evaluateSweep({ prevState: null, signals, nowMs: t0 });
+  assert.equal(s1.nextState.rulesById[id].state, "OK");
+
+  const s2 = evaluateSweep({ prevState: s1.nextState, signals, nowMs: t0 + 2_000 });
+  assert.equal(s2.nextState.rulesById[id].state, "OK");
+  assert.equal(s2.nextState.rulesById[id].consecutiveSweeps, 1);
+  assert.match(s2.nextState.rulesById[id].cooldownNote, /Warming \(1\/2 sweeps\)/);
+  assert.equal(s2.newlyEligibleRules.length, 0);
+
+  const s3 = evaluateSweep({
+    prevState: s2.nextState,
+    signals,
+    nowMs: t0 + 100_000,
+    minSweepGapMs: 150_000,
+  });
+  assert.equal(s3.nextState.rulesById[id].consecutiveSweeps, 1);
+
+  const s4 = evaluateSweep({
+    prevState: s3.nextState,
+    signals,
+    nowMs: t0 + 150_000,
+    minSweepGapMs: 150_000,
+  });
+  assert.equal(s4.nextState.rulesById[id].state, "FIRING");
+  assert.equal(s4.newlyEligibleRules.length, 1);
+
+  const recovered = evaluateSweep({
+    prevState: s4.nextState,
+    signals: { redis: [{ namespace: "cache", name: "r1", memoryPct: 40, evictions5m: 0 }] },
+    nowMs: t0 + 151_000,
+  });
+  assert.equal(recovered.nextState.rulesById[id].state, "OK");
+  assert.equal(recovered.nextState.rulesById[id].consecutiveSweeps, 0);
+});
+
+test("evaluateSweep does not breach Redis on evictions alone or without maxmemory", () => {
+  const t0 = Date.UTC(2026, 11, 9, 12, 0, 0);
+  const signals = {
+    redis: [
+      { namespace: "cache", name: "lru-cache", memoryPct: 70, evictions5m: 250 },
+      { namespace: "cache", name: "no-maxmemory", memoryPct: null, evictions5m: 0 },
+    ],
+  };
+  const s1 = evaluateSweep({ prevState: null, signals, nowMs: t0 });
+  const s2 = evaluateSweep({ prevState: s1.nextState, signals, nowMs: t0 + 5 * 60_000 });
+  assert.equal(s2.nextState.rulesById["redis:cache:lru-cache"].state, "OK");
+  assert.equal(s2.nextState.rulesById["redis:cache:no-maxmemory"].state, "OK");
+  const lru = s2.redis.find((r) => r.name === "lru-cache");
+  assert.equal(lru.warn, true);
 });
 
 test("observability separates Core sweep and Service Health sweep routes with paused auto-sweep default", async () => {
