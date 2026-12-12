@@ -2475,6 +2475,35 @@ details.drawer[open] > summary {
   flex-wrap: wrap;
 }
 
+/* Filter bars: selects, search boxes, small buttons, and badges share one height and type size. */
+.obs-filter-bar select,
+.obs-filter-bar input[type="search"],
+.obs-filter-bar input[type="text"] {
+  height: 32px;
+  padding: 0 0.65rem;
+  font-size: 0.8rem;
+  background-color: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.obs-filter-bar select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 2rem;
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 0.6rem center;
+  background-size: 14px 14px;
+}
+
+.obs-filter-bar > .badge {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+}
+
 .obs-inline-check {
   display: inline-flex;
   align-items: center;
@@ -2820,25 +2849,6 @@ details.drawer[open] > summary {
   border-top: 1px solid var(--border-subtle);
 }
 
-.kt-select,
-.kt-toolbar input[type="search"] {
-  height: 32px;
-  padding: 0 0.65rem;
-  background-color: var(--surface);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-}
-
-.kt-select {
-  -webkit-appearance: none;
-  appearance: none;
-  padding-right: 2rem;
-  background-image: var(--select-chevron);
-  background-repeat: no-repeat;
-  background-position: right 0.6rem center;
-  background-size: 14px 14px;
-}
 
 /* Pub/Sub inventory */
 .ps-kpis {
