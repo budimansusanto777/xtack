@@ -1970,77 +1970,41 @@
               <div class="panel-head">
                 <div>
                   <h3>Kube Event Timeline</h3>
-                  <p class="helper-text">
-                    What happened to pods, newest first: container restarts with their last termination reason,
-                    crash loops and image errors, evictions, failed pods, and pods that could not be scheduled.
-                    Every row comes from kube-state-metrics through Grafana's Thanos datasource.
-                  </p>
-                  <p class="helper-text">
-                    The table shows the copy saved the last time these filters were read; its age is at the top right,
-                    and Refresh reads Grafana again (at most once a minute per filter set). Kubernetes event messages
-                    such as "Liveness probe failed" are not in Prometheus; use a row's Logs link instead.
-                  </p>
+                  <p class="helper-text" id="kt-source">Source: Grafana Thanos kube-state-metrics PromQL (read on Refresh)</p>
                 </div>
-                <div class="kt-head-actions">
+                <div class="obs-filter-bar">
+                  <select id="kt-env" class="kt-select" aria-label="Environment" hidden></select>
+                  <select id="kt-org" class="kt-select" aria-label="Grafana org"></select>
+                  <select id="kt-range" class="kt-select" aria-label="Time range"></select>
                   <span id="kt-age" class="badge badge-neutral">No data</span>
                   <button type="button" class="btn btn-primary btn-sm" id="btn-kt-refresh">Refresh</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-kt-copy">Copy report</button>
                 </div>
               </div>
 
-              <div class="kt-filters">
-                <fieldset class="kt-fieldset">
-                  <legend>Environments</legend>
-                  <div id="kt-envs" class="kt-checks"></div>
-                </fieldset>
-                <fieldset class="kt-fieldset">
-                  <legend>Orgs</legend>
-                  <div id="kt-orgs" class="kt-checks"><span class="helper-text">Loading orgs...</span></div>
-                </fieldset>
-                <label class="kt-field">
-                  <span>Time range</span>
-                  <select id="kt-range"></select>
-                </label>
-                <fieldset class="kt-fieldset kt-wide">
-                  <legend>What to show</legend>
-                  <div id="kt-kinds" class="kt-checks"></div>
-                  <p class="helper-text">
-                    Deploys and Autoscaler changes are context: they can explain a restart but are not problems themselves.
-                  </p>
-                </fieldset>
-                <label class="kt-field kt-wide">
-                  <span>Namespaces (comma-separated; empty = every namespace of the ticked orgs)</span>
-                  <input id="kt-namespaces" type="text" placeholder="payments-prod, orders-prod" />
-                </label>
+              <div class="obs-filter-bar kt-toolbar">
+                <div id="kt-pills" class="obs-pills"></div>
+                <input id="kt-search" type="search" placeholder="Filter workload, pod, namespace..." />
               </div>
 
               <div id="kt-banner" class="result-box" aria-live="polite" hidden></div>
-              <p id="kt-summary" class="helper-text"></p>
-              <div id="kt-chips" class="obs-chips"></div>
-              <details id="kt-queries" class="kt-queries">
-                <summary>The PromQL behind these rows</summary>
-                <div id="kt-queries-body"></div>
-              </details>
-
-              <div class="kt-table-tools">
-                <input id="kt-search" type="search" placeholder="Filter namespace, workload, pod, details..." />
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-kt-copy">Copy report</button>
-              </div>
               <div class="obs-table-wrap">
                 <table class="obs-table">
                   <thead>
                     <tr>
                       <th>Time</th>
-                      <th>What</th>
+                      <th>Kind</th>
                       <th>Namespace</th>
                       <th>Workload</th>
                       <th>Pods</th>
                       <th>Details</th>
-                      <th class="obs-right">Links</th>
+                      <th class="obs-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody id="kt-tbody"></tbody>
                 </table>
               </div>
+              <p id="kt-summary" class="helper-text kt-summary"></p>
             </div>
           </section>
 

@@ -2773,78 +2773,28 @@ details.drawer[open] > summary {
   flex-shrink: 0;
 }
 
-.kt-filters {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 0.75rem 1rem;
-  margin: 0.75rem 0;
-  padding: 0.75rem;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius);
-  background: var(--surface-alt);
+.kt-toolbar {
+  margin: 0.25rem 0 0.75rem;
 }
 
-.kt-fieldset {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  min-width: 0;
+.kt-toolbar input[type="search"] {
+  flex: 1;
+  min-width: 200px;
+  max-width: 360px;
+  margin-left: auto;
 }
 
-.kt-fieldset legend,
-.kt-field > span {
-  display: block;
-  margin-bottom: 0.35rem;
-  font-size: 0.78rem;
-  font-weight: 600;
-  color: var(--muted);
+.obs-pill .num {
+  margin-left: 0.3rem;
+  opacity: 0.75;
 }
 
-.kt-field {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.kt-wide {
-  grid-column: 1 / -1;
-}
-
-.kt-checks {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem 0.9rem;
-}
-
-.kt-context {
-  font-style: italic;
+.obs-pill.kt-context-pill {
+  border-style: dashed;
 }
 
 .kt-context-row td {
   color: var(--muted);
-}
-
-.kt-queries {
-  margin: 0.5rem 0;
-  font-size: 0.82rem;
-}
-
-.kt-queries summary {
-  cursor: pointer;
-  color: var(--muted);
-}
-
-.kt-table-tools {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  margin: 0.5rem 0;
-}
-
-.kt-table-tools input[type="search"] {
-  flex: 1;
-  max-width: 420px;
 }
 
 .kt-pods summary {
@@ -2858,11 +2808,13 @@ details.drawer[open] > summary {
   font-size: 0.78rem;
 }
 
-.kt-field input,
-.kt-field select,
-.kt-table-tools input[type="search"] {
-  width: 100%;
-  height: 36px;
+.kt-summary {
+  margin-top: 0.5rem;
+}
+
+.kt-select,
+.kt-toolbar input[type="search"] {
+  height: 32px;
   padding: 0 0.65rem;
   background-color: var(--surface);
   color: var(--text);
@@ -2870,7 +2822,7 @@ details.drawer[open] > summary {
   border-radius: var(--radius);
 }
 
-.kt-field select {
+.kt-select {
   -webkit-appearance: none;
   appearance: none;
   padding-right: 2rem;
