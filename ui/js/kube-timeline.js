@@ -3,6 +3,7 @@
 import { $, escapeHtml, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { prefillInvestigateForm } from "./post-deploy.js";
+import { formatAge, formatStamp, renderAgeBadge } from "./snapshot-age.js";
 
 const FILTERS_STORAGE_KEY = "xtack-kube-timeline-filters";
 const KIND_LABELS = {
@@ -42,42 +43,13 @@ function showBanner(kind, message) {
   setResultBox(box, kind, message);
 }
 
-/** @param {number} ms */
-function formatAge(ms) {
-  if (!Number.isFinite(ms) || ms < 60_000) return "just now";
-  const min = Math.floor(ms / 60_000);
-  if (min < 60) return `${min}m ago`;
-  const hours = Math.floor(min / 60);
-  if (hours < 48) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
-}
-
-/** @param {string | null} iso */
-function formatStamp(iso) {
-  const ms = Date.parse(iso || "");
-  if (!Number.isFinite(ms)) return "";
-  const d = new Date(ms);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(
-    d.getMinutes()
-  )}:${pad(d.getSeconds())}`;
-}
-
 function renderAge() {
-  const el = $("kt-age");
-  if (!el) return;
-  const fetchedAt = kt.snapshot?.fetchedAt;
-  if (!fetchedAt) {
-    el.className = "badge badge-neutral";
-    el.textContent = "No data";
-    el.title = "Nothing saved for these filters yet. Click Refresh.";
-    return;
-  }
-  const ageMs = Date.now() - Date.parse(fetchedAt);
-  const stale = ageMs > Number(kt.snapshot.staleAfterMs || 15 * 60_000);
-  el.className = stale ? "badge badge-warn" : "badge badge-ok";
-  el.textContent = `Data: ${formatAge(ageMs)}${stale ? " (stale)" : ""}`;
-  el.title = `Read from Grafana at ${formatStamp(fetchedAt)}`;
+  renderAgeBadge(
+    $("kt-age"),
+    kt.snapshot?.fetchedAt,
+    Number(kt.snapshot?.staleAfterMs || 15 * 60_000),
+    "Nothing saved for these filters yet. Click Refresh."
+  );
 }
 
 function readSavedFilters() {

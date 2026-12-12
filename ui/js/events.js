@@ -12,6 +12,7 @@ import { clearProjectsRoot, handleProjectChecklistChange, pickProjectsRoot, rend
 import { applySelectedPostDeployProfile, deleteSelectedPostDeployProfile, openPostDeployInChat, runPostDeployCheck, savePostDeployProfile, setObservabilityMode, stopPostDeployCheck } from "./post-deploy.js";
 import { wireObservabilityEvents } from "./observability.js";
 import { wireKubeTimelineEvents } from "./kube-timeline.js";
+import { wirePubsubInventoryEvents } from "./pubsub-inventory.js";
 import { compactWorkspaceMemory, loadWorkspaceMemory, saveWorkspaceMemory } from "./memory.js";
 import { closeSaveSummaryPanel, createNewChatSession, deleteCurrentChatSession, executePruneChats, openChatRenameBar, openSaveSummaryPanel, queueChatAttachments, refreshPrunePreview, renderChatHeader, saveChatRename, saveSummaryToMemory, saveSummaryToTicket, sendChatTurn, syncChatPresetOptions, togglePruneBar } from "./chat.js";
 
@@ -692,6 +693,7 @@ export function wireEvents() {
   $("btn-post-deploy-open-chat")?.addEventListener("click", openPostDeployInChat);
   wireObservabilityEvents();
   wireKubeTimelineEvents();
+  wirePubsubInventoryEvents();
 
   $("playbook-editor")?.addEventListener("input", () => {
     state.dirtyPlaybook = true;

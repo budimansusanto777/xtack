@@ -2858,3 +2858,161 @@ details.drawer[open] > summary {
   background-position: right 0.6rem center;
   background-size: 14px 14px;
 }
+
+/* Pub/Sub inventory */
+.ps-kpis {
+  margin: 0.75rem 0;
+}
+
+.ps-filter-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  flex: 1;
+}
+
+.ps-filter-left input[type="search"] {
+  width: 100%;
+  max-width: 320px;
+  height: 36px;
+  padding: 0 0.65rem;
+  background-color: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.ps-errors {
+  margin: 0.75rem 0;
+  padding: 0.65rem 0.85rem;
+  border-radius: var(--radius);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: 0.82rem;
+}
+
+.ps-errors-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.ps-errors ul {
+  margin: 0.4rem 0 0;
+  padding-left: 1rem;
+}
+
+.ps-errors li + li {
+  margin-top: 0.35rem;
+}
+
+.ps-errors .helper-text {
+  color: inherit;
+  opacity: 0.85;
+}
+
+.ps-project {
+  margin-top: 0.6rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+}
+
+.ps-project-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  padding: 0.55rem 0.75rem;
+  background: var(--surface-alt);
+  border-radius: var(--radius);
+}
+
+.ps-empty {
+  padding: 0.6rem 0.75rem;
+  margin: 0;
+}
+
+.ps-table td {
+  padding-top: 0.4rem;
+  padding-bottom: 0.4rem;
+}
+
+.ps-topic-row td {
+  background: var(--surface-alt);
+}
+
+.ps-sub-name {
+  padding-left: 2.2rem !important;
+}
+
+.ps-sort {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-weight: inherit;
+}
+
+.ps-sort.is-active {
+  color: var(--text);
+}
+
+.ps-toggle,
+.ps-copy {
+  padding: 0 0.3rem;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.ps-toggle {
+  width: 1.4rem;
+}
+
+.ps-toggle-spacer {
+  display: inline-block;
+  width: 1.4rem;
+}
+
+.ps-backlog {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  white-space: nowrap;
+}
+
+.ps-bar {
+  display: inline-block;
+  width: 56px;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.ps-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.ps-bar-fill.ps-high {
+  background: var(--warn-fg);
+}
+
+.ps-bar-fill.ps-very-high {
+  background: var(--err-fg);
+}
+
+.ps-table td {
+  white-space: nowrap;
+}
+
+.ps-table td:first-child {
+  white-space: nowrap;
+  word-break: normal;
+  overflow-wrap: normal;
+}

@@ -6,6 +6,59 @@ const LOGGING_BASE = "https://logging.googleapis.com/v2";
 const MONITORING_V3_BASE = "https://monitoring.googleapis.com/v3";
 const MONITORING_V1_BASE = "https://monitoring.googleapis.com/v1";
 const SQLADMIN_BASE = "https://sqladmin.googleapis.com/v1";
+const PUBSUB_BASE = "https://pubsub.googleapis.com/v1";
+
+/** Upper bound on pages followed by list calls that page through every item. */
+export const MAX_LIST_PAGES = 10;
+const LIST_PAGE_SIZE = 1000;
+const LATEST_VALUE_RANGE_MINUTES = 15;
+const LATEST_VALUE_ALIGNMENT_SEC = 300;
+const METRIC_TYPE_RE = /^[a-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
+const GROUP_BY_LABEL_RE = /^(?:resource|metric)\.labels?\.[A-Za-z0-9_]+$/;
+const LATEST_VALUE_ALIGNERS = new Set(["ALIGN_MAX", "ALIGN_MEAN", "ALIGN_MIN", "ALIGN_NEXT_OLDER"]);
+
+/** Parse a protobuf Duration string such as "604800s" into seconds. */
+function durationSeconds(raw: unknown): number | null {
+  if (typeof raw !== "string") return null;
+  const m = /^(\d+(?:\.\d+)?)s$/.exec(raw.trim());
+  return m ? Math.round(Number(m[1])) : null;
+}
+
+/** Last path segment of a resource name such as projects/p/topics/t. */
+function shortResourceName(name: unknown): string {
+  const s = typeof name === "string" ? name : "";
+  return s.slice(s.lastIndexOf("/") + 1);
+}
+
+export interface PubsubTopicInfo {
+  name: string;
+  storageRegions: string[];
+  messageRetentionSeconds: number | null;
+  kmsEncrypted: boolean;
+  hasSchema: boolean;
+}
+
+export interface PubsubSubscriptionInfo {
+  name: string;
+  topic: string;
+  topicProject: string | null;
+  topicName: string | null;
+  delivery: "pull" | "push" | "bigquery" | "cloudStorage";
+  ackDeadlineSeconds: number | null;
+  messageRetentionSeconds: number | null;
+  retainAckedMessages: boolean;
+  messageOrdering: boolean;
+  exactlyOnce: boolean;
+  /** null means the subscription never expires. */
+  expirationTtlSeconds: number | null;
+  deadLetterTopic: string | null;
+  maxDeliveryAttempts: number | null;
+  hasFilter: boolean;
+  state: string;
+  detached: boolean;
+}
+
+const DEFAULT_SUBSCRIPTION_TTL_SECONDS = 31 * 24 * 3600;
 
 export const MAX_LOG_FILTER_CHARS = 2000;
 export const MAX_RANGE_MINUTES = 10_080; // 7 days
@@ -500,11 +553,157 @@ export function createGcpClient(options: {
     };
   }
 
+  /** Follow nextPageToken up to MAX_LIST_PAGES; `truncated` reports a cut-off listing. */
+  async function listAllPages<TItem>(
+    baseUrl: URL,
+    pick: (page: any) => TItem[] | undefined
+  ): Promise<{ items: TItem[]; truncated: boolean }> {
+    const items: TItem[] = [];
+    let pageToken = "";
+    for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
+      const url = new URL(baseUrl.toString());
+      if (pageToken) url.searchParams.set("pageToken", pageToken);
+      const data = await googleJsonRequest<any>(fetchFn, options.tokenProvider, url.toString());
+      items.push(...(pick(data) ?? []));
+      pageToken = typeof data?.nextPageToken === "string" ? data.nextPageToken : "";
+      if (!pageToken) return { items, truncated: false };
+    }
+    return { items, truncated: true };
+  }
+
+  async function listPubsubTopics(projectId: string) {
+    const project = assertProjectId(projectId);
+    const url = new URL(`${PUBSUB_BASE}/projects/${encodeURIComponent(project)}/topics`);
+    url.searchParams.set("pageSize", String(LIST_PAGE_SIZE));
+    const { items, truncated } = await listAllPages<any>(url, (d) => d?.topics);
+    const topics: PubsubTopicInfo[] = items.map((t) => ({
+      name: shortResourceName(t?.name),
+      storageRegions: Array.isArray(t?.messageStoragePolicy?.allowedPersistenceRegions)
+        ? t.messageStoragePolicy.allowedPersistenceRegions.map(String)
+        : [],
+      messageRetentionSeconds: durationSeconds(t?.messageRetentionDuration),
+      kmsEncrypted: Boolean(t?.kmsKeyName),
+      hasSchema: Boolean(t?.schemaSettings?.schema),
+    }));
+    return { projectId: project, topics, truncated };
+  }
+
+  /**
+   * Subscription settings only. Push endpoints, OIDC identities, labels, and filter text are
+   * left out because they can carry tokens, emails, or business data.
+   */
+  async function listPubsubSubscriptions(projectId: string) {
+    const project = assertProjectId(projectId);
+    const url = new URL(`${PUBSUB_BASE}/projects/${encodeURIComponent(project)}/subscriptions`);
+    url.searchParams.set("pageSize", String(LIST_PAGE_SIZE));
+    const { items, truncated } = await listAllPages<any>(url, (d) => d?.subscriptions);
+    const subscriptions: PubsubSubscriptionInfo[] = items.map((s) => {
+      const topic = typeof s?.topic === "string" ? s.topic : "";
+      const topicMatch = /^projects\/([^/]+)\/topics\/(.+)$/.exec(topic);
+      const delivery: PubsubSubscriptionInfo["delivery"] = s?.pushConfig?.pushEndpoint
+        ? "push"
+        : s?.bigqueryConfig?.table
+        ? "bigquery"
+        : s?.cloudStorageConfig?.bucket
+        ? "cloudStorage"
+        : "pull";
+      const expiration = s?.expirationPolicy;
+      const maxAttempts = Number(s?.deadLetterPolicy?.maxDeliveryAttempts);
+      const ackDeadline = Number(s?.ackDeadlineSeconds);
+      return {
+        name: shortResourceName(s?.name),
+        topic,
+        topicProject: topicMatch ? topicMatch[1] : null,
+        topicName: topicMatch ? topicMatch[2] : null,
+        delivery,
+        ackDeadlineSeconds: s?.ackDeadlineSeconds !== undefined && Number.isFinite(ackDeadline) ? ackDeadline : null,
+        messageRetentionSeconds: durationSeconds(s?.messageRetentionDuration),
+        retainAckedMessages: s?.retainAckedMessages === true,
+        messageOrdering: s?.enableMessageOrdering === true,
+        exactlyOnce: s?.enableExactlyOnceDelivery === true,
+        expirationTtlSeconds:
+          expiration && typeof expiration === "object"
+            ? durationSeconds(expiration.ttl)
+            : DEFAULT_SUBSCRIPTION_TTL_SECONDS,
+        deadLetterTopic:
+          typeof s?.deadLetterPolicy?.deadLetterTopic === "string" ? s.deadLetterPolicy.deadLetterTopic : null,
+        maxDeliveryAttempts: Number.isFinite(maxAttempts) && maxAttempts > 0 ? maxAttempts : null,
+        hasFilter: typeof s?.filter === "string" && s.filter.trim() !== "",
+        state: typeof s?.state === "string" ? s.state : "",
+        detached: s?.detached === true,
+      };
+    });
+    return { projectId: project, subscriptions, truncated };
+  }
+
+  /**
+   * Newest aligned value of one metric per label value (for example every Pub/Sub subscription's
+   * backlog), paging through all series instead of returning the top few.
+   */
+  async function fetchLatestMetricValues(params: {
+    projectId: string;
+    metricType: string;
+    groupByLabel: string;
+    rangeMinutes?: number;
+    aligner?: string;
+  }) {
+    const project = assertProjectId(params.projectId);
+    const metricType = String(params.metricType ?? "").trim();
+    if (!METRIC_TYPE_RE.test(metricType)) {
+      throw new Error(`Invalid metric type: ${metricType.slice(0, 120)}`);
+    }
+    const groupByLabel = String(params.groupByLabel ?? "").trim();
+    if (!GROUP_BY_LABEL_RE.test(groupByLabel)) {
+      throw new Error(`Invalid group-by label (expected resource.label.<name>): ${groupByLabel.slice(0, 80)}`);
+    }
+    const aligner = params.aligner?.trim() || "ALIGN_MAX";
+    if (!LATEST_VALUE_ALIGNERS.has(aligner)) {
+      throw new Error(`Unsupported aligner: ${aligner}`);
+    }
+    const rangeMinutes = Math.min(
+      MAX_RANGE_MINUTES,
+      Math.max(5, Math.trunc(params.rangeMinutes ?? LATEST_VALUE_RANGE_MINUTES))
+    );
+    const endMs = nowFn();
+    const url = new URL(`${MONITORING_V3_BASE}/projects/${encodeURIComponent(project)}/timeSeries`);
+    url.searchParams.set("filter", `metric.type = "${metricType}"`);
+    url.searchParams.set("interval.startTime", new Date(endMs - rangeMinutes * 60_000).toISOString());
+    url.searchParams.set("interval.endTime", new Date(endMs).toISOString());
+    url.searchParams.set("aggregation.alignmentPeriod", `${LATEST_VALUE_ALIGNMENT_SEC}s`);
+    url.searchParams.set("aggregation.perSeriesAligner", aligner);
+    url.searchParams.set("aggregation.crossSeriesReducer", "REDUCE_MAX");
+    url.searchParams.set("aggregation.groupByFields", groupByLabel);
+    url.searchParams.set("view", "FULL");
+    url.searchParams.set("pageSize", String(LIST_PAGE_SIZE));
+
+    const labelKey = groupByLabel.slice(groupByLabel.lastIndexOf(".") + 1);
+    const fromResource = groupByLabel.startsWith("resource.");
+    const { items, truncated } = await listAllPages<any>(url, (d) => d?.timeSeries);
+    const values: Record<string, number> = {};
+    for (const ts of items) {
+      const labels = (fromResource ? ts?.resource?.labels : ts?.metric?.labels) ?? {};
+      const key = typeof labels[labelKey] === "string" ? labels[labelKey] : "";
+      const newest = ts?.points?.[0]?.value ?? {};
+      const num =
+        newest.doubleValue !== undefined
+          ? Number(newest.doubleValue)
+          : newest.int64Value !== undefined
+          ? Number(newest.int64Value)
+          : NaN;
+      if (!key || !Number.isFinite(num)) continue;
+      values[key] = num;
+    }
+    return { projectId: project, metricType, values, seriesCount: items.length, truncated };
+  }
+
   return {
     listProjects,
     fetchLogs,
     fetchMetrics,
     queryPromql,
     listCloudSqlInstances,
+    listPubsubTopics,
+    listPubsubSubscriptions,
+    fetchLatestMetricValues,
   };
 }

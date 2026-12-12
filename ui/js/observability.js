@@ -72,7 +72,6 @@ const obsState = {
   svcIssuesOnly: false,
   svcSort: "severity",
   selectedSvcKey: "",
-  pubsubAlertOnly: false,
   showOkRules: false,
   scopeCollapsed:
     typeof localStorage !== "undefined" &&
@@ -494,53 +493,6 @@ function renderRulesTable() {
     .join("");
 }
 
-function renderPubsubTable() {
-  const tbody = $("obs-tbody-pubsub");
-  if (!tbody) return;
-  const rows = obsState.pubsub.filter((s) => {
-    if (!passesWatchlistFilter(s)) return false;
-    if (
-      obsState.pubsubAlertOnly &&
-      s.status !== "RISING" &&
-      Number(s.undelivered || 0) < 5000
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  if (rows.length === 0) {
-    tbody.innerHTML =
-      '<tr><td colspan="7" class="helper-text">No Pub/Sub subscriptions match current filter or scope.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows
-    .map((s) => {
-      const trendStr = Array.isArray(s.trend) && s.trend.length > 0
-        ? s.trend.map((n) => Number(n).toLocaleString()).join(" -> ")
-        : "-";
-      return `<tr>
-        <td class="mono"><strong>${escapeHtml(s.subscription)}</strong></td>
-        <td class="mono">${escapeHtml(s.project)}</td>
-        <td class="obs-right mono num">${Number(s.undelivered || 0).toLocaleString()}</td>
-        <td class="mono">${escapeHtml(trendStr)}</td>
-        <td class="mono num">${Number(s.oldestUnackedSec || 0)}s</td>
-        <td><span class="${ruleStateBadgeClass(s.status)}">${escapeHtml(s.status || "OK")}</span></td>
-        <td class="obs-right">
-          <div class="obs-actions">
-            ${watchButtonHtml(s.subscription, "pubsub", s.project)}
-            <button type="button" class="btn btn-primary btn-sm" data-obs-action="investigate" data-service="${escapeHtml(
-              s.subscription
-            )}" data-symptom="${escapeHtml(
-        `Pub/Sub ${s.subscription} in ${s.project}: ${s.undelivered} undelivered, oldest ${s.oldestUnackedSec}s (${s.status})`
-      )}">Investigate</button>
-          </div>
-        </td>
-      </tr>`;
-    })
-    .join("");
-}
-
 function renderSqlRedisTables() {
   const sqlBody = $("obs-tbody-sql");
   if (sqlBody) {
@@ -821,7 +773,6 @@ function renderAll() {
   renderKpisAndBadges();
   renderRulesTable();
   renderServiceHealthTable();
-  renderPubsubTable();
   renderSqlRedisTables();
   renderWatchlistTable();
 }
@@ -1280,10 +1231,6 @@ export function wireObservabilityEvents() {
     }
   });
 
-  $("obs-toggle-pubsub-alert")?.addEventListener("change", (ev) => {
-    obsState.pubsubAlertOnly = /** @type {HTMLInputElement} */ (ev.target).checked;
-    renderPubsubTable();
-  });
 
   $("obs-toggle-show-ok")?.addEventListener("change", (ev) => {
     obsState.showOkRules = /** @type {HTMLInputElement} */ (ev.target).checked;

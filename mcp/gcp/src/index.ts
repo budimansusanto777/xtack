@@ -11,6 +11,7 @@ import {
   listCloudSqlShape,
   listDatasetsShape,
   listProjectsShape,
+  listPubsubShape,
   listTablesShape,
   queryPromqlShape,
   queryShape,
@@ -264,6 +265,29 @@ server.tool(
   async ({ project_id }) => {
     try {
       return toTextResult(await gcpClient.listCloudSqlInstances(project_id));
+    } catch (err) {
+      return toErrorResult(err);
+    }
+  }
+);
+
+server.tool(
+  "gcp_list_pubsub",
+  "List Pub/Sub topics and subscriptions in a GCP project with their settings (delivery type, ack deadline, retention, ordering, exactly-once, expiration, dead-letter topic). Push endpoints, identities, labels, and filter text are omitted.",
+  listPubsubShape,
+  READ_ONLY_ANNOTATIONS,
+  async ({ project_id }) => {
+    try {
+      const [topics, subscriptions] = await Promise.all([
+        gcpClient.listPubsubTopics(project_id),
+        gcpClient.listPubsubSubscriptions(project_id),
+      ]);
+      return toTextResult({
+        projectId: topics.projectId,
+        topics: topics.topics,
+        subscriptions: subscriptions.subscriptions,
+        truncated: topics.truncated || subscriptions.truncated,
+      });
     } catch (err) {
       return toErrorResult(err);
     }

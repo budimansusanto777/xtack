@@ -129,3 +129,7 @@ export const queryPromqlShape = {
 export const listCloudSqlShape = {
   project_id: z.string().min(1).describe("GCP project ID"),
 };
+
+export const listPubsubShape = {
+  project_id: z.string().min(1).describe("GCP project ID"),
+};

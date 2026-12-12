@@ -42,6 +42,11 @@ import {
   workloadFromPod,
 } from "../lib/observability.mjs";
 import {
+  PUBSUB_HIGH_BACKLOG,
+  collectPubsubInventory,
+  describeGcpError,
+} from "../lib/pubsub-inventory.mjs";
+import {
   buildKubeTimelineQueries,
   collectKubeTimeline,
   normalizeTimelineFilters,
@@ -4677,6 +4682,202 @@ test("kube timeline route caches snapshots per filter, throttles refresh, and pe
       filters: { orgs: ["26"], rangeHours: 1 },
     });
     assert.equal(other.json().snapshot, null);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+
+test("collectPubsubInventory reads each project, keeps saved copies when a part fails, and explains errors", async () => {
+  const nowMs = Date.UTC(2026, 11, 12, 9, 0, 0);
+  const forbidden = new Error(
+    "Google API error (403 Forbidden): User not authorized to perform this action. (Check VPN / VPC-SC perimeter access and required read-only IAM roles such as roles/logging.viewer.)"
+  );
+  const calls = [];
+  const client = {
+    async listProjects() {
+      calls.push("projects");
+      return { projects: [{ projectId: "alpha-prod", name: "Alpha Prod" }] };
+    },
+    async listPubsubTopics(projectId) {
+      calls.push(`topics:${projectId}`);
+      if (projectId === "beta-stg") throw forbidden;
+      if (projectId === "gamma-dev") return { projectId, topics: [], truncated: false };
+      return {
+        projectId,
+        truncated: false,
+        topics: [{ name: "orders", storageRegions: [], messageRetentionSeconds: null, kmsEncrypted: false, hasSchema: false }],
+      };
+    },
+    async listPubsubSubscriptions(projectId) {
+      calls.push(`subs:${projectId}`);
+      if (projectId === "beta-stg") throw forbidden;
+      if (projectId === "gamma-dev") return { projectId, subscriptions: [], truncated: false };
+      return {
+        projectId,
+        truncated: true,
+        subscriptions: [{ name: "orders-worker", topic: "projects/alpha-prod/topics/orders", topicProject: "alpha-prod", topicName: "orders" }],
+      };
+    },
+    async fetchLatestMetricValues({ projectId, metricType }) {
+      calls.push(`metric:${projectId}:${metricType.split("/").pop()}`);
+      if (projectId === "beta-stg") throw new TypeError("fetch failed");
+      if (projectId === "gamma-dev") {
+        throw new Error("Google API error (401 Unauthorized): Request had invalid authentication credentials. Contact ops@example.com");
+      }
+      return metricType.endsWith("num_undelivered_messages")
+        ? { values: { "orders-worker": 1500 }, seriesCount: 1, truncated: false }
+        : { values: { "orders-worker": 420 }, seriesCount: 1, truncated: false };
+    },
+  };
+  const previous = {
+    "beta-stg": {
+      projectId: "beta-stg",
+      name: "Beta Staging",
+      configReadAt: "2026-12-12T07:00:00.000Z",
+      countsReadAt: null,
+      topics: [{ name: "jobs" }],
+      subscriptions: [{ name: "jobs-worker", topic: "projects/beta-stg/topics/jobs" }],
+      counts: { undelivered: {}, oldestUnackedSec: {} },
+      truncated: false,
+    },
+  };
+
+  const result = await collectPubsubInventory(client, {
+    projects: ["alpha-prod", "beta-stg", "gamma-dev", "bad project!"],
+    previous,
+    nowMs,
+  });
+  const nowIso = new Date(nowMs).toISOString();
+  assert.deepEqual(result.projectIds, ["alpha-prod", "beta-stg", "gamma-dev"]);
+  assert.equal(calls.filter((c) => c === "projects").length, 1);
+  assert.equal(calls.length, 1 + 3 * 4);
+
+  const [alpha, beta, gamma] = result.projects;
+  assert.equal(alpha.name, "Alpha Prod");
+  assert.equal(alpha.configReadAt, nowIso);
+  assert.equal(alpha.countsReadAt, nowIso);
+  assert.deepEqual(alpha.counts, { undelivered: { "orders-worker": 1500 }, oldestUnackedSec: { "orders-worker": 420 } });
+  assert.equal(alpha.truncated, true);
+  assert.deepEqual(alpha.errors, []);
+
+  assert.equal(beta.name, "Beta Staging");
+  assert.equal(beta.configReadAt, "2026-12-12T07:00:00.000Z");
+  assert.deepEqual(beta.topics, [{ name: "jobs" }]);
+  assert.equal(beta.countsReadAt, null);
+  assert.equal(beta.errors.length, 2);
+  const [configErr, countsErr] = beta.errors;
+  assert.equal(configErr.part, "config");
+  assert.equal(configErr.kind, "iam");
+  assert.equal(configErr.savedCopyFrom, "2026-12-12T07:00:00.000Z");
+  assert.match(configErr.action, /roles\/pubsub\.viewer on project beta-stg/);
+  assert.match(configErr.googleMessage, /User not authorized/);
+  assert.doesNotMatch(configErr.googleMessage, /Check VPN|logging\.viewer/);
+  assert.equal(countsErr.part, "counts");
+  assert.equal(countsErr.kind, "network");
+  assert.equal(countsErr.savedCopyFrom, null);
+  assert.match(countsErr.action, /VPN|proxy/);
+
+  assert.equal(gamma.name, "gamma-dev");
+  assert.equal(gamma.configReadAt, nowIso);
+  assert.equal(gamma.errors.length, 1);
+  assert.equal(gamma.errors[0].kind, "auth");
+  assert.match(gamma.errors[0].action, /gcloud auth application-default login/);
+  assert.doesNotMatch(JSON.stringify(gamma.errors), /ops@example\.com/);
+
+  assert.equal(describeGcpError(new Error("Google API error (429 Too Many Requests): Quota exceeded"), "counts", "p").kind, "rate-limit");
+  assert.equal(
+    describeGcpError(new Error("Google API error (403 Forbidden): Cloud Pub/Sub API has not been used in project 123 before or it is disabled."), "config", "p").kind,
+    "api-disabled"
+  );
+  assert.equal(describeGcpError(new Error("Google API error (404 Not Found): Requested entity was not found."), "config", "p").kind, "not-found");
+  assert.equal(
+    describeGcpError(new Error("Missing Google Cloud credentials. Install gcloud and run gcloud auth application-default login."), "config", "p").kind,
+    "auth"
+  );
+  assert.equal(PUBSUB_HIGH_BACKLOG, 1000);
+});
+
+test("pubsub inventory route serves the saved copy, throttles refresh, and follows the scope projects", async () => {
+  const fx = setupFixture();
+  try {
+    const writeScope = (gcpProjects) =>
+      fs.writeFileSync(
+        path.join(fx.installDir, "settings.local.json"),
+        JSON.stringify({ observabilityScope: { gcpProjects } })
+      );
+    writeScope(["alpha-prod", "beta-stg"]);
+    let nowMs = Date.UTC(2026, 11, 12, 9, 0, 0);
+    let gcpCalls = 0;
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      nowFn: () => nowMs,
+      gcpClientFactory: () => ({
+        listProjects: async () => {
+          gcpCalls += 1;
+          return { projects: [] };
+        },
+        listPubsubTopics: async (projectId) => {
+          gcpCalls += 1;
+          return { projectId, topics: [], truncated: false };
+        },
+        listPubsubSubscriptions: async (projectId) => {
+          gcpCalls += 1;
+          return { projectId, subscriptions: [], truncated: false };
+        },
+        fetchLatestMetricValues: async () => {
+          gcpCalls += 1;
+          return { values: {}, seriesCount: 0, truncated: false };
+        },
+      }),
+    });
+
+    const empty = await invoke(handler, "GET", "/api/observability/pubsub-inventory");
+    assert.equal(empty.status, 200);
+    assert.equal(empty.json().fetchedAt, null);
+    assert.deepEqual(
+      empty.json().projects.map((p) => [p.projectId, p.notReadYet]),
+      [["alpha-prod", true], ["beta-stg", true]]
+    );
+    assert.deepEqual(empty.json().thresholds, { high: 1000, veryHigh: 10000 });
+    assert.equal(gcpCalls, 0);
+
+    const first = await invoke(handler, "POST", "/api/observability/pubsub-inventory/refresh");
+    assert.equal(first.status, 200);
+    assert.equal(first.json().throttled, false);
+    assert.equal(first.json().fetchedAt, new Date(nowMs).toISOString());
+    assert.equal(gcpCalls, 1 + 2 * 4);
+    assert.deepEqual(first.json().projects.map((p) => p.notReadYet === true), [false, false]);
+
+    const saved = await invoke(handler, "GET", "/api/observability/pubsub-inventory");
+    assert.equal(saved.json().fetchedAt, first.json().fetchedAt);
+    assert.equal(gcpCalls, 9);
+
+    nowMs += 30_000;
+    const throttled = await invoke(handler, "POST", "/api/observability/pubsub-inventory/refresh");
+    assert.equal(throttled.json().throttled, true);
+    assert.equal(throttled.json().nextRefreshInMs, 30_000);
+    assert.equal(gcpCalls, 9);
+
+    writeScope(["alpha-prod"]);
+    nowMs += 31_000;
+    const refreshed = await invoke(handler, "POST", "/api/observability/pubsub-inventory/refresh");
+    assert.equal(refreshed.json().throttled, false);
+    assert.equal(gcpCalls, 9 + 1 + 4);
+    assert.deepEqual(refreshed.json().projects.map((p) => p.projectId), ["alpha-prod"]);
+
+    const stored = JSON.parse(fs.readFileSync(path.join(fx.installDir, "pubsub-inventory.local.json"), "utf8"));
+    assert.equal(stored.fetchedAt, new Date(nowMs).toISOString());
+    assert.deepEqual(Object.keys(stored.projects), ["alpha-prod"]);
+
+    writeScope([]);
+    const none = await invoke(handler, "GET", "/api/observability/pubsub-inventory");
+    assert.deepEqual(none.json().projects, []);
   } finally {
     fs.rmSync(fx.root, { recursive: true, force: true });
   }

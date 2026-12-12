@@ -33,6 +33,14 @@ import {
   normalizeTimelineFilters,
   timelineFilterKey,
 } from "../lib/kube-timeline.mjs";
+import {
+  PUBSUB_HIGH_BACKLOG,
+  PUBSUB_INVENTORY_MIN_REFRESH_MS,
+  PUBSUB_INVENTORY_STALE_AFTER_MS,
+  PUBSUB_VERY_HIGH_BACKLOG,
+  collectPubsubInventory,
+  normalizeInventoryProjects,
+} from "../lib/pubsub-inventory.mjs";
 
 /**
  * Observability routes: scoped 5m/1m sweep, discovery, stateful rules, and watchlist.
@@ -73,6 +81,75 @@ export function createObservabilityRoutes(ctx) {
 
   /** @type {Map<string, Promise<any>>} */
   const inFlightTimelines = new Map();
+
+  const inventoryStorePath = path.join(installDir, "pubsub-inventory.local.json");
+
+  /** @returns {{ fetchedAt: string | null, projects: Record<string, any> }} */
+  function readInventoryStore() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(inventoryStorePath, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.projects && typeof parsed.projects === "object") {
+        return { fetchedAt: typeof parsed.fetchedAt === "string" ? parsed.fetchedAt : null, projects: parsed.projects };
+      }
+    } catch {
+      // Missing or unreadable store: nothing read yet.
+    }
+    return { fetchedAt: null, projects: {} };
+  }
+
+  /** @param {{ fetchedAt: string | null, projects: Record<string, any> }} store */
+  function writeInventoryStore(store) {
+    fs.mkdirSync(installDir, { recursive: true });
+    const tmp = `${inventoryStorePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, ...store }) + "\n", "utf8");
+    fs.renameSync(tmp, inventoryStorePath);
+  }
+
+  function inventoryProjectIds() {
+    return normalizeInventoryProjects(getScopeAndWatchlist().scope.gcpProjects);
+  }
+
+  /**
+   * @param {{ fetchedAt: string | null, projects: Record<string, any> }} store
+   * @param {string[]} projectIds
+   * @param {{ throttled?: boolean }} [extra]
+   */
+  function buildInventoryPayload(store, projectIds, extra = {}) {
+    const ageMs = store.fetchedAt ? nowFn() - Date.parse(store.fetchedAt) : Infinity;
+    return {
+      projectIds,
+      fetchedAt: store.fetchedAt,
+      staleAfterMs: PUBSUB_INVENTORY_STALE_AFTER_MS,
+      minRefreshMs: PUBSUB_INVENTORY_MIN_REFRESH_MS,
+      nextRefreshInMs: Number.isFinite(ageMs) ? Math.max(0, PUBSUB_INVENTORY_MIN_REFRESH_MS - ageMs) : 0,
+      throttled: extra.throttled === true,
+      thresholds: { high: PUBSUB_HIGH_BACKLOG, veryHigh: PUBSUB_VERY_HIGH_BACKLOG },
+      projects: projectIds.map(
+        (id) => store.projects[id] || { projectId: id, name: id, notReadYet: true }
+      ),
+    };
+  }
+
+  /** @type {Promise<any> | null} */
+  let inFlightInventory = null;
+
+  /** @param {string[]} projectIds */
+  async function refreshInventory(projectIds) {
+    const gcpClient = await clients.createGcpClient();
+    const previous = readInventoryStore();
+    const nowMs = nowFn();
+    const result = await collectPubsubInventory(gcpClient, {
+      projects: projectIds,
+      previous: previous.projects,
+      nowMs,
+    });
+    /** @type {Record<string, any>} */
+    const projects = {};
+    for (const record of result.projects) projects[record.projectId] = record;
+    const store = { fetchedAt: new Date(nowMs).toISOString(), projects };
+    writeInventoryStore(store);
+    return store;
+  }
 
   /** @param {ReturnType<typeof normalizeTimelineFilters>} filters @param {string} key */
   async function refreshTimeline(filters, key) {
@@ -516,6 +593,35 @@ export function createObservabilityRoutes(ctx) {
         (a, b) => a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace)
       );
       return sendJson(res, 200, { services, errors });
+    }
+
+    if (method === "GET" && pathname === "/api/observability/pubsub-inventory") {
+      return sendJson(res, 200, buildInventoryPayload(readInventoryStore(), inventoryProjectIds()));
+    }
+
+    if (method === "POST" && pathname === "/api/observability/pubsub-inventory/refresh") {
+      const projectIds = inventoryProjectIds();
+      const store = readInventoryStore();
+      const ageMs = store.fetchedAt ? nowFn() - Date.parse(store.fetchedAt) : Infinity;
+      const allRead = projectIds.every((id) => store.projects[id]);
+      // Protect Google quotas: one refresh a minute, unless a newly scoped project was never read.
+      if (allRead && ageMs < PUBSUB_INVENTORY_MIN_REFRESH_MS) {
+        return sendJson(res, 200, buildInventoryPayload(store, projectIds, { throttled: true }));
+      }
+      if (!inFlightInventory) {
+        inFlightInventory = refreshInventory(projectIds).finally(() => {
+          inFlightInventory = null;
+        });
+      }
+      try {
+        const next = await inFlightInventory;
+        return sendJson(res, 200, buildInventoryPayload(next, projectIds));
+      } catch (err) {
+        return sendJson(res, 502, {
+          ...buildInventoryPayload(store, projectIds),
+          error: `Pub/Sub inventory refresh failed: ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
     }
 
     if (method === "GET" && pathname === "/api/observability/kube-timeline/options") {

@@ -17,6 +17,7 @@ import {
 import {
   assertBalancedLogFilter,
   createGcpClient,
+  MAX_LIST_PAGES,
   redactText,
   redactValue,
 } from "../src/gcp.js";
@@ -590,4 +591,215 @@ test("BigQuery dry run fails closed when totalBytesProcessed is missing or non-n
   statistics = { totalBytesProcessed: "2048", query: { statementType: "SELECT" } };
   const dry = await bq.dryRun({ sql: "SELECT 1" });
   assert.equal(dry.totalBytesProcessed, 2048);
+});
+
+function jsonResponse(body: unknown) {
+  return {
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    async text() {
+      return JSON.stringify(body);
+    },
+  };
+}
+
+const staticTokenProvider = {
+  async getAccessToken() {
+    return { accessToken: "ya29.gcp" };
+  },
+};
+
+test("Pub/Sub listing pages through topics and subscriptions and keeps only config fields", async () => {
+  const requested: string[] = [];
+  const gcp = createGcpClient({
+    tokenProvider: staticTokenProvider,
+    fetchFn: async (url) => {
+      requested.push(url);
+      const u = new URL(url);
+      if (u.pathname.endsWith("/topics")) {
+        return jsonResponse(
+          u.searchParams.get("pageToken") === "t2"
+            ? { topics: [{ name: "projects/example-prod/topics/orders" }] }
+            : {
+                topics: [
+                  {
+                    name: "projects/example-prod/topics/payments",
+                    messageStoragePolicy: { allowedPersistenceRegions: ["asia-southeast2"] },
+                    kmsKeyName: "projects/example-prod/locations/global/keyRings/r/cryptoKeys/k",
+                    messageRetentionDuration: "86400s",
+                    schemaSettings: { schema: "projects/example-prod/schemas/payment" },
+                  },
+                ],
+                nextPageToken: "t2",
+              }
+        );
+      }
+      return jsonResponse({
+        subscriptions: [
+          {
+            name: "projects/example-prod/subscriptions/payments-worker",
+            topic: "projects/example-prod/topics/payments",
+            ackDeadlineSeconds: 60,
+            messageRetentionDuration: "604800s",
+            enableMessageOrdering: true,
+            enableExactlyOnceDelivery: false,
+            expirationPolicy: {},
+            deadLetterPolicy: {
+              deadLetterTopic: "projects/example-prod/topics/payments-dlq",
+              maxDeliveryAttempts: 5,
+            },
+            filter: 'attributes.kind = "refund"',
+            state: "ACTIVE",
+          },
+          {
+            name: "projects/example-prod/subscriptions/audit-push",
+            topic: "projects/shared-prod/topics/audit",
+            ackDeadlineSeconds: 10,
+            pushConfig: {
+              pushEndpoint: "https://hooks.example.com/in?token=abc",
+              oidcToken: { serviceAccountEmail: "pusher@example-prod.iam.gserviceaccount.com" },
+            },
+            labels: { owner: "someone" },
+          },
+          {
+            name: "projects/example-prod/subscriptions/orphan",
+            topic: "_deleted-topic_",
+            expirationPolicy: { ttl: "2678400s" },
+            detached: true,
+          },
+        ],
+      });
+    },
+  });
+
+  const topics = await gcp.listPubsubTopics("example-prod");
+  assert.deepEqual(topics, {
+    projectId: "example-prod",
+    truncated: false,
+    topics: [
+      {
+        name: "payments",
+        storageRegions: ["asia-southeast2"],
+        messageRetentionSeconds: 86400,
+        kmsEncrypted: true,
+        hasSchema: true,
+      },
+      { name: "orders", storageRegions: [], messageRetentionSeconds: null, kmsEncrypted: false, hasSchema: false },
+    ],
+  });
+  assert.equal(requested.length, 2);
+  assert.match(requested[0], /^https:\/\/pubsub\.googleapis\.com\/v1\/projects\/example-prod\/topics\?pageSize=1000$/);
+  assert.match(requested[1], /pageToken=t2/);
+
+  const subs = await gcp.listPubsubSubscriptions("example-prod");
+  assert.equal(subs.truncated, false);
+  assert.deepEqual(subs.subscriptions[0], {
+    name: "payments-worker",
+    topic: "projects/example-prod/topics/payments",
+    topicProject: "example-prod",
+    topicName: "payments",
+    delivery: "pull",
+    ackDeadlineSeconds: 60,
+    messageRetentionSeconds: 604800,
+    retainAckedMessages: false,
+    messageOrdering: true,
+    exactlyOnce: false,
+    expirationTtlSeconds: null,
+    deadLetterTopic: "projects/example-prod/topics/payments-dlq",
+    maxDeliveryAttempts: 5,
+    hasFilter: true,
+    state: "ACTIVE",
+    detached: false,
+  });
+  assert.equal(subs.subscriptions[1].delivery, "push");
+  assert.equal(subs.subscriptions[1].topicProject, "shared-prod");
+  assert.equal(subs.subscriptions[2].topicProject, null);
+  assert.equal(subs.subscriptions[2].topicName, null);
+  assert.equal(subs.subscriptions[2].expirationTtlSeconds, 2678400);
+  assert.equal(subs.subscriptions[2].detached, true);
+  assert.doesNotMatch(JSON.stringify(subs), /hooks\.example\.com|token=abc|iam\.gserviceaccount|someone|refund/);
+
+  await assert.rejects(() => gcp.listPubsubTopics("Bad Project!"), /project/i);
+});
+
+test("fetchLatestMetricValues pages through every series, keeps the newest point per label, and caps pages", async () => {
+  const requested: URL[] = [];
+  const gcp = createGcpClient({
+    tokenProvider: staticTokenProvider,
+    nowFn: () => Date.parse("2026-12-04T12:00:00Z"),
+    fetchFn: async (url) => {
+      const u = new URL(url);
+      requested.push(u);
+      const series = (sub: string, newest: unknown) => ({
+        metric: { type: "pubsub.googleapis.com/subscription/num_undelivered_messages" },
+        resource: { type: "pubsub_subscription", labels: { subscription_id: sub } },
+        points: [
+          { interval: { endTime: "2026-12-04T12:00:00Z" }, value: newest },
+          { interval: { endTime: "2026-12-04T11:55:00Z" }, value: { int64Value: "999999" } },
+        ],
+      });
+      if (!u.searchParams.get("pageToken")) {
+        return jsonResponse({
+          timeSeries: [series("orders-worker", { int64Value: "1500" }), series("idle", { int64Value: "0" })],
+          nextPageToken: "p2",
+        });
+      }
+      return jsonResponse({ timeSeries: [series("audit", { doubleValue: 7.4 }), series("", { int64Value: "3" })] });
+    },
+  });
+
+  const res = await gcp.fetchLatestMetricValues({
+    projectId: "example-prod",
+    metricType: "pubsub.googleapis.com/subscription/num_undelivered_messages",
+    groupByLabel: "resource.label.subscription_id",
+  });
+  assert.deepEqual(res, {
+    projectId: "example-prod",
+    metricType: "pubsub.googleapis.com/subscription/num_undelivered_messages",
+    values: { "orders-worker": 1500, idle: 0, audit: 7.4 },
+    seriesCount: 4,
+    truncated: false,
+  });
+  assert.equal(requested.length, 2);
+  const first = requested[0];
+  assert.equal(first.pathname, "/v3/projects/example-prod/timeSeries");
+  assert.equal(
+    first.searchParams.get("filter"),
+    'metric.type = "pubsub.googleapis.com/subscription/num_undelivered_messages"'
+  );
+  assert.equal(first.searchParams.get("interval.startTime"), "2026-12-04T11:45:00.000Z");
+  assert.equal(first.searchParams.get("aggregation.alignmentPeriod"), "300s");
+  assert.equal(first.searchParams.get("aggregation.perSeriesAligner"), "ALIGN_MAX");
+  assert.equal(first.searchParams.get("aggregation.crossSeriesReducer"), "REDUCE_MAX");
+  assert.equal(first.searchParams.get("aggregation.groupByFields"), "resource.label.subscription_id");
+  assert.equal(requested[1].searchParams.get("pageToken"), "p2");
+
+  await assert.rejects(
+    () => gcp.fetchLatestMetricValues({ projectId: "example-prod", metricType: 'x" OR true', groupByLabel: "resource.label.a" }),
+    /metric type/i
+  );
+  await assert.rejects(
+    () => gcp.fetchLatestMetricValues({ projectId: "example-prod", metricType: "a.googleapis.com/b", groupByLabel: "labels" }),
+    /label/i
+  );
+
+  let calls = 0;
+  const endless = createGcpClient({
+    tokenProvider: staticTokenProvider,
+    fetchFn: async () => {
+      calls += 1;
+      return jsonResponse({ timeSeries: [], subscriptions: [], nextPageToken: `p${calls}` });
+    },
+  });
+  const capped = await endless.fetchLatestMetricValues({
+    projectId: "example-prod",
+    metricType: "a.googleapis.com/b",
+    groupByLabel: "resource.label.subscription_id",
+  });
+  assert.equal(capped.truncated, true);
+  assert.equal(calls, MAX_LIST_PAGES);
+  calls = 0;
+  assert.equal((await endless.listPubsubSubscriptions("example-prod")).truncated, true);
+  assert.equal(calls, MAX_LIST_PAGES);
 });

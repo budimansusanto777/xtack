@@ -2054,30 +2054,74 @@
             <div class="panel">
               <div class="panel-head">
                 <div>
-                  <h3>Pub/Sub Subscription Backlog</h3>
-                  <p class="helper-text">Source: GCP Cloud Monitoring TimeSeries (ADC)</p>
+                  <h3>Pub/Sub</h3>
+                  <p class="helper-text">
+                    Every topic in every GCP project in Scope, with its subscriptions under it. Undelivered messages is
+                    the newest value from the last 15 minutes of Cloud Monitoring's
+                    <span class="mono">pubsub.googleapis.com/subscription/num_undelivered_messages</span> metric; paste
+                    that name into Metrics Explorer to check a number. Settings come from the Pub/Sub API.
+                  </p>
+                  <p class="helper-text">
+                    The table shows the copy saved at the last Refresh, and its age is at the top right. Refresh reads
+                    Google again (at most once a minute). Projects come from Edit Scope / Discover.
+                  </p>
                 </div>
-                <label class="obs-inline-check">
-                  <input id="obs-toggle-pubsub-alert" type="checkbox" />
-                  <span>Only rising or &gt;= 5k undelivered</span>
-                </label>
+                <div class="kt-head-actions">
+                  <span id="ps-age" class="badge badge-neutral">No data</span>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-ps-refresh">Refresh</button>
+                </div>
               </div>
-              <div class="obs-table-wrap">
-                <table class="obs-table">
-                  <thead>
-                    <tr>
-                      <th>Subscription</th>
-                      <th>Project</th>
-                      <th class="obs-right">Undelivered</th>
-                      <th>3-Sweep Trend</th>
-                      <th>Oldest Unacked</th>
-                      <th>Status</th>
-                      <th class="obs-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody id="obs-tbody-pubsub"></tbody>
-                </table>
+
+              <div id="ps-banner" class="result-box" aria-live="polite" hidden></div>
+              <div id="ps-errors" class="ps-errors" hidden></div>
+
+              <div class="obs-kpi-grid ps-kpis">
+                <div class="obs-kpi-card">
+                  <span class="helper-text">Projects read</span>
+                  <strong id="ps-kpi-projects" class="obs-kpi-val num">0 / 0</strong>
+                  <span class="helper-text">topics and subscriptions read at the last Refresh</span>
+                </div>
+                <div class="obs-kpi-card">
+                  <span class="helper-text">Topics</span>
+                  <strong id="ps-kpi-topics" class="obs-kpi-val num">0</strong>
+                  <span class="helper-text">matching the filters</span>
+                </div>
+                <div class="obs-kpi-card">
+                  <span class="helper-text">Subscriptions</span>
+                  <strong id="ps-kpi-subs" class="obs-kpi-val num">0</strong>
+                  <span class="helper-text">matching the filters</span>
+                </div>
+                <div class="obs-kpi-card">
+                  <span class="helper-text">Undelivered messages</span>
+                  <strong id="ps-kpi-undelivered" class="obs-kpi-val num">0</strong>
+                  <span class="helper-text">added up over the subscriptions shown</span>
+                </div>
+                <div class="obs-kpi-card">
+                  <span class="helper-text">High backlog</span>
+                  <strong id="ps-kpi-high" class="obs-kpi-val num">0</strong>
+                  <span class="helper-text">subscriptions at or above 1,000 messages</span>
+                </div>
               </div>
+
+              <div class="kt-table-tools">
+                <div class="ps-filter-left">
+                  <input id="ps-search" type="search" placeholder="Search topic or subscription name" />
+                  <label class="obs-inline-check">
+                    <input id="ps-only-high" type="checkbox" />
+                    <span>Only subscriptions with 1,000+ messages</span>
+                  </label>
+                  <label class="obs-inline-check">
+                    <input id="ps-hide-empty" type="checkbox" />
+                    <span>Hide topics with no subscriptions</span>
+                  </label>
+                </div>
+                <div class="obs-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-ps-open-all">Open all projects</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-ps-close-all">Close all</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-ps-reset">Reset filters</button>
+                </div>
+              </div>
+              <div id="ps-projects"></div>
             </div>
           </section>
 
