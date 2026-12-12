@@ -35,6 +35,9 @@ export interface ExploreUrlOptions {
 export const MAX_LOKI_SPAN_MS = 24 * 60 * 60 * 1000;
 export const MAX_LOKI_IN_FLIGHT = 2;
 export const LOKI_QUEUE_TIMEOUT_MS = 30_000;
+// Datasource lookups (/api/frontend/settings) are cached per org so each PromQL/Loki query
+// costs one Grafana request instead of two.
+export const DATASOURCE_CACHE_TTL_MS = 5 * 60_000;
 
 const LOKI_NARROW_LABELS = new Set([
   "service",
@@ -460,7 +463,12 @@ function compactPanels(panels: RawPanel[]): Array<Record<string, unknown>> {
 export function createGrafanaClient(
   config: GrafanaConfig,
   requestImpl: GrafanaRequestFn = defaultHttpsRequest,
-  clientOpts: { maxLokiInFlight?: number; lokiQueueTimeoutMs?: number } = {}
+  clientOpts: {
+    maxLokiInFlight?: number;
+    lokiQueueTimeoutMs?: number;
+    datasourceCacheTtlMs?: number;
+    nowFn?: () => number;
+  } = {}
 ) {
   const baseUrl = config.baseUrl.replace(/\/+$/, "");
   const agentProvider =
@@ -468,6 +476,17 @@ export function createGrafanaClient(
       ? createMtlsAgentProvider(config.certPath, config.keyPath, config.caPath)
       : undefined;
   let cachedOrgs: OrgInfo[] | undefined;
+  const nowFn = clientOpts.nowFn ?? Date.now;
+  const datasourceCacheTtlMs = Math.max(
+    0,
+    clientOpts.datasourceCacheTtlMs ?? DATASOURCE_CACHE_TTL_MS
+  );
+  // Keyed by org id ("default" when no org header is sent). Holds the in-flight promise so
+  // concurrent queries share one lookup.
+  const datasourceCache = new Map<
+    string,
+    { expiresAt: number; promise: Promise<DatasourceInfo[]> }
+  >();
 
   const maxLokiInFlight = Math.max(1, clientOpts.maxLokiInFlight ?? MAX_LOKI_IN_FLIGHT);
   const lokiQueueTimeoutMs = Math.max(1, clientOpts.lokiQueueTimeoutMs ?? LOKI_QUEUE_TIMEOUT_MS);
@@ -723,10 +742,7 @@ export function createGrafanaClient(
     }));
   }
 
-  async function listDatasources(
-    org?: string | number
-  ): Promise<DatasourceInfo[]> {
-    const orgId = await resolveOrgId(org);
+  async function fetchDatasources(orgId?: number): Promise<DatasourceInfo[]> {
     // Grafana 7.5 Viewer role returns 403 on /api/datasources; /api/frontend/settings is allowed.
     const settings = await getJson<{
       datasources?: Record<string, { id?: unknown; name?: string; type?: string }>;
@@ -747,13 +763,45 @@ export function createGrafanaClient(
       }));
   }
 
+  function datasourceCacheKey(orgId?: number): string {
+    return typeof orgId === "number" ? String(orgId) : "default";
+  }
+
+  function storeDatasources(
+    orgId: number | undefined,
+    promise: Promise<DatasourceInfo[]>
+  ): Promise<DatasourceInfo[]> {
+    const key = datasourceCacheKey(orgId);
+    const entry = { expiresAt: nowFn() + datasourceCacheTtlMs, promise };
+    datasourceCache.set(key, entry);
+    // Never cache a failed lookup; the next query retries.
+    promise.catch(() => {
+      if (datasourceCache.get(key) === entry) datasourceCache.delete(key);
+    });
+    return promise;
+  }
+
+  function getCachedDatasources(orgId?: number): Promise<DatasourceInfo[]> {
+    const hit = datasourceCache.get(datasourceCacheKey(orgId));
+    if (hit && hit.expiresAt > nowFn()) return hit.promise;
+    return storeDatasources(orgId, fetchDatasources(orgId));
+  }
+
+  async function listDatasources(
+    org?: string | number
+  ): Promise<DatasourceInfo[]> {
+    const orgId = await resolveOrgId(org);
+    // Always read fresh for the list tool, and refresh the cache with the result.
+    return storeDatasources(orgId, fetchDatasources(orgId));
+  }
+
   async function resolveDatasource(
     explicitId: number | undefined,
     type: string,
     preferredName?: string,
     orgId?: number
   ): Promise<DatasourceInfo> {
-    const sources = await listDatasources(orgId);
+    const sources = await getCachedDatasources(orgId);
     if (typeof explicitId === "number") {
       const explicit = sources.find((s) => s.id === explicitId);
       if (!explicit) {

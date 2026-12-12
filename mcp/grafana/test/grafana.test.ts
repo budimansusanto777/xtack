@@ -170,9 +170,10 @@ test("listDatasources filters synthetic entries and queryPrometheus prefers Than
     { id: 11, name: "Loki", type: "loki" },
   ]);
 
+  // listDatasources() filled the datasource cache, so queries go straight to the proxy.
   await client.queryPrometheus({ query: "up" });
   assert.equal(
-    requestedUrls[2],
+    requestedUrls[1],
     "https://grafana.internal/api/datasources/proxy/8/api/v1/query?query=up"
   );
 
@@ -183,10 +184,14 @@ test("listDatasources filters synthetic entries and queryPrometheus prefers Than
     step: "30s",
   });
   assert.match(
-    requestedUrls[4],
+    requestedUrls[2],
     /^https:\/\/grafana\.internal\/api\/datasources\/proxy\/8\/api\/v1\/query_range\?/
   );
-  assert.match(requestedUrls[4], /step=30s/);
+  assert.match(requestedUrls[2], /step=30s/);
+  assert.equal(
+    requestedUrls.filter((u) => u.endsWith("/api/frontend/settings")).length,
+    1
+  );
 });
 
 test("queryLoki converts ISO timestamps to nanoseconds and targets Loki datasource", async () => {
@@ -352,6 +357,68 @@ test("multi-org resolution sends X-Grafana-Org-Id for org name and numeric ID", 
     () => client.listDatasources("unknown-org"),
     /Grafana organization "unknown-org" not found\. Available: org-a \(26\), org-b \(1032\)/
   );
+});
+
+test("datasource lookups are cached per org, shared by concurrent queries, and expire after the TTL", async () => {
+  let now = 1_000_000;
+  let failNextSettings = false;
+  const settingsCalls: Array<string | undefined> = [];
+  const fakeRequest: GrafanaRequestFn = async (url, options) => {
+    if (url.endsWith("/api/frontend/settings")) {
+      settingsCalls.push(options.headers["X-Grafana-Org-Id"]);
+      if (failNextSettings) {
+        failNextSettings = false;
+        return { status: 502, body: "bad gateway" };
+      }
+      return {
+        status: 200,
+        body: JSON.stringify({
+          datasources: {
+            Thanos: { id: 8, name: "Thanos", type: "prometheus" },
+            Loki: { id: 11, name: "Loki", type: "loki" },
+          },
+        }),
+      };
+    }
+    return { status: 200, body: JSON.stringify({ status: "success", data: { result: [] } }) };
+  };
+  const client = createGrafanaClient(
+    { baseUrl: "https://grafana.internal", token: "tok" },
+    fakeRequest,
+    { datasourceCacheTtlMs: 60_000, nowFn: () => now }
+  );
+
+  // Concurrent queries for one org share a single settings lookup.
+  await Promise.all([
+    client.queryPrometheus({ query: "up" }),
+    client.queryPrometheus({ query: "up" }),
+    client.queryPrometheus({ query: "up" }),
+    client.queryLoki({ query: '{service="api"}' }),
+  ]);
+  assert.deepEqual(settingsCalls, [undefined]);
+
+  // Another org has its own entry; the first org stays cached.
+  await client.queryPrometheus({ query: "up", org: 26 });
+  await client.queryPrometheus({ query: "up" });
+  assert.deepEqual(settingsCalls, [undefined, "26"]);
+
+  // Entries expire after the TTL.
+  now += 60_001;
+  await client.queryPrometheus({ query: "up" });
+  assert.equal(settingsCalls.length, 3);
+
+  // A failed lookup is not cached.
+  now += 60_001;
+  failNextSettings = true;
+  await assert.rejects(() => client.queryPrometheus({ query: "up" }), /HTTP 502/);
+  await client.queryPrometheus({ query: "up" });
+  assert.equal(settingsCalls.length, 5);
+
+  // The list tool always reads fresh data and refreshes the cache.
+  await client.listDatasources();
+  assert.equal(settingsCalls.length, 6);
+  await client.queryPrometheus({ query: "up" });
+  assert.equal(settingsCalls.length, 6);
 });
 
 test("explicit datasource_id is checked against the expected datasource type", async () => {
