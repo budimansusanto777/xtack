@@ -2773,8 +2773,14 @@ details.drawer[open] > summary {
   flex-shrink: 0;
 }
 
+/* The panel itself has no padding: inset the toolbar, banner, and summary like .panel-head. */
 .kt-toolbar {
-  margin: 0.25rem 0 0.75rem;
+  margin: 0;
+  padding: 0.75rem 1rem;
+}
+
+#kt-banner {
+  margin: 0 1rem 0.75rem;
 }
 
 .kt-toolbar input[type="search"] {
@@ -2809,7 +2815,9 @@ details.drawer[open] > summary {
 }
 
 .kt-summary {
-  margin-top: 0.5rem;
+  margin: 0;
+  padding: 0.65rem 1rem 0.85rem;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .kt-select,
