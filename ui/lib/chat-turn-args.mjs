@@ -50,8 +50,8 @@ function buildAgyPluginReadRules(installDir, pluginDir) {
  *   commandPrompt: string, contextBlock: string, prompt: string,
  *   priorTurns: Array<Record<string, any>>, mode: string, targetModel: string,
  *   targetDirs: string[], workspaceDir: string, reviewsWriteDir: string,
- *   attachDirForCli: string | null, resumeConvId: string | null,
- *   homeDir: string, installDir: string, pluginDir: string,
+ *   attachDirForCli: string | null, sessionContextFile?: string | null,
+ *   resumeConvId: string | null, homeDir: string, installDir: string, pluginDir: string,
  * }} turn
  * @returns {string[]}
  */
@@ -66,6 +66,7 @@ export function buildAgyTurnArgs({
   workspaceDir,
   reviewsWriteDir,
   attachDirForCli,
+  sessionContextFile = null,
   resumeConvId,
   homeDir,
   installDir,
@@ -133,6 +134,9 @@ export function buildAgyTurnArgs({
   if (attachDirForCli) {
     args.push("--add-dir", attachDirForCli);
   }
+  if (sessionContextFile) {
+    args.push("--add-dir", path.dirname(sessionContextFile));
+  }
   if (resumeConvId) {
     args.push("--resume", resumeConvId);
   }
@@ -146,8 +150,8 @@ export function buildAgyTurnArgs({
  *   commandPrompt: string, contextBlock: string, prompt: string,
  *   preset: Record<string, any>, mode: string, interactive: boolean, targetModel: string,
  *   targetDirs: string[], workspaceDir: string, reviewsWriteDir: string,
- *   attachDirForCli: string | null, resumeConvId: string | null,
- *   agyBridgeBinary: string | null, installDir: string, pluginDir: string, sessionId: string,
+ *   attachDirForCli: string | null, sessionContextFile?: string | null,
+ *   resumeConvId: string | null, agyBridgeBinary: string | null, installDir: string, pluginDir: string, sessionId: string,
  * }} turn
  * @returns {string[]}
  */
@@ -163,6 +167,7 @@ export function buildClaudeTurnArgs({
   workspaceDir,
   reviewsWriteDir,
   attachDirForCli,
+  sessionContextFile = null,
   resumeConvId,
   agyBridgeBinary,
   installDir,
@@ -204,6 +209,9 @@ export function buildClaudeTurnArgs({
   if (attachDirForCli) {
     args.push("--add-dir", attachDirForCli);
   }
+  if (sessionContextFile) {
+    args.push("--add-dir", path.dirname(sessionContextFile));
+  }
   if (pluginDir && fs.existsSync(path.join(pluginDir, ".claude-plugin", "plugin.json"))) {
     args.push("--plugin-dir", pluginDir);
   }
@@ -231,11 +239,17 @@ export function buildClaudeTurnArgs({
       ...(mode !== "plan" ? [AGY_PHAB_ALLOW_RULE] : []),
     ];
     const bridgeSettings = JSON.stringify({ permissions: { allow: bridgeAllowRules } });
-    const bridgeAddDirs = (targetDirs.length > 0 ? targetDirs : [workspaceDir])
+    const bridgeAddDirs = [
+      ...(targetDirs.length > 0 ? targetDirs : [workspaceDir]),
+      ...(sessionContextFile ? [path.dirname(sessionContextFile)] : []),
+    ]
       .map((d) => `--add-dir "${d}"`)
       .join(" ");
+    const bridgeQuery = sessionContextFile
+      ? `First read ${sessionContextFile} for this chat's context. <focused query>`
+      : "<focused query>";
     claudeSystemParts.push(
-      `Hybrid MCP bridge (${agyRoleMap || `default=${agyModel}`}): if you need live Phabricator (Txxxx/Dxxxx), Grafana (Prometheus/Loki/alerts/dashboards), or GCP/BigQuery data and MCP tools are unavailable in Claude, call "${agyBridgeBinary}" -p "<focused query>" ${bridgeAddDirs} --model "${agyModel}" --mode auto --settings '${bridgeSettings}' --output-format text via Bash, then continue your analysis or implementation in Claude.`
+      `Hybrid MCP bridge (${agyRoleMap || `default=${agyModel}`}): if you need live Phabricator (Txxxx/Dxxxx), Grafana (Prometheus/Loki/alerts/dashboards), or GCP/BigQuery data and MCP tools are unavailable in Claude, call "${agyBridgeBinary}" -p "${bridgeQuery}" ${bridgeAddDirs} --model "${agyModel}" --mode auto --settings '${bridgeSettings}' --output-format text via Bash, then continue your analysis or implementation in Claude.`
     );
   }
   if (contextBlock) claudeSystemParts.push(contextBlock);

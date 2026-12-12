@@ -1,6 +1,9 @@
 // @ts-check
 // Parsing of CLI output (agy/claude stream-json lines, `agy models`) and SSE writing.
 
+/** Max characters of one Claude tool result kept on its tool row (session JSON + context file). */
+export const CLAUDE_TOOL_OUTPUT_MAX_CHARS = 8000;
+
 export function stripAnsi(text) {
   return String(text || "")
     .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "")
@@ -136,6 +139,34 @@ export function normalizeCliStreamLine(engine, rawLine) {
           output: null,
         });
       }
+    }
+    return out;
+  }
+  // Tool results come back as `user` messages; keep their text (capped) on the matching tool row
+  // so the session context file can hand Claude-fetched data to other engines and subagents.
+  if (parsed.type === "user" && Array.isArray(parsed.message?.content)) {
+    const out = [];
+    for (const block of parsed.message.content) {
+      if (block?.type !== "tool_result" || !block.tool_use_id) continue;
+      const text =
+        typeof block.content === "string"
+          ? block.content
+          : Array.isArray(block.content)
+          ? block.content
+              .filter((c) => c?.type === "text" && typeof c.text === "string")
+              .map((c) => c.text)
+              .join("\n")
+          : "";
+      if (!text.trim()) continue;
+      const capped =
+        text.length > CLAUDE_TOOL_OUTPUT_MAX_CHARS
+          ? `${text.slice(0, CLAUDE_TOOL_OUTPUT_MAX_CHARS)}\n... [truncated]`
+          : text;
+      out.push({
+        type: "tool",
+        stepIndex: block.tool_use_id,
+        output: block.is_error ? `[tool error] ${capped}` : capped,
+      });
     }
     return out;
   }

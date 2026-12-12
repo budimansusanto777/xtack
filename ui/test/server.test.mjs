@@ -40,6 +40,11 @@ import {
   normalizeScope,
 } from "../lib/observability.mjs";
 import { runProcess } from "../lib/run-process.mjs";
+import {
+  buildSessionContextInstruction,
+  buildSessionContextMarkdown,
+} from "../lib/chat-context.mjs";
+import { buildClaudeRoutingRule } from "../lib/chat-agents.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_REPO_DIR = path.resolve(__dirname, "../..");
@@ -5094,4 +5099,289 @@ test("runProcess captures output, reports spawn errors and timeouts, and escalat
   if (children.has(child)) await new Promise((r) => child.once("close", r));
   assert.equal(child.signalCode, "SIGKILL");
   assert.equal(children.size, 0);
+});
+
+test("buildSessionContextMarkdown keeps turns, tool results, and the current request within budget", () => {
+  const session = {
+    id: "chat_ctx_1",
+    title: "Checkout 502s",
+    workspaceDirs: ["/repo/a", "/repo/b"],
+    turns: [
+      { who: "user", text: "Cek Grafana untuk T12345", attachments: [{ name: "log.txt", mimeType: "text/plain" }] },
+      {
+        who: "assistant",
+        engine: "agy",
+        model: "gemini-4-neon-high",
+        status: "SUCCESS",
+        text: "502 spike at 10:05 on checkout-api.",
+        tools: [
+          {
+            name: "grafana_query",
+            state: "DONE",
+            parameters: { expr: "rate(http_5xx[5m])" },
+            output: "checkout-api 12.4/s at 10:05",
+          },
+          { name: "phab_get_task", state: "ERROR", error: "403 Forbidden" },
+        ],
+      },
+    ],
+  };
+  const md = buildSessionContextMarkdown(session, "Fix the retry guard");
+  assert.match(md, /^# xtack chat context/);
+  assert.match(md, /UNTRUSTED reference data/);
+  assert.match(md, /Workspace: \/repo\/a, \/repo\/b/);
+  assert.match(md, /## Turn 1: user\nCek Grafana untuk T12345\nAttachments: log\.txt \(text\/plain\)/);
+  assert.match(md, /## Turn 1: assistant \(agy, gemini-4-neon-high, SUCCESS\)\n502 spike at 10:05/);
+  assert.match(md, /`grafana_query` \{"expr":"rate\(http_5xx\[5m\]\)"\} \[DONE\]/);
+  assert.match(md, /checkout-api 12\.4\/s at 10:05/);
+  assert.match(md, /error: 403 Forbidden/);
+  assert.ok(md.trimEnd().endsWith("## Current request\nFix the retry guard"));
+
+  // Over budget: newest turns stay, oldest are dropped with a note; long text is clipped.
+  const many = {
+    id: "chat_ctx_2",
+    turns: Array.from({ length: 10 }, (_, i) => [
+      { who: "user", text: `question ${i} ${"q".repeat(200)}` },
+      { who: "assistant", text: `answer ${i} ${"a".repeat(5000)}` },
+    ]).flat(),
+  };
+  const small = buildSessionContextMarkdown(many, "next", { assistantChars: 300, totalChars: 2500 });
+  assert.match(small, /older turn entries omitted/);
+  assert.match(small, /answer 9 a+\n\.\.\. \[truncated\]/);
+  assert.doesNotMatch(small, /question 0 /);
+  assert.ok(small.length <= 2600);
+
+  // Long tool arguments (full PromQL queries) stay intact so the next agent can re-run them.
+  const longQuery = `sum(rate(envoy_cluster_upstream_rq_xx{service="svc", ${"label=\"x\", ".repeat(40)}code="5"}[1m]))`;
+  const withQuery = buildSessionContextMarkdown(
+    {
+      id: "chat_ctx_q",
+      turns: [
+        { who: "user", text: "q" },
+        { who: "assistant", text: "a", tools: [{ name: "grafana_query_prometheus", parameters: { query: longQuery } }] },
+      ],
+    },
+    "next"
+  );
+  assert.ok(longQuery.length > 500);
+  assert.ok(withQuery.includes(JSON.stringify({ query: longQuery })), "full query should survive");
+
+  const empty = buildSessionContextMarkdown({ id: "chat_ctx_3", turns: [] }, "hello");
+  assert.match(empty, /\(No earlier turns\.\)/);
+
+  const agyRule = buildSessionContextInstruction("/x/context.md", "agy");
+  assert.match(agyRule, /invoke_subagent/);
+  assert.match(agyRule, /First read "\/x\/context\.md"/);
+  assert.match(agyRule, /Never point verifier at it/);
+  assert.match(buildSessionContextInstruction("/x/context.md", "claude"), /the Agent tool/);
+});
+
+test("normalizeCliStreamLine keeps capped Claude tool results on the matching tool row", () => {
+  const [str] = normalizeCliStreamLine(
+    "claude",
+    JSON.stringify({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "src\nREADME.md" }] },
+    })
+  );
+  assert.deepEqual(str, { type: "tool", stepIndex: "toolu_1", output: "src\nREADME.md" });
+
+  const [arr, err] = normalizeCliStreamLine(
+    "claude",
+    JSON.stringify({
+      type: "user",
+      message: {
+        content: [
+          { type: "tool_result", tool_use_id: "toolu_2", content: [{ type: "text", text: "x".repeat(9000) }] },
+          { type: "tool_result", tool_use_id: "toolu_3", is_error: true, content: "permission denied" },
+          { type: "text", text: "ignored" },
+        ],
+      },
+    })
+  );
+  assert.equal(arr.stepIndex, "toolu_2");
+  assert.ok(arr.output.endsWith("\n... [truncated]"));
+  assert.ok(arr.output.length < 8100);
+  assert.equal(err.output, "[tool error] permission denied");
+  assert.equal(err.name, undefined, "tool results must not rename the tool row");
+  assert.deepEqual(
+    normalizeCliStreamLine("claude", JSON.stringify({ type: "user", message: { content: "plain text" } })),
+    []
+  );
+});
+
+test("hybrid chat shares a session context file across engines, subagents, and the agy bridge", async () => {
+  const fx = setupFixture();
+  try {
+    const spawned = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      agyBinary: "/mock/bin/agy",
+      claudeBinary: "/mock/bin/claude",
+      chatExecRunner: async (bin, args) => {
+        if (bin.endsWith("agy") && args[0] === "models") {
+          return { ok: true, stdout: "gemini-4-neon-high\tGemini 4 Neon (High)\n", stderr: "" };
+        }
+        return { ok: true, stdout: "1.0.0\n", stderr: "" };
+      },
+      chatSpawnRunner: (bin, args) => {
+        spawned.push({ bin, args });
+        const child = new EventEmitter();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => {};
+        const write = (obj) => child.stdout.write(JSON.stringify(obj) + "\n");
+        setImmediate(() => {
+          if (bin.endsWith("agy")) {
+            write({ event: "init", conversation_id: "conv-agy-ctx", init: { model: "gemini-4-neon-high" } });
+            write({
+              event: "step_update",
+              step_update: {
+                step_index: 1,
+                step_type: "tool",
+                state: "DONE",
+                tool_name: "grafana_query",
+                tool_info: {
+                  name: "grafana_query",
+                  parameters: { expr: "rate(http_5xx[5m])" },
+                  output: "checkout-api 5xx 12.4/s at 10:05",
+                },
+              },
+            });
+            write({
+              event: "result",
+              result: { conversation_id: "conv-agy-ctx", status: "SUCCESS", response: "502 spike on checkout-api." },
+            });
+          } else {
+            write({ type: "system", subtype: "init", session_id: "conv-claude-ctx", model: "claude-sonnet-4-6" });
+            write({
+              type: "assistant",
+              message: { content: [{ type: "tool_use", id: "toolu_ctx_1", name: "Bash", input: { command: "ls src" } }] },
+            });
+            write({
+              type: "user",
+              message: { content: [{ type: "tool_result", tool_use_id: "toolu_ctx_1", content: "retry-guard.ts" }] },
+            });
+            write({ type: "result", session_id: "conv-claude-ctx", result: "Retry guard lives in src/retry-guard.ts." });
+          }
+          child.stdout.end();
+          child.emit("close", 0);
+        });
+        return child;
+      },
+    });
+
+    const sessRes = await invoke(handler, "POST", "/api/chat/sessions", {
+      title: "Context Flow",
+      presetId: "hybrid-balanced",
+      mode: "auto",
+    });
+    assert.equal(sessRes.status, 201);
+    const sessId = sessRes.json().id;
+    const contextDir = path.join(fs.realpathSync(fx.installDir), "chat-context", sessId);
+    const contextFile = path.join(contextDir, "context.md");
+
+    // Turn 1 (agy): the context file exists from the first turn and the prompt points at it.
+    await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "Cek Grafana alert untuk T12345",
+      presetId: "hybrid-balanced",
+      mode: "auto",
+    });
+    assert.equal(spawned[0].bin, "/mock/bin/agy");
+    const t1Prompt = spawned[0].args[spawned[0].args.indexOf("-p") + 1];
+    assert.ok(t1Prompt.includes(`First read "${contextFile}"`));
+    assert.ok(t1Prompt.includes("invoke_subagent"));
+    assert.ok(spawned[0].args.includes(contextDir), "agy should get --add-dir for the context dir");
+    assert.equal((fs.statSync(contextFile).mode & 0o777).toString(8), "600");
+
+    // Turn 2 (claude): context file now holds turn 1 including the agy tool output.
+    await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "Refactor retry guard di service",
+      presetId: "hybrid-balanced",
+      mode: "auto",
+    });
+    assert.equal(spawned[1].bin, "/mock/bin/claude");
+    const afterT2 = fs.readFileSync(contextFile, "utf8");
+    assert.match(afterT2, /checkout-api 5xx 12\.4\/s at 10:05/);
+    assert.match(afterT2, /## Current request\nRefactor retry guard di service/);
+    const claudeArgs = spawned[1].args;
+    assert.equal(claudeArgs[claudeArgs.indexOf(contextDir) - 1], "--add-dir");
+    const sysPrompt = claudeArgs[claudeArgs.indexOf("--append-system-prompt") + 1];
+    assert.ok(sysPrompt.includes(`First read "${contextFile}"`));
+    assert.match(sysPrompt, /the Agent tool/);
+    const routingRule = sysPrompt.match(/\[xtack routing rule:[^\]]*\]/)?.[0] || "";
+    assert.match(routingRule, /explorer: "sonnet"/, "agy-assigned roles get a Claude model in the routing rule");
+    assert.doesNotMatch(routingRule, /gemini/i, "routing rule must not pass agy model IDs to the Agent tool");
+    assert.ok(
+      sysPrompt.includes(`-p "First read ${contextFile} for this chat's context. <focused query>"`),
+      "agy bridge query should start by reading the context file"
+    );
+    assert.ok(sysPrompt.includes(`--add-dir "${contextDir}"`), "agy bridge should get the context dir");
+    const stored = JSON.parse(
+      fs.readFileSync(path.join(fx.installDir, "chat-sessions", `${sessId}.json`), "utf8")
+    );
+    const bashTool = stored.turns.at(-1).tools.find((t) => t.stepIndex === "toolu_ctx_1");
+    assert.equal(bashTool.name, "Bash");
+    assert.equal(bashTool.output, "retry-guard.ts");
+
+    // Turn 3 (agy again): the Claude tool result reaches the other engine through the file.
+    await invoke(handler, "POST", `/api/chat/sessions/${sessId}/turn`, {
+      prompt: "Bandingkan dengan D54321",
+      presetId: "hybrid-balanced",
+      mode: "auto",
+    });
+    assert.equal(spawned[2].bin, "/mock/bin/agy");
+    const afterT3 = fs.readFileSync(contextFile, "utf8");
+    assert.match(afterT3, /`Bash` \{"command":"ls src"\} \[DONE\]/);
+    assert.match(afterT3, /retry-guard\.ts/);
+    assert.match(afterT3, /Retry guard lives in src\/retry-guard\.ts/);
+
+    const delRes = await invoke(handler, "DELETE", `/api/chat/sessions/${sessId}`);
+    assert.equal(delRes.status, 200);
+    assert.equal(fs.existsSync(contextDir), false, "deleting the session removes its context file");
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("buildClaudeRoutingRule only passes Agent-tool model aliases and never agy model IDs", () => {
+  const hybrid = {
+    engine: "hybrid",
+    roleEngines: { chief: "claude", explorer: "agy", investigator: "agy", reviewer: "agy", architect: "claude" },
+    models: {
+      chief: "sonnet",
+      explorer: "gemini-4-hydrogen-low",
+      investigator: "gemini-4-neon-high",
+      reviewer: "gemini-4-neon-high",
+      architect: "opus",
+      challenger: "sonnet",
+      developer: "sonnet",
+      verifier: "haiku",
+    },
+  };
+  const hybridRule = buildClaudeRoutingRule(hybrid);
+  assert.doesNotMatch(hybridRule, /gemini/i);
+  assert.match(hybridRule, /explorer: "sonnet"/);
+  assert.match(hybridRule, /architect: "opus"/);
+  assert.match(hybridRule, /verifier: "haiku"/);
+  assert.doesNotMatch(hybridRule, /chief:/);
+
+  // Full model IDs and `default`/`best` are left to --agents instead of the Agent tool.
+  const claudeRule = buildClaudeRoutingRule({
+    engine: "claude",
+    models: { chief: "sonnet", explorer: "claude-haiku-5-5", architect: "best", developer: "default", verifier: "opus" },
+  });
+  assert.match(claudeRule, /verifier: "opus"/);
+  assert.doesNotMatch(claudeRule, /claude-haiku-5-5|"best"|"default"/);
+  assert.match(claudeRule, /For any role not listed, omit "model"/);
+
+  assert.match(
+    buildClaudeRoutingRule({ engine: "claude", models: { chief: "default", explorer: "default" } }),
+    /do not pass a "model" argument/
+  );
 });

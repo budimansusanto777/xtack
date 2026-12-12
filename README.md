@@ -245,6 +245,7 @@ All Workbench state lives under the install directory (`$XTACK_INSTALL_DIR`, def
 | `presets.local.json` | Your custom AI presets |
 | `chat-sessions/<id>.json` | Agent Chat session history |
 | `chat-attachments/<session-id>/` | Uploaded chat attachments |
+| `chat-context/<session-id>/context.md` | Shared context file for the session's turns, assistant reports, and tool results |
 | `memory/<workspace-key>/` | Workspace memory (`MEMORY.md`, `entries/`, `workspace.json`) |
 | `reviews/<reviewKey>.json` | Saved `/xtack-review-pr` findings |
 
@@ -253,11 +254,12 @@ All Workbench state lives under the install directory (`$XTACK_INSTALL_DIR`, def
 Each turn enters through `chief` (`/xtack-god-mode`), which routes to specialist roles. Choose one or more workspace repositories via the **Projects** checklist (or select **All**), a preset (`agy`, `claude`, or `hybrid`), and a mode (`plan`, `accept-edits`, `auto`, `manual`). When multiple repositories are checked, all selected paths are passed via `--add-dir` (and scoped write permissions for `agy`). Under a `hybrid` preset, MCP-heavy turns (Phabricator, Grafana, GCP/BigQuery) run on `agy` while coding/orchestration turns run on `claude` with a headless `agy` MCP bridge. The `agy` engine always runs in `auto` because its print mode has no interactive permission hook. A session resumes the same CLI conversation until you change its preset or workspace scope, which starts a fresh context.
 
 - **Attachments**: uploaded files are stored under `chat-attachments/<session-id>/` with sanitized names. The directory is passed to the CLI with `--add-dir`, and the prompt lists the attached paths so the agent can read them.
+- **Session context file**: before each turn, the Workbench writes `chat-context/<session-id>/context.md` with the session's earlier turns, assistant reports, and tool results (capped, newest kept). The file is passed with `--add-dir`, and the prompt points `chief` at it. `chief` tells read-only roles and the hybrid `agy` bridge to read it first, forwards only verified facts to `developer`, and never gives it to `verifier`. This keeps context across engine switches, model changes, and subagents. Deleting or pruning the session removes the file.
 - **Permission bridge**: with the `claude` engine in any mode other than `auto`, the Workbench runs `claude --permission-prompt-tool stdio`. Each tool permission request appears in the chat, and your Allow or Deny answer is written back to the CLI. Nothing is approved automatically.
 
 #### Presets (`presets.local.json`)
 
-A preset maps each of the 8 roles to a model for `agy`, `claude`, or `hybrid` (per-role engine routing), plus `diffMode` (`summary` or `full` for `/xtack-review-pr`). Built-in presets cannot be changed; custom presets are saved to `presets.local.json` in the install directory. Roles without a model fall back to the preset's `chief` model. For `claude` presets, Agent Chat passes the role models to `claude --agents` and tells `chief` to pass the matching `model` when it delegates.
+A preset maps each of the 8 roles to a model for `agy`, `claude`, or `hybrid` (per-role engine routing), plus `diffMode` (`summary` or `full` for `/xtack-review-pr`). Built-in presets cannot be changed; custom presets are saved to `presets.local.json` in the install directory. Roles without a model fall back to the preset's `chief` model. For `claude` and `hybrid` presets, Agent Chat passes the role models to `claude --agents` and tells `chief` to pass the matching `model` when it delegates, but only for models the Agent tool accepts (`sonnet`, `opus`, `haiku`, `fable`). For other roles, including agy roles in a hybrid preset, `chief` omits `model` and the `--agents` value applies.
 
 #### Workspace Memory (`MEMORY.md`)
 

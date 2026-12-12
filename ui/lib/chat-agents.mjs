@@ -1,9 +1,42 @@
 // @ts-check
-// Build the Claude Code `--agents` JSON from the plugin's agents/<role>.md contracts.
+// Build the Claude Code `--agents` JSON from the plugin's agents/<role>.md contracts, and the
+// matching Agent-tool routing rule for chief.
 import fs from "node:fs";
 import path from "node:path";
 import { CHAT_ROLES, HYBRID_DEFAULT_ROLE_ENGINES } from "./chat-presets.mjs";
 import { pickHybridTurnModel } from "./chat-routing.mjs";
+
+/** `model` values the Claude Code Agent tool accepts (it rejects full IDs, `default`, `best`, and agy models). */
+const AGENT_TOOL_MODEL_ALIASES = new Set(["sonnet", "opus", "haiku", "fable"]);
+
+/**
+ * Claude model for one role: the preset model, or a Claude fallback when a hybrid preset
+ * assigns the role to agy (Claude cannot run agy model IDs).
+ * @param {Record<string, any>} preset
+ * @param {string} role
+ */
+export function claudeRoleModel(preset, role) {
+  const isAgyRoleInHybrid =
+    preset?.engine === "hybrid" &&
+    (preset.roleEngines?.[role] || HYBRID_DEFAULT_ROLE_ENGINES[role]) === "agy";
+  return isAgyRoleInHybrid ? pickHybridTurnModel(preset, "claude", "") : preset?.models?.[role];
+}
+
+/**
+ * Routing rule telling chief which `model` to pass to the Agent tool per role. Roles whose
+ * model the Agent tool would reject get no `model` argument; `--agents` already sets it.
+ * @param {Record<string, any>} preset
+ */
+export function buildClaudeRoutingRule(preset) {
+  const pairs = CHAT_ROLES.filter((r) => r !== "chief")
+    .map((role) => [role, claudeRoleModel(preset, role)])
+    .filter(([, model]) => AGENT_TOOL_MODEL_ALIASES.has(model));
+  if (pairs.length === 0) {
+    return `[xtack routing rule: when delegating via the Agent tool, do not pass a "model" argument; each role's model is already set in --agents.]`;
+  }
+  const list = pairs.map(([role, model]) => `${role}: "${model}"`).join(", ");
+  return `[xtack routing rule: when delegating via the Agent tool, pass the matching "model" argument for that role (${list}). For any role not listed, omit "model"; its model is already set in --agents. Never pass an agy model ID to the Agent tool.]`;
+}
 
 export function buildClaudeAgentsJson(pluginDir, preset) {
   const agentsDir = path.join(pluginDir, "agents");
@@ -30,13 +63,8 @@ export function buildClaudeAgentsJson(pluginDir, preset) {
       }
       body = fm[2].trim();
     }
-    const isAgyRoleInHybrid =
-      preset?.engine === "hybrid" &&
-      (preset.roleEngines?.[role] || HYBRID_DEFAULT_ROLE_ENGINES[role]) === "agy";
     // Claude --agents only accepts Claude model IDs/aliases; fall back for AGY-assigned roles.
-    const model = isAgyRoleInHybrid
-      ? pickHybridTurnModel(preset, "claude", "")
-      : preset?.models?.[role];
+    const model = claudeRoleModel(preset, role);
     result[role] = {
       description,
       prompt: body,
