@@ -1,5 +1,4 @@
 // @ts-check
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,6 +11,7 @@ import {
   readSkills,
   redactGhOutput,
 } from "./config.mjs";
+import { runProcess } from "./run-process.mjs";
 
 const PLUGIN_LINK_ITEMS = [
   "plugin.json",
@@ -54,87 +54,43 @@ export function createClients(ctx) {
   const loadGcpAuthMod = cachedImport("mcp/gcp/dist/src/auth.js");
   const loadGcpClientMod = cachedImport("mcp/gcp/dist/src/gcp.js");
 
-  // Track spawned CLI children so shutdown() can kill them.
-  const liveChildren = new Set();
-  function trackChild(child, timeoutMs, onTimeout) {
-    liveChildren.add(child);
-    const timer = setTimeout(() => {
-      onTimeout();
-      child.kill("SIGTERM");
-    }, timeoutMs);
-    timer.unref?.();
-    child.on("close", () => {
-      clearTimeout(timer);
-      liveChildren.delete(child);
-    });
-    child.on("error", () => {
-      clearTimeout(timer);
-      liveChildren.delete(child);
-    });
-  }
+  // Spawned CLI children, shared with the chat controller so shutdown() can kill them.
+  const liveChildren = ctx.liveChildren || new Set();
 
   /**
    * @param {string[]} args
    * @param {{ stdinText?: string, allowNonZero?: boolean, timeoutMs?: number }} [opts]
    * @returns {Promise<{ code: number, stdout: string, stderr: string }>}
    */
-  function execGh(args, { stdinText, allowNonZero = false, timeoutMs = 60000 } = {}) {
-    return new Promise((resolve, reject) => {
-      const child = spawn("gh", args, {
-        env,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      let timedOut = false;
-      trackChild(child, timeoutMs, () => {
-        timedOut = true;
-      });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (chunk) => {
-        stdout += chunk;
-      });
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk;
-      });
-      child.on("error", (/** @type {NodeJS.ErrnoException} */ err) => {
-        if (err && err.code === "ENOENT") {
-          const missingErr = Object.assign(
-            new Error("GitHub CLI (gh) not found in PATH. Install gh and run gh auth login."),
-            { code: "ENOENT" }
-          );
-          reject(missingErr);
-          return;
-        }
-        reject(err);
-      });
-      child.on("close", (code) => {
-        if (timedOut) {
-          reject(new Error(`gh ${args[0] || ""} timed out after ${timeoutMs / 1000}s.`));
-          return;
-        }
-        if (code === 0 || allowNonZero) {
-          resolve({ code, stdout, stderr });
-          return;
-        }
-        const detail = (stderr || stdout || `gh exited with code ${code}`).trim();
-        if (/not logged into|gh auth login|authentication|HTTP 401/i.test(detail)) {
-          reject(
-            new Error(
-              `GitHub CLI is not authenticated. Run gh auth login and retry. (${detail})`
-            )
-          );
-          return;
-        }
-        reject(new Error(detail));
-      });
-      child.stdin.on("error", () => {
-        // Handled via child error/close listeners; ignore EPIPE on early exit.
-      });
-      if (stdinText !== undefined) {
-        child.stdin.write(stdinText);
-      }
-      child.stdin.end();
+  async function execGh(args, { stdinText, allowNonZero = false, timeoutMs = 60000 } = {}) {
+    const { code, stdout, stderr, timedOut, error } = await runProcess("gh", args, {
+      env,
+      stdinText: stdinText ?? "",
+      timeoutMs,
+      children: liveChildren,
     });
+    if (error) {
+      if (error.code === "ENOENT") {
+        throw Object.assign(
+          new Error("GitHub CLI (gh) not found in PATH. Install gh and run gh auth login."),
+          { code: "ENOENT" }
+        );
+      }
+      throw error;
+    }
+    if (timedOut) {
+      throw new Error(`gh ${args[0] || ""} timed out after ${timeoutMs / 1000}s.`);
+    }
+    if (code === 0 || allowNonZero) {
+      return { code, stdout, stderr };
+    }
+    const detail = (stderr || stdout || `gh exited with code ${code}`).trim();
+    if (/not logged into|gh auth login|authentication|HTTP 401/i.test(detail)) {
+      throw new Error(
+        `GitHub CLI is not authenticated. Run gh auth login and retry. (${detail})`
+      );
+    }
+    throw new Error(detail);
   }
 
   async function runGh(args, stdinText) {
@@ -389,36 +345,22 @@ export function createClients(ctx) {
     if (skipBuild) {
       args.push("--skip-build");
     }
-    return new Promise((resolve, reject) => {
-      // Pass minimal env so ambient shell vars do not overwrite mcp_config.json values.
-      const childEnv = {
-        PATH: env.PATH || process.env.PATH || "",
-        HOME: env.HOME || homeDir,
-        XTACK_INSTALL_DIR: installDir,
-      };
-      const child = spawn("bash", args, {
-        cwd: repoDir,
-        env: childEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      let timedOut = false;
-      trackChild(child, 10 * 60 * 1000, () => {
-        timedOut = true;
-      });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.on("data", (chunk) => {
-        stdout += chunk;
-      });
-      child.stderr.on("data", (chunk) => {
-        stderr += chunk;
-      });
-      child.on("error", reject);
-      child.on("close", (code) => {
-        if (timedOut) stderr += "\nInstall script timed out after 10 minutes.";
-        const output = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
-        resolve({ ok: code === 0, code: code ?? 1, output });
-      });
+    // Pass minimal env so ambient shell vars do not overwrite mcp_config.json values.
+    const childEnv = {
+      PATH: env.PATH || process.env.PATH || "",
+      HOME: env.HOME || homeDir,
+      XTACK_INSTALL_DIR: installDir,
+    };
+    return runProcess("bash", args, {
+      cwd: repoDir,
+      env: childEnv,
+      timeoutMs: 10 * 60 * 1000,
+      children: liveChildren,
+    }).then(({ code, stdout, stderr, timedOut, error }) => {
+      if (error) throw error;
+      if (timedOut) stderr += "\nInstall script timed out after 10 minutes.";
+      const output = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+      return { ok: code === 0, code: code ?? 1, output };
     });
   }
 

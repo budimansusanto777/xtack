@@ -8,6 +8,7 @@ import { createChatController } from "./chat.mjs";
 import { createClients } from "./lib/clients.mjs";
 import { checkRequestOrigin, sendError, sendJson, sendText } from "./lib/http.mjs";
 import { createProjects } from "./lib/projects.mjs";
+import { terminateChild } from "./lib/run-process.mjs";
 import { createChatRoutes } from "./routes/chat.mjs";
 import { createConfigRoutes } from "./routes/config.mjs";
 import { createObservabilityRoutes } from "./routes/observability.mjs";
@@ -40,6 +41,8 @@ export function createAppHandler(options = {}) {
     options.defaultWorkspaceDir || repoDir
   );
 
+  // One-shot CLI children (gh, install script, agy/claude probes) that shutdown() terminates.
+  const liveChildren = new Set();
   const chat = createChatController({
     repoDir: defaultWorkspaceDir,
     pluginDir: repoDir,
@@ -51,6 +54,7 @@ export function createAppHandler(options = {}) {
     claudeBinary: options.claudeBinary,
     execRunner: options.chatExecRunner,
     spawnRunner: options.chatSpawnRunner,
+    liveChildren,
   });
 
   const ctx = {
@@ -64,6 +68,7 @@ export function createAppHandler(options = {}) {
     nowFn,
     defaultWorkspaceDir,
     chat,
+    liveChildren,
   };
   ctx.clients = createClients(ctx);
   ctx.projects = createProjects(ctx);
@@ -79,7 +84,7 @@ export function createAppHandler(options = {}) {
 
   handleRequest.shutdown = () => {
     chat.stopAll();
-    for (const child of ctx.clients.liveChildren) child.kill("SIGTERM");
+    for (const child of liveChildren) terminateChild(child);
   };
   return handleRequest;
 

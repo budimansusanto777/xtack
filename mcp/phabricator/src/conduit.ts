@@ -211,6 +211,8 @@ export function resolveConduitConfig(
   };
 }
 
+// Same logic as createMtlsAgentProvider in mcp/grafana/src/grafana.ts (only the error text differs).
+// Each MCP package builds and ships on its own (no shared package), so this is duplicated on purpose; apply fixes to both copies.
 export function createMtlsAgentProvider(
   certPath: string,
   keyPath: string,
@@ -270,6 +272,8 @@ export function createMtlsAgentProvider(
   return { getAgent, destroy };
 }
 
+// Same timeout/size-cap handling as defaultHttpsRequest in mcp/grafana/src/grafana.ts.
+// Each MCP package builds and ships on its own (no shared package), so this is duplicated on purpose; apply fixes to both copies.
 export function httpsPostForm(
   url: string,
   bodyString: string,

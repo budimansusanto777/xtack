@@ -39,6 +39,7 @@ import {
   isMemTrendBreached,
   normalizeScope,
 } from "../lib/observability.mjs";
+import { runProcess } from "../lib/run-process.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REAL_REPO_DIR = path.resolve(__dirname, "../..");
@@ -5059,4 +5060,38 @@ test("isMemTrendBreached needs >= 60% usage and a 24h projection reaching the li
   assert.equal(isMemTrendBreached({ ...base, memProjected24hPct: 95 }), false);
   assert.equal(isMemTrendBreached({ ...base, memHoursToLimit: null }), false);
   assert.equal(isMemTrendBreached(null), false);
+});
+
+test("runProcess captures output, reports spawn errors and timeouts, and escalates SIGTERM to SIGKILL", async () => {
+  const children = new Set();
+  const ok = await runProcess(
+    process.execPath,
+    ["-e", "process.stdin.pipe(process.stdout); process.stderr.write('e')"],
+    { stdinText: "hi", timeoutMs: 5000, children }
+  );
+  assert.deepEqual(
+    { code: ok.code, stdout: ok.stdout, stderr: ok.stderr, timedOut: ok.timedOut, error: ok.error },
+    { code: 0, stdout: "hi", stderr: "e", timedOut: false, error: null }
+  );
+  assert.equal(children.size, 0);
+
+  const missing = await runProcess("/nonexistent/xtack-missing-bin", [], { timeoutMs: 5000, children });
+  assert.equal(missing.error?.code, "ENOENT");
+  assert.equal(missing.timedOut, false);
+  assert.equal(children.size, 0);
+
+  // The child ignores SIGTERM, so only the SIGKILL escalation can end it.
+  const hung = await runProcess(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('ready'); setInterval(() => {}, 1000);"],
+    { timeoutMs: 1000, killGraceMs: 100, children }
+  );
+  assert.equal(hung.timedOut, true);
+  assert.equal(hung.code, null);
+  assert.equal(hung.stdout, "ready");
+  assert.equal(children.size, 1, "child stays tracked until it exits");
+  const [child] = children;
+  if (children.has(child)) await new Promise((r) => child.once("close", r));
+  assert.equal(child.signalCode, "SIGKILL");
+  assert.equal(children.size, 0);
 });

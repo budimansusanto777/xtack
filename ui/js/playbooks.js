@@ -1,6 +1,6 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, confirmDiscardChanges, escapeHtml, setResultBox } from "./util.js";
+import { $, confirmDiscardChanges, escapeHtml, renderSelectableList, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { createNewChatSession } from "./chat.js";
 
@@ -30,31 +30,26 @@ export function renderPlaybooksList() {
     list.innerHTML = `<p class="state-msg pad-msg">No playbooks found.</p>`;
     return;
   }
-  list.innerHTML = "";
-  for (const pb of state.playbooks) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "role-item";
-    btn.setAttribute("role", "option");
-    const isSelected = state.selectedPlaybook === pb.name;
-    btn.setAttribute("aria-selected", String(isSelected));
-    const badgeCls = pb.isCustom
-      ? "badge-ok"
-      : pb.hasOverride
-      ? "badge-warn"
-      : "badge-neutral";
-    const badgeLabel = pb.isCustom
-      ? "Custom"
-      : pb.hasOverride
-      ? "Override"
-      : "Default";
-    btn.innerHTML = `<span>${escapeHtml(pb.name)}</span><span class="badge ${badgeCls}">${badgeLabel}</span>`;
-    btn.addEventListener("click", () => {
+  renderSelectableList(list, state.playbooks, {
+    isSelected: (pb) => state.selectedPlaybook === pb.name,
+    html: (pb) => {
+      const badgeCls = pb.isCustom
+        ? "badge-ok"
+        : pb.hasOverride
+        ? "badge-warn"
+        : "badge-neutral";
+      const badgeLabel = pb.isCustom
+        ? "Custom"
+        : pb.hasOverride
+        ? "Override"
+        : "Default";
+      return `<span>${escapeHtml(pb.name)}</span><span class="badge ${badgeCls}">${badgeLabel}</span>`;
+    },
+    onSelect: (pb) => {
       if (!confirmDiscardChanges(state.dirtyPlaybook, "playbook edits")) return;
       selectPlaybook(pb.name);
-    });
-    list.appendChild(btn);
-  }
+    },
+  });
 }
 
 export function selectPlaybook(name) {

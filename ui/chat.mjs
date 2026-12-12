@@ -8,13 +8,10 @@ import { pipeline } from "node:stream/promises";
 import { createMemoryStore } from "./memory.mjs";
 import {
   AGY_MODES,
-  AGY_READ_ONLY_COMMAND_ALLOW_RULES,
   CHAT_ROLES,
   CLAUDE_MODEL_ALIASES,
   MAX_ATTACHMENT_BYTES,
   SAFE_ID_RE,
-  buildAgyConfirmedShipAllowRules,
-  buildClaudeAgentsJson,
   buildDefaultPresets,
   buildExecEnv,
   buildHybridHandoff,
@@ -32,6 +29,7 @@ import {
   stripAnsi,
   validateSafeId,
 } from "./lib/chat-cli.mjs";
+import { buildAgyTurnArgs, buildClaudeTurnArgs } from "./lib/chat-turn-args.mjs";
 
 // Re-exported for tests and callers that import from chat.mjs.
 export {
@@ -62,6 +60,7 @@ export function createChatController(options) {
     nowFn = Date.now,
     execRunner,
     spawnRunner,
+    liveChildren,
   } = options;
 
   const presetsPath = path.join(installDir, "presets.local.json");
@@ -216,7 +215,7 @@ export function createChatController(options) {
 
   const runExec =
     execRunner ||
-    ((binary, args, opts) => execText(binary, args, { env, ...opts }));
+    ((binary, args, opts) => execText(binary, args, { env, children: liveChildren, ...opts }));
 
   async function cleanAgyConversations(convIds) {
     const cleanIds = Array.from(
@@ -889,178 +888,31 @@ export function createChatController(options) {
       contextBlock = parts.join("\n\n");
     }
 
-    const args = [];
-    const agyReadOnlyMcpAllowRules = [
-      "mcp(xtack_xtack-grafana/*)",
-      "mcp(xtack_xtack-gcp/*)",
-      "mcp(xtack_xtack-phabricator/phab_get_task)",
-      "mcp(xtack_xtack-phabricator/phab_search_tasks)",
-      "mcp(xtack_xtack-phabricator/phab_get_diff)",
-    ];
-    const agyPluginReadDirs = new Set();
-    for (const dir of [installDir, pluginDir]) {
-      if (dir && fs.existsSync(dir)) {
-        agyPluginReadDirs.add(fs.realpathSync(dir));
-      }
-    }
-    const agyPluginReadRules = Array.from(agyPluginReadDirs).map(
-      (dir) => `read_file(${dir})`
-    );
-    // AGY CLI 1.2.2+ rejects `unsandboxed(...)` allow rules; use `command(...)` rules only.
-    const agyReadOnlyCommandAllowRules = [
-      ...AGY_READ_ONLY_COMMAND_ALLOW_RULES,
-      "command(ls)",
-      "command(find)",
-      "command(rg)",
-      "command(grep)",
-      "command(cat)",
-      "command(head)",
-      "command(tail)",
-      "command(wc)",
-    ];
-    const agyPhabAllowRule = "mcp(xtack_xtack-phabricator/phab_create_task)";
     const interactiveClaude = effectiveEngine === "claude" && mode !== "auto";
-    if (effectiveEngine === "agy") {
-      const effectivePrompt = contextBlock
-        ? `${commandPrompt}\n\n${contextBlock}`
-        : commandPrompt;
-      const realReviewsDir = fs.realpathSync(reviewsWriteDir);
-      const agyBrainDir = homeDir
-        ? path.join(homeDir, ".gemini/antigravity-cli/brain")
-        : "";
-      const agyBrainReadDir = agyBrainDir
-        ? fs.existsSync(agyBrainDir)
-          ? fs.realpathSync(agyBrainDir)
-          : path.resolve(agyBrainDir)
-        : "";
-      const agyAllowRules = [
-        ...agyReadOnlyMcpAllowRules,
-        ...agyPluginReadRules,
-        ...(agyBrainReadDir ? [`read_file(${agyBrainReadDir})`] : []),
-        ...agyReadOnlyCommandAllowRules,
-        ...buildAgyConfirmedShipAllowRules(prompt, priorTurns, mode),
-        `write_file(${realReviewsDir})`,
-      ];
-      if (mode !== "plan") {
-        agyAllowRules.push(agyPhabAllowRule);
-        for (const dir of targetDirs) {
-          const realWorkspaceDir = fs.realpathSync(dir);
-          agyAllowRules.push(`write_file(${realWorkspaceDir})`);
-        }
-      }
-      const agySettingsPayload = {
-        ...(mode !== "manual"
-          ? { toolPermission: "proceed-in-sandbox", enableTerminalSandbox: true }
-          : {}),
-        permissions: { allow: agyAllowRules },
-      };
-      // Omit `--agent chief` on agy CLI because custom agent mode strips search/shell/subagent tools;
-      // `/xtack-god-mode` already activates chief orchestration with full workspace tools.
-      // Pass `--sandbox`, `proceed-in-sandbox`, and scoped `--settings` permissions.allow so
-      // headless `agy -p` can run workspace/temp inspection commands and save review JSON/edits
-      // even when `--mode auto` falls back to default mode.
-      args.push("-p", effectivePrompt);
-      for (const dir of targetDirs.length > 0 ? targetDirs : [session.workspaceDir]) {
-        args.push("--add-dir", dir);
-      }
-      args.push(
-        "--add-dir",
-        reviewsWriteDir,
-        "--model",
-        targetModel,
-        "--mode",
-        mode,
-        "--sandbox",
-        "--settings",
-        JSON.stringify(agySettingsPayload),
-        "--output-format",
-        "stream-json",
-        "--print-timeout",
-        "0s"
-      );
-      if (attachDirForCli) {
-        args.push("--add-dir", attachDirForCli);
-      }
-      if (resumeConvId) {
-        args.push("--resume", resumeConvId);
-      }
-    } else {
-      const claudePermMode =
-        mode === "plan"
-          ? "plan"
-          : mode === "accept-edits"
-          ? "acceptEdits"
-          : mode === "manual"
-          ? "manual"
-          : "auto";
-      args.push(
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--agent",
-        "chief",
-        "--model",
-        targetModel,
-        "--permission-mode",
-        claudePermMode
-      );
-      if (interactiveClaude) {
-        args.push("--input-format", "stream-json", "--permission-prompt-tool", "stdio");
-      }
-      if (pluginDir && fs.existsSync(pluginDir)) {
-        args.push("--add-dir", pluginDir);
-      }
-      for (const dir of targetDirs.slice(1)) {
-        args.push("--add-dir", dir);
-      }
-      args.push("--add-dir", reviewsWriteDir);
-      if (attachDirForCli) {
-        args.push("--add-dir", attachDirForCli);
-      }
-      if (pluginDir && fs.existsSync(path.join(pluginDir, ".claude-plugin", "plugin.json"))) {
-        args.push("--plugin-dir", pluginDir);
-      }
-      const claudeAgents = pluginDir ? buildClaudeAgentsJson(pluginDir, preset) : null;
-      if (claudeAgents) {
-        fs.mkdirSync(installDir, { recursive: true });
-        const agentsFile = path.join(installDir, `claude-agents.${session.id}.json`);
-        fs.writeFileSync(agentsFile, JSON.stringify(claudeAgents, null, 2) + "\n", "utf8");
-        args.push("--agents", agentsFile);
-      }
-      const claudeSystemParts = [
-        "Respond in the same language as the user's chat message; keep code, comments, ticket-*.md, and PR/Diff descriptions in English.",
-        "When delegating with the Agent tool, use bare role names (explorer, investigator, architect, challenger, developer, verifier, reviewer) so each role uses its preset model.",
-      ];
-      if (agyBridgeBinary) {
-        const agyRoleMap = CHAT_ROLES.filter(
-          (r) => preset.roleEngines?.[r] === "agy"
-        )
-          .map((r) => `${r}=${preset.models[r]}`)
-          .join(", ");
-        const agyModel = pickHybridTurnModel(preset, "agy", prompt);
-        const bridgeAllowRules = [
-          ...agyReadOnlyMcpAllowRules,
-          ...agyPluginReadRules,
-          ...(mode !== "plan" ? [agyPhabAllowRule] : []),
-        ];
-        const bridgeSettings = JSON.stringify({ permissions: { allow: bridgeAllowRules } });
-        const bridgeAddDirs = (targetDirs.length > 0 ? targetDirs : [session.workspaceDir])
-          .map((d) => `--add-dir "${d}"`)
-          .join(" ");
-        claudeSystemParts.push(
-          `Hybrid MCP bridge (${agyRoleMap || `default=${agyModel}`}): if you need live Phabricator (Txxxx/Dxxxx), Grafana (Prometheus/Loki/alerts/dashboards), or GCP/BigQuery data and MCP tools are unavailable in Claude, call "${agyBridgeBinary}" -p "<focused query>" ${bridgeAddDirs} --model "${agyModel}" --mode auto --settings '${bridgeSettings}' --output-format text via Bash, then continue your analysis or implementation in Claude.`
-        );
-      }
-      if (contextBlock) claudeSystemParts.push(contextBlock);
-      args.push("--append-system-prompt", claudeSystemParts.join("\n\n"));
-      if (resumeConvId) {
-        args.push("--resume", resumeConvId);
-      }
-      if (!interactiveClaude) {
-        args.push("--", commandPrompt);
-      }
-    }
+    const turnArgsInput = {
+      commandPrompt,
+      contextBlock,
+      prompt,
+      mode,
+      targetModel,
+      targetDirs,
+      workspaceDir: session.workspaceDir,
+      reviewsWriteDir,
+      attachDirForCli,
+      resumeConvId,
+      installDir,
+      pluginDir,
+    };
+    const args =
+      effectiveEngine === "agy"
+        ? buildAgyTurnArgs({ ...turnArgsInput, priorTurns, homeDir })
+        : buildClaudeTurnArgs({
+            ...turnArgsInput,
+            preset,
+            interactive: interactiveClaude,
+            agyBridgeBinary,
+            sessionId: session.id,
+          });
 
     const turnUser = {
       id: `t_${nowFn().toString(36)}_u`,

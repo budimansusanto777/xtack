@@ -1,6 +1,6 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, confirmDiscardChanges, escapeHtml } from "./util.js";
+import { $, confirmDiscardChanges, escapeHtml, renderSelectableList } from "./util.js";
 import { apiJson } from "./api.js";
 
 export function renderRolesList() {
@@ -10,23 +10,17 @@ export function renderRolesList() {
     list.innerHTML = `<p class="state-msg">No roles found in agents/.</p>`;
     return;
   }
-  list.innerHTML = "";
-  for (const role of state.roles) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "role-item";
-    btn.setAttribute("role", "option");
-    const isSelected = state.selectedRole === role.name;
-    btn.setAttribute("aria-selected", String(isSelected));
-    btn.innerHTML = `<span>${escapeHtml(role.name)}</span><span class="badge ${
-      role.hasOverride ? "badge-warn" : "badge-neutral"
-    }">${role.hasOverride ? "Override" : "Default"}</span>`;
-    btn.addEventListener("click", () => {
+  renderSelectableList(list, state.roles, {
+    isSelected: (role) => state.selectedRole === role.name,
+    html: (role) =>
+      `<span>${escapeHtml(role.name)}</span><span class="badge ${
+        role.hasOverride ? "badge-warn" : "badge-neutral"
+      }">${role.hasOverride ? "Override" : "Default"}</span>`,
+    onSelect: (role) => {
       if (!confirmDiscardChanges(state.dirtyPersona, "persona edits")) return;
       selectRole(role.name);
-    });
-    list.appendChild(btn);
-  }
+    },
+  });
 }
 
 export function selectRole(roleName) {

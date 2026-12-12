@@ -1,6 +1,6 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, escapeHtml, setResultBox } from "./util.js";
+import { $, escapeHtml, presetOptionsHtml, setResultBox } from "./util.js";
 import { CSRF_HEADER, apiJson } from "./api.js";
 import { getPrimaryProjectDir } from "./projects.js";
 import {
@@ -92,14 +92,7 @@ export function syncPostDeployPresetOptions() {
   if (!sel) return;
   const fallbackId = pickPostDeployPreset(state.presets)?.id || "";
   const prev = sel.value || fallbackId;
-  sel.innerHTML = state.presets
-    .map(
-      (p) =>
-        `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(
-          p.engine === "claude" ? "claude" : p.engine === "hybrid" ? "hybrid" : "agy"
-        )})</option>`
-    )
-    .join("");
+  sel.innerHTML = presetOptionsHtml(state.presets);
   if (prev && state.presets.some((p) => p.id === prev)) {
     sel.value = prev;
   } else if (fallbackId && state.presets.some((p) => p.id === fallbackId)) {

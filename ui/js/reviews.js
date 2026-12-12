@@ -1,6 +1,6 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, confirmDiscardChanges, escapeHtml, setResultBox } from "./util.js";
+import { $, confirmDiscardChanges, escapeHtml, renderSelectableList, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { createNewChatSession } from "./chat.js";
 
@@ -23,33 +23,26 @@ export function renderReviewsList() {
     list.innerHTML = `<p class="state-msg">No saved reviews yet.</p>`;
     return;
   }
-  list.innerHTML = "";
-  for (const item of state.reviews) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "role-item";
-    btn.setAttribute("role", "option");
-    btn.setAttribute(
-      "aria-selected",
-      String(state.currentReview?.revisionId === item.revisionId)
-    );
-    const counts = item.counts || { high: 0, medium: 0, low: 0 };
-    const sourceTag = item.provider === "github" ? "GH" : "PHAB";
-    const subLabel =
-      item.provider === "github" && item.repo && item.prNumber
-        ? `${item.repo} #${item.prNumber}${item.title ? `: ${item.title}` : ""}`
-        : item.title || "Untitled revision";
-    btn.innerHTML = `<div class="list-row-main"><div class="list-row-title mono">${escapeHtml(
-      `[${sourceTag}] ${item.revisionId}`
-    )}</div><div class="list-row-sub">${escapeHtml(
-      subLabel
-    )}</div></div><span class="badge badge-neutral mono">H:${counts.high} M:${counts.medium} L:${counts.low}</span>`;
-    btn.addEventListener("click", () => {
+  renderSelectableList(list, state.reviews, {
+    isSelected: (item) => state.currentReview?.revisionId === item.revisionId,
+    html: (item) => {
+      const counts = item.counts || { high: 0, medium: 0, low: 0 };
+      const sourceTag = item.provider === "github" ? "GH" : "PHAB";
+      const subLabel =
+        item.provider === "github" && item.repo && item.prNumber
+          ? `${item.repo} #${item.prNumber}${item.title ? `: ${item.title}` : ""}`
+          : item.title || "Untitled revision";
+      return `<div class="list-row-main"><div class="list-row-title mono">${escapeHtml(
+        `[${sourceTag}] ${item.revisionId}`
+      )}</div><div class="list-row-sub">${escapeHtml(
+        subLabel
+      )}</div></div><span class="badge badge-neutral mono">H:${counts.high} M:${counts.medium} L:${counts.low}</span>`;
+    },
+    onSelect: (item) => {
       if (!confirmDiscardChanges(state.dirtyReview, "review edits")) return;
       selectReview(item.revisionId);
-    });
-    list.appendChild(btn);
-  }
+    },
+  });
 }
 
 export function rereviewBadgeClass(status) {

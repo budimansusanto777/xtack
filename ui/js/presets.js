@@ -1,6 +1,6 @@
 // @ts-check
 import { CHAT_ROLES, state } from "./state.js";
-import { $, confirmDiscardChanges, escapeHtml, setResultBox } from "./util.js";
+import { $, confirmDiscardChanges, escapeHtml, renderSelectableList, setResultBox } from "./util.js";
 import { apiJson } from "./api.js";
 import { syncChatPresetOptions } from "./chat.js";
 import { syncPostDeployPresetOptions } from "./post-deploy.js";
@@ -86,33 +86,29 @@ export function renderPresetsList() {
     list.innerHTML = `<p class="state-msg pad-msg">No presets saved.</p>`;
     return;
   }
-  list.innerHTML = "";
-  for (const p of state.presets) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "role-item";
-    btn.setAttribute("role", "option");
-    btn.setAttribute("aria-selected", String(p.id === state.selectedPresetId));
-    const agyCount =
-      p.engine === "hybrid"
-        ? CHAT_ROLES.filter((r) => p.roleEngines?.[r] === "agy").length
-        : 0;
-    const claudeCount = p.engine === "hybrid" ? CHAT_ROLES.length - agyCount : 0;
-    btn.innerHTML = `<div class="list-row-main"><div class="list-row-title">${escapeHtml(
-      p.name
-    )}</div><div class="list-row-sub mono">${escapeHtml(
-      p.engine === "hybrid"
-        ? `claude:${claudeCount} · agy:${agyCount}`
-        : p.models?.chief || "-"
-    )}</div></div><span class="badge badge-neutral">${escapeHtml(
-      p.engine === "claude" ? "CLAUDE" : p.engine === "hybrid" ? "HYBRID" : "AGY"
-    )}</span>`;
-    btn.addEventListener("click", () => {
+  renderSelectableList(list, state.presets, {
+    isSelected: (p) => p.id === state.selectedPresetId,
+    html: (p) => {
+      const agyCount =
+        p.engine === "hybrid"
+          ? CHAT_ROLES.filter((r) => p.roleEngines?.[r] === "agy").length
+          : 0;
+      const claudeCount = p.engine === "hybrid" ? CHAT_ROLES.length - agyCount : 0;
+      return `<div class="list-row-main"><div class="list-row-title">${escapeHtml(
+        p.name
+      )}</div><div class="list-row-sub mono">${escapeHtml(
+        p.engine === "hybrid"
+          ? `claude:${claudeCount} · agy:${agyCount}`
+          : p.models?.chief || "-"
+      )}</div></div><span class="badge badge-neutral">${escapeHtml(
+        p.engine === "claude" ? "CLAUDE" : p.engine === "hybrid" ? "HYBRID" : "AGY"
+      )}</span>`;
+    },
+    onSelect: (p) => {
       if (!confirmDiscardChanges(state.dirtyPreset, "preset edits")) return;
       selectPreset(p.id);
-    });
-    list.appendChild(btn);
-  }
+    },
+  });
 }
 
 const HYBRID_DEFAULT_ROLE_ENGINES = {

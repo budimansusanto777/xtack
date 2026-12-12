@@ -264,6 +264,8 @@ export function resolveGrafanaConfig(
   return { baseUrl, certPath, keyPath, caPath, token, defaultOrg };
 }
 
+// Same logic as createMtlsAgentProvider in mcp/phabricator/src/conduit.ts (only the error text differs).
+// Each MCP package builds and ships on its own (no shared package), so this is duplicated on purpose; apply fixes to both copies.
 export function createMtlsAgentProvider(
   certPath: string,
   keyPath: string,
@@ -333,6 +335,8 @@ export function createMtlsAgentProvider(
 const REQUEST_TIMEOUT_MS = 30_000;
 export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 
+// Same timeout/size-cap handling as httpsPostForm in mcp/phabricator/src/conduit.ts.
+// Each MCP package builds and ships on its own (no shared package), so this is duplicated on purpose; apply fixes to both copies.
 export function defaultHttpsRequest(
   url: string,
   options: {

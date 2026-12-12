@@ -182,3 +182,48 @@ export function renderKvRows(el, rows) {
     })
     .join("");
 }
+
+/**
+ * Replace the children of `list` with one clickable button per item (the master list in
+ * the Chat, Reviews, Roles, Playbooks, Presets, and Tickets tabs). Callers render their own
+ * empty state. With the default `selectedAttr` each button is a listbox `role="option"`.
+ * @template T
+ * @param {HTMLElement} list
+ * @param {T[]} items
+ * @param {{
+ *   className?: string,
+ *   selectedAttr?: "aria-selected" | "aria-current",
+ *   isSelected: (item: T) => boolean,
+ *   html: (item: T) => string,
+ *   onSelect: (item: T) => void,
+ * }} opts
+ */
+export function renderSelectableList(
+  list,
+  items,
+  { className = "role-item", selectedAttr = "aria-selected", isSelected, html, onSelect }
+) {
+  list.innerHTML = "";
+  for (const item of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = className;
+    if (selectedAttr === "aria-selected") btn.setAttribute("role", "option");
+    btn.setAttribute(selectedAttr, String(isSelected(item)));
+    btn.innerHTML = html(item);
+    btn.addEventListener("click", () => onSelect(item));
+    list.appendChild(btn);
+  }
+}
+
+/** `<option>` markup for a preset `<select>`: "Name (engine)". */
+export function presetOptionsHtml(presets) {
+  return presets
+    .map(
+      (p) =>
+        `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(
+          p.engine === "claude" ? "claude" : p.engine === "hybrid" ? "hybrid" : "agy"
+        )})</option>`
+    )
+    .join("");
+}

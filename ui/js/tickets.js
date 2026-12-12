@@ -1,6 +1,6 @@
 // @ts-check
 import { state } from "./state.js";
-import { $, escapeHtml, renderSafeMarkdown } from "./util.js";
+import { $, escapeHtml, renderSafeMarkdown, renderSelectableList } from "./util.js";
 import { apiJson } from "./api.js";
 import { loadWorkspaceMemory } from "./memory.js";
 import { createNewChatSession } from "./chat.js";
@@ -25,38 +25,35 @@ export async function loadTickets() {
       if ($("ticket-empty-panel")) $("ticket-empty-panel").hidden = false;
       return;
     }
-    list.innerHTML = "";
-    for (const item of state.tickets) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "ticket-card";
-      const itemDir = item.dir || data.dir;
-      btn.setAttribute(
-        "aria-current",
-        String(state.selectedTicket === item.name && state.selectedTicketDir === itemDir)
-      );
-      const stateLabel = item.state || "unknown";
-      const stateColor = item.stateColor || "gray";
-      const title = item.title || item.name;
-      const projHtml = item.project
-        ? `<span class="badge badge-neutral mono">${escapeHtml(item.project)}</span>`
-        : "";
-      const nextStepHtml = item.nextStep
-        ? `<div class="ticket-card-next">${escapeHtml(item.nextStep)}</div>`
-        : "";
-      const externalOpsHtml = item.externalOps
-        ? `<span class="badge badge-err ticket-card-ext">External Ops: ${escapeHtml(
-            item.externalOps
-          )}</span>`
-        : "";
-      btn.innerHTML = `<div class="ticket-card-head"><span class="ticket-card-title">${escapeHtml(
-        title
-      )}</span><span class="badge-group">${projHtml}<span class="badge ticket-state ticket-state-${stateColor}">${escapeHtml(
-        stateLabel
-      )}</span></span></div>${nextStepHtml}${externalOpsHtml}`;
-      btn.addEventListener("click", () => loadTicketFile(itemDir, item.name));
-      list.appendChild(btn);
-    }
+    const itemDirOf = (item) => item.dir || data.dir;
+    renderSelectableList(list, state.tickets, {
+      className: "ticket-card",
+      selectedAttr: "aria-current",
+      isSelected: (item) =>
+        state.selectedTicket === item.name && state.selectedTicketDir === itemDirOf(item),
+      html: (item) => {
+        const stateLabel = item.state || "unknown";
+        const stateColor = item.stateColor || "gray";
+        const title = item.title || item.name;
+        const projHtml = item.project
+          ? `<span class="badge badge-neutral mono">${escapeHtml(item.project)}</span>`
+          : "";
+        const nextStepHtml = item.nextStep
+          ? `<div class="ticket-card-next">${escapeHtml(item.nextStep)}</div>`
+          : "";
+        const externalOpsHtml = item.externalOps
+          ? `<span class="badge badge-err ticket-card-ext">External Ops: ${escapeHtml(
+              item.externalOps
+            )}</span>`
+          : "";
+        return `<div class="ticket-card-head"><span class="ticket-card-title">${escapeHtml(
+          title
+        )}</span><span class="badge-group">${projHtml}<span class="badge ticket-state ticket-state-${stateColor}">${escapeHtml(
+          stateLabel
+        )}</span></span></div>${nextStepHtml}${externalOpsHtml}`;
+      },
+      onSelect: (item) => loadTicketFile(itemDirOf(item), item.name),
+    });
   } catch (err) {
     list.innerHTML = `<p class="state-msg">${escapeHtml(err.message)}</p>`;
   }
