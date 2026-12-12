@@ -8,7 +8,7 @@
 export const OTHER_ENVIRONMENT = "other";
 export const MAX_ENVIRONMENT_RULES = 12;
 const MAX_PATTERN_CHARS = 200;
-// Names double as the value of the Envoy `environment` label in Service Health queries,
+// Names double as the value of the HTTP environment label in Service Health queries,
 // so they stay label-value safe.
 const ENV_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
 

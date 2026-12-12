@@ -1903,7 +1903,7 @@
               <div class="panel-head">
                 <div>
                   <h3>Service Golden Signals</h3>
-                  <p class="helper-text">Source: Grafana Thanos Envoy &amp; cAdvisor PromQL (on-demand by default, max 3 concurrent queries)</p>
+                  <p class="helper-text">Source: Grafana Thanos HTTP metrics (set in Edit Scope) &amp; cAdvisor PromQL (on-demand by default, max 3 concurrent queries)</p>
                 </div>
                 <div class="obs-filter-bar">
                   <button type="button" class="btn btn-primary btn-sm" id="btn-obs-pick-services">Pick Services (<span id="obs-svc-picked-count">0</span>)</button>
@@ -1950,7 +1950,7 @@
                 <div class="obs-head-top">
                   <div>
                     <h4 id="obs-svc-inspector-title">PromQL &amp; Rule Thresholds</h4>
-                    <p class="helper-text">Envoy metrics filter by service + environment; container metrics filter by container + namespace.</p>
+                    <p class="helper-text">HTTP metrics use the mapping from Edit Scope; container metrics filter by container + namespace.</p>
                   </div>
                   <span id="obs-svc-inspector-badge" class="badge badge-neutral"></span>
                 </div>
@@ -2296,17 +2296,70 @@
             <p class="helper-text">
               One per line as <span class="mono">name: namespace regex</span>. A namespace belongs to the first
               environment whose regex matches it (case-insensitive); namespaces that match none are "other". Service
-              Health also matches these names against the Envoy <span class="mono">environment</span> label. Leave
-              empty for no environments.
+              Health also matches these names against the HTTP environment label when HTTP metrics join by environment.
+              Leave empty for no environments.
             </p>
-            <textarea id="obs-scope-envs" rows="5" spellcheck="false" placeholder="prod: -(prod|prd)            <input id="obs-scope-proj-manual" type="text" placeholder="Add comma-separated GCP project IDs manually..." />
-          </div>
-#10;staging: ^stg-"></textarea>
+            <textarea id="obs-scope-envs" rows="5" spellcheck="false" placeholder="prod: -(prod|prd)$&#10;staging: ^stg-"></textarea>
             <div class="obs-env-tools">
               <button type="button" class="btn btn-secondary btn-sm" id="btn-obs-env-defaults">Fill common suffixes</button>
               <span id="obs-scope-envs-status" class="helper-text" aria-live="polite"></span>
             </div>
           </div>
+
+          <fieldset class="field obs-http-fields">
+            <legend>HTTP metrics (Service Health)</legend>
+            <p class="helper-text">
+              Which Prometheus series hold request counts and latency, and which labels name the service and tie its
+              traffic to a Kubernetes row. Leave a metric empty to skip that signal.
+            </p>
+            <div class="obs-env-tools">
+              <select id="obs-http-preset" aria-label="HTTP metric preset">
+                <option value="">Fill from a preset...</option>
+              </select>
+              <span id="obs-http-status" class="helper-text" aria-live="polite"></span>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="obs-http-requestsMetric">Requests counter</label>
+                <input id="obs-http-requestsMetric" class="mono" type="text" spellcheck="false" placeholder="e.g. istio_requests_total" />
+              </div>
+              <div class="field">
+                <label for="obs-http-statusLabel">Status label (code or class)</label>
+                <input id="obs-http-statusLabel" class="mono" type="text" spellcheck="false" placeholder="e.g. response_code" />
+              </div>
+              <div class="field">
+                <label for="obs-http-latencyBucketMetric">Latency histogram (_bucket)</label>
+                <input id="obs-http-latencyBucketMetric" class="mono" type="text" spellcheck="false" placeholder="e.g. istio_request_duration_milliseconds_bucket" />
+              </div>
+              <div class="field">
+                <label for="obs-http-latencyUnit">Latency unit</label>
+                <select id="obs-http-latencyUnit">
+                  <option value="ms">Milliseconds</option>
+                  <option value="s">Seconds</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="obs-http-serviceLabel">Service label (matches container names)</label>
+                <input id="obs-http-serviceLabel" class="mono" type="text" spellcheck="false" placeholder="e.g. destination_workload" />
+              </div>
+              <div class="field">
+                <label for="obs-http-joinBy">Tie traffic to rows by</label>
+                <select id="obs-http-joinBy">
+                  <option value="environment">Environment label (names from Environments)</option>
+                  <option value="namespace">Namespace label</option>
+                  <option value="none">Nothing (service name only)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="obs-http-joinLabel">Environment or namespace label</label>
+                <input id="obs-http-joinLabel" class="mono" type="text" spellcheck="false" placeholder="e.g. destination_workload_namespace" />
+              </div>
+              <div class="field">
+                <label for="obs-http-extraMatchers">Extra matchers</label>
+                <input id="obs-http-extraMatchers" class="mono" type="text" spellcheck="false" placeholder='e.g. reporter="destination"' />
+              </div>
+            </div>
+          </fieldset>
 
           <div class="card-actions">
             <button type="button" class="btn btn-primary" id="btn-obs-save-scope">Save Scope &amp; Sweep Now</button>

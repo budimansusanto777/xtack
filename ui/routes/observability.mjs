@@ -303,6 +303,7 @@ export function createObservabilityRoutes(ctx) {
                 namespaces: effectiveScope.namespaces,
                 window: effectiveScope.serviceHealthWindow,
                 environments: effectiveScope.environments,
+                httpMetrics: effectiveScope.httpMetrics,
               });
               errors.push(...svcHealthResult.errors);
             }

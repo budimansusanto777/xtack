@@ -2752,6 +2752,19 @@ details.drawer[open] > summary {
   margin-top: 0.35rem;
 }
 
+.obs-http-fields {
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+  border-radius: 8px;
+  padding: 0.75rem;
+  margin: 0;
+  min-width: 0;
+}
+
+.obs-http-fields legend {
+  padding: 0 0.35rem;
+  font-weight: 600;
+}
+
 /* Kube Event Timeline */
 .kt-head-actions {
   display: flex;

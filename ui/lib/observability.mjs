@@ -1,5 +1,11 @@
 // @ts-check
 import { createEnvironmentClassifier, normalizeEnvironmentRules } from "./environments.mjs";
+import {
+  buildHttpQueries,
+  httpJoinMatcher,
+  normalizeHttpMetrics,
+  statusClass,
+} from "../js/http-metrics.js";
 
 export const VALID_WATCH_KINDS = new Set(["k8s", "pubsub", "sql", "redis"]);
 export const VALID_IDENTIFIER_RE = /^[a-zA-Z0-9._-]+$/;
@@ -142,6 +148,7 @@ export function normalizeScope(raw, fallbackOrg = "") {
     adaptiveOnFiring: src.adaptiveOnFiring === true,
     autoTriggerAi: src.autoTriggerAi === true,
     environments: normalizeEnvironmentRules(src.environments),
+    httpMetrics: normalizeHttpMetrics(src.httpMetrics),
   };
 }
 
@@ -579,9 +586,10 @@ export async function runWithConcurrency(tasks, limit = 3) {
  * Fetch per-service Golden Signals (Restarts, RPS, 5xx, 4xx, CPU %, Memory %, Throttle %,
  * p95/p99 latency) strictly for explicitly selected services (never scanning whole clusters).
  * @param {any} grafanaClient
- * Envoy series are joined to namespace rows by environment: the configured environment rules
- * name each namespace, and those names must match the Envoy `environment` label values.
- * @param {{ org?: string, services?: string[], namespaces?: string[], window?: string, concurrency?: number, batchSize?: number, environments?: unknown }} opts
+ * HTTP signals come from the scope's HTTP metric mapping (ui/js/http-metrics.js). Its series are
+ * tied to namespace rows by an environment label (matched against the environment rules), by a
+ * namespace label, or, with no join label, to the service's only namespace row.
+ * @param {{ org?: string, services?: string[], namespaces?: string[], window?: string, concurrency?: number, batchSize?: number, environments?: unknown, httpMetrics?: unknown }} opts
  */
 export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
   const org = opts.org ? String(opts.org).trim() : undefined;
@@ -611,16 +619,14 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
 
   const nsRe = escapePromRegex(namespaces);
   const nsClause = nsRe ? `, namespace=~"${nsRe}"` : "";
-  // Narrow the Envoy queries to the scoped namespaces' environments, unless one of them
-  // matches no rule (its traffic would otherwise be filtered out).
+  const http = normalizeHttpMetrics(opts.httpMetrics);
+  // Narrow the HTTP queries to the scoped namespaces (or their environments), unless a scoped
+  // namespace matches no environment rule (its traffic would otherwise be filtered out).
   const scopedEnvs = namespaces.map((ns) => classifyEnv(ns));
-  const envList = scopedEnvs.includes("") ? [] : Array.from(new Set(scopedEnvs));
-  const envClause =
-    envList.length === 1
-      ? `, environment="${envList[0]}"`
-      : envList.length > 1
-      ? `, environment=~"${escapePromRegex(envList)}"`
-      : "";
+  const joinMatcher = httpJoinMatcher(http, {
+    environments: scopedEnvs.includes("") ? [] : Array.from(new Set(scopedEnvs)),
+    namespaces,
+  });
   const wantedSet = new Set(services);
 
   /** @type {Array<{ key: string, query: string }>} */
@@ -629,18 +635,7 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
     const chunk = services.slice(i, i + batchSize);
     const svcRe = escapePromRegex(chunk);
     jobs.push(
-      {
-        key: "envoyRq",
-        query: `sum by (service, environment, envoy_response_code_class) (rate(envoy_cluster_upstream_rq_xx{service=~"${svcRe}"${envClause}}[${win}]))`,
-      },
-      {
-        key: "envoyP95",
-        query: `histogram_quantile(0.95, sum by (service, environment, le) (rate(envoy_cluster_upstream_rq_time_bucket{service=~"${svcRe}"${envClause}}[${win}])))`,
-      },
-      {
-        key: "envoyP99",
-        query: `histogram_quantile(0.99, sum by (service, environment, le) (rate(envoy_cluster_upstream_rq_time_bucket{service=~"${svcRe}"${envClause}}[${win}])))`,
-      },
+      ...buildHttpQueries(http, { serviceMatcher: `=~"${svcRe}"`, joinMatcher, window: win }),
       {
         key: "restarts6h",
         query: `sum by (namespace, container) (increase(kube_pod_container_status_restarts_total{container=~"${svcRe}"${nsClause}}[6h]))`,
@@ -767,47 +762,59 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
       Math.round(Math.min(100, Math.max(0, value)) * 10) / 10;
   }
 
-  // Group Envoy metrics by (service, environment) to correlate with matching namespace rows.
+  // Group HTTP series by (service, join value) and attach them to the matching namespace rows.
   /** @type {Map<string, any>} */
-  const envoyMap = new Map();
-  const getEnvoy = (svc, envName) => {
-    const env = String(envName || "").trim();
-    const key = `${svc}:${env}`;
-    if (!envoyMap.has(key)) {
-      envoyMap.set(key, { service: svc, environment: env, rps: 0, err5xx: 0, err4xx: 0, p95: null, p99: null });
+  const httpMap = new Map();
+  /** @param {Record<string, string>} metric */
+  const getHttp = (metric) => {
+    const svc = String(metric[http.serviceLabel] || "");
+    if (!wantedSet.has(svc)) return null;
+    const join = http.joinBy === "none" ? "" : String(metric[http.joinLabel] || "").trim();
+    const key = `${svc}:${join}`;
+    if (!httpMap.has(key)) {
+      httpMap.set(key, { service: svc, join, rps: 0, err5xx: 0, err4xx: 0, p95: null, p99: null });
     }
-    return envoyMap.get(key);
+    return httpMap.get(key);
   };
-  for (const { metric, value } of extractPromVector(resByKey.envoyRq)) {
-    const svc = metric.service || "";
-    if (!wantedSet.has(svc)) continue;
-    const entry = getEnvoy(svc, metric.environment);
+  for (const { metric, value } of extractPromVector(resByKey.httpRq)) {
+    const entry = getHttp(metric);
+    if (!entry) continue;
     entry.rps += value;
-    if (String(metric.envoy_response_code_class) === "5") entry.err5xx += value;
-    if (String(metric.envoy_response_code_class) === "4") entry.err4xx += value;
+    const cls = statusClass(metric[http.statusLabel]);
+    if (cls === "5") entry.err5xx += value;
+    if (cls === "4") entry.err4xx += value;
   }
-  for (const { metric, value } of extractPromVector(resByKey.envoyP95)) {
-    const svc = metric.service || "";
-    if (!wantedSet.has(svc)) continue;
-    getEnvoy(svc, metric.environment).p95 = Math.round(value);
+  for (const { metric, value } of extractPromVector(resByKey.httpP95)) {
+    const entry = getHttp(metric);
+    if (entry && Number.isFinite(value)) entry.p95 = Math.round(value);
   }
-  for (const { metric, value } of extractPromVector(resByKey.envoyP99)) {
-    const svc = metric.service || "";
-    if (!wantedSet.has(svc)) continue;
-    getEnvoy(svc, metric.environment).p99 = Math.round(value);
+  for (const { metric, value } of extractPromVector(resByKey.httpP99)) {
+    const entry = getHttp(metric);
+    if (entry && Number.isFinite(value)) entry.p99 = Math.round(value);
   }
 
-  for (const entry of envoyMap.values()) {
-    const matchingRows = Array.from(svcMap.values()).filter(
-      (r) => r.service === entry.service && r.environment === entry.environment
+  /** @param {any} entry */
+  const httpTargets = (entry) => {
+    const serviceRows = Array.from(svcMap.values()).filter(
+      (r) => r.service === entry.service && r.namespace !== "-"
     );
-    const targets =
-      matchingRows.length > 0
-        ? matchingRows
-        : namespaces.length === 0
-        ? [getRow("-", entry.service, entry.environment)]
-        : [];
-    for (const row of targets) {
+    if (http.joinBy === "environment") {
+      const matching = serviceRows.filter((r) => r.environment === entry.join);
+      if (matching.length > 0) return matching;
+      return namespaces.length === 0 ? [getRow("-", entry.service, entry.join)] : [];
+    }
+    if (http.joinBy === "namespace") {
+      const matching = serviceRows.filter((r) => r.namespace === entry.join);
+      if (matching.length > 0) return matching;
+      if (!entry.join) return namespaces.length === 0 ? [getRow("-", entry.service)] : [];
+      return namespaces.length === 0 || namespaces.includes(entry.join) ? [getRow(entry.join, entry.service)] : [];
+    }
+    // No join label: only an unambiguous single namespace row can own the traffic.
+    return serviceRows.length === 1 ? serviceRows : [getRow("-", entry.service)];
+  };
+
+  for (const entry of httpMap.values()) {
+    for (const row of httpTargets(entry)) {
       row.hasHttpMetrics = true;
       row.rps = Math.round(entry.rps * 100) / 100;
       row.err5xxRps = Math.round(entry.err5xx * 1000) / 1000;

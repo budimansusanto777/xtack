@@ -2,6 +2,13 @@
 import { state } from "./state.js";
 import { $, escapeHtml, setResultBox } from "./util.js";
 import { CSRF_HEADER, apiJson } from "./api.js";
+import {
+  HTTP_METRIC_PRESETS,
+  buildHttpQueries,
+  httpJoinMatcher,
+  normalizeHttpMetrics,
+  validateHttpMetrics,
+} from "./http-metrics.js";
 import { getPrimaryProjectDir } from "./projects.js";
 import { loadChatSessions, selectChatSession } from "./chat.js";
 import {
@@ -45,6 +52,7 @@ const obsState = {
     adaptiveOnFiring: false,
     autoTriggerAi: false,
     environments: /** @type {Array<{ name: string, namespacePattern: string }>} */ ([]),
+    httpMetrics: /** @type {any} */ (null),
   },
   watchlist: /** @type {any[]} */ ([]),
   rules: /** @type {any[]} */ ([]),
@@ -190,6 +198,43 @@ function parseEnvRules(text) {
   });
   if (rules.length > MAX_ENV_RULES) errors.push(`At most ${MAX_ENV_RULES} environments.`);
   return { rules, errors };
+}
+
+const HTTP_FIELDS = [
+  "requestsMetric",
+  "statusLabel",
+  "latencyBucketMetric",
+  "latencyUnit",
+  "serviceLabel",
+  "joinBy",
+  "joinLabel",
+  "extraMatchers",
+];
+
+/** @param {any} mapping */
+function fillHttpFields(mapping) {
+  for (const field of HTTP_FIELDS) {
+    const el = /** @type {HTMLInputElement | HTMLSelectElement | null} */ ($(`obs-http-${field}`));
+    if (el) el.value = String(mapping?.[field] ?? "");
+  }
+  syncHttpJoinLabel();
+}
+
+function readHttpFields() {
+  /** @type {Record<string, string>} */
+  const out = {};
+  for (const field of HTTP_FIELDS) {
+    const el = /** @type {HTMLInputElement | HTMLSelectElement | null} */ ($(`obs-http-${field}`));
+    out[field] = (el?.value || "").trim();
+  }
+  if (out.joinBy === "none") out.joinLabel = "";
+  return out;
+}
+
+function syncHttpJoinLabel() {
+  const joinBy = /** @type {HTMLSelectElement | null} */ ($("obs-http-joinBy"));
+  const joinLabel = /** @type {HTMLInputElement | null} */ ($("obs-http-joinLabel"));
+  if (joinLabel) joinLabel.disabled = joinBy?.value === "none";
 }
 
 function showObsBanner(kind, message) {
@@ -644,7 +689,17 @@ function renderServiceHealthInspector(row) {
   const env = row.environment || "<environment>";
   const win = obsState.scope.serviceHealthWindow || "5m";
   if (badgeEl) badgeEl.textContent = `${ns} / ${svc} (${win})`;
-  const envoyQ = `# RPS & Error Classes (Envoy)\nsum by (service, environment, envoy_response_code_class) (\n  rate(envoy_cluster_upstream_rq_xx{service="${svc}", environment="${env}"}[${win}])\n)\n\n# Latency p95 / p99 (ms)\nhistogram_quantile(0.95,\n  sum by (le) (rate(envoy_cluster_upstream_rq_time_bucket{service="${svc}", environment="${env}"}[${win}]))\n)`;
+  const http = normalizeHttpMetrics(obsState.scope.httpMetrics);
+  const httpQueries = buildHttpQueries(http, {
+    serviceMatcher: `="${svc}"`,
+    joinMatcher: httpJoinMatcher(http, { environments: [env], namespaces: [ns] }),
+    window: win,
+  });
+  const httpTitles = { httpRq: "# Requests per second by status", httpP95: "# Latency p95 (ms)", httpP99: "# Latency p99 (ms)" };
+  const envoyQ =
+    httpQueries.length > 0
+      ? httpQueries.map((q) => `${httpTitles[q.key]}\n${q.query}`).join("\n\n")
+      : "# HTTP metrics are turned off in Edit Scope.";
   const kubeQ = `# CPU %, Memory %, 24h OOM Projection, Throttle % & Restarts\nmax(rate(container_cpu_usage_seconds_total{container="${svc}", namespace="${ns}"}[${win}]))\n  / max(kube_pod_container_resource_limits{container="${svc}", namespace="${ns}", resource="cpu"}) * 100\n\nmax(predict_linear(container_memory_working_set_bytes{container="${svc}", namespace="${ns}"}[6h], 86400))\n  / max(kube_pod_container_resource_limits{container="${svc}", namespace="${ns}", resource="memory"}) * 100\n\n# Triggers (2/2 sweeps): 5xx>=5% (rps>=0.5) | Mem>=85% | 24h Mem Proj>=100% | CPU>=85% | Throttle>=25% | p95>=2000ms`;
   queriesEl.innerHTML = `<pre class="obs-query-box">${escapeHtml(envoyQ)}</pre><pre class="obs-query-box">${escapeHtml(kubeQ)}</pre>`;
 }
@@ -754,7 +809,7 @@ function renderServiceHealthTable() {
       const hasHttp = s.hasHttpMetrics !== false || Number(s.rps || 0) > 0;
       const rpsCell = hasHttp
         ? `<div><strong>${Number(s.rps || 0).toFixed(2)} rps</strong></div>`
-        : `<div class="helper-text">No Envoy HTTP</div>`;
+        : `<div class="helper-text">No HTTP metrics</div>`;
       const errCell = hasHttp
         ? `<div class="${err5Cls}">5xx: ${Number(s.err5xxPct || 0).toFixed(2)}% <span class="helper-text">(${Number(s.err5xxRps || 0).toFixed(2)})</span></div><div class="${err4Cls}">4xx: ${Number(s.err4xxPct || 0).toFixed(2)}% <span class="helper-text">(${Number(s.err4xxRps || 0).toFixed(2)})</span></div>`
         : `<span class="helper-text">-</span>`;
@@ -1458,9 +1513,31 @@ export function wireObservabilityEvents() {
     if (envsEl) envsEl.value = formatEnvRules(obsState.scope.environments);
     const envsStatus = $("obs-scope-envs-status");
     if (envsStatus) envsStatus.textContent = "";
+    fillHttpFields(normalizeHttpMetrics(obsState.scope.httpMetrics));
+    const httpStatus = $("obs-http-status");
+    if (httpStatus) httpStatus.textContent = "";
     const modal = $("obs-scope-modal");
     if (modal) modal.hidden = false;
   });
+
+  const presetEl = /** @type {HTMLSelectElement | null} */ ($("obs-http-preset"));
+  if (presetEl) {
+    for (const [key, preset] of Object.entries(HTTP_METRIC_PRESETS)) {
+      const opt = document.createElement("option");
+      opt.value = key;
+      opt.textContent = preset.label;
+      presetEl.append(opt);
+    }
+    presetEl.addEventListener("change", () => {
+      const preset = HTTP_METRIC_PRESETS[/** @type {keyof typeof HTTP_METRIC_PRESETS} */ (presetEl.value)];
+      if (!preset) return;
+      fillHttpFields(preset);
+      const httpStatus = $("obs-http-status");
+      if (httpStatus) httpStatus.textContent = `Filled from "${preset.label}"; check the names against your metrics, then save.`;
+      presetEl.value = "";
+    });
+  }
+  $("obs-http-joinBy")?.addEventListener("change", syncHttpJoinLabel);
 
   $("btn-obs-env-defaults")?.addEventListener("click", async () => {
     const envsEl = /** @type {HTMLTextAreaElement | null} */ ($("obs-scope-envs"));
@@ -1537,6 +1614,14 @@ export function wireObservabilityEvents() {
       if (envsStatus) envsStatus.textContent = parsedEnvs.errors.join(" ");
       return;
     }
+    const httpMetrics = readHttpFields();
+    const httpErrors = validateHttpMetrics(httpMetrics);
+    const httpStatus = $("obs-http-status");
+    if (httpErrors.length > 0) {
+      if (httpStatus) httpStatus.textContent = httpErrors.map((e) => e.message).join(" ");
+      $(`obs-http-${httpErrors[0].field}`)?.focus();
+      return;
+    }
 
     try {
       const res = await apiJson("/api/observability/config", {
@@ -1548,6 +1633,7 @@ export function wireObservabilityEvents() {
           namespaces,
           gcpProjects,
           environments: parsedEnvs.rules,
+          httpMetrics,
         }),
       });
       obsState.scope = res.scope;

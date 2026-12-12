@@ -42,6 +42,14 @@ import {
   workloadFromPod,
 } from "../lib/observability.mjs";
 import {
+  DEFAULT_HTTP_METRICS,
+  HTTP_METRIC_PRESETS,
+  buildHttpQueries,
+  httpJoinMatcher,
+  normalizeHttpMetrics,
+  validateHttpMetrics,
+} from "../js/http-metrics.js";
+import {
   DEFAULT_ENVIRONMENT_RULES,
   createEnvironmentClassifier,
   normalizeEnvironmentRules,
@@ -4598,6 +4606,146 @@ test("collectServiceHealthSignals derives the Envoy environment filter from the 
   );
 });
 
+test("HTTP metric mapping defaults to the Envoy labels, validates fields, and builds queries per preset", () => {
+  const { label: _envoyLabel, ...envoyFields } = HTTP_METRIC_PRESETS.envoy;
+  assert.deepEqual(DEFAULT_HTTP_METRICS, envoyFields);
+  assert.deepEqual(normalizeHttpMetrics(undefined), DEFAULT_HTTP_METRICS);
+  assert.deepEqual(normalizeScope({}).httpMetrics, DEFAULT_HTTP_METRICS);
+
+  const bad = {
+    requestsMetric: "bad metric{",
+    statusLabel: "1bad",
+    latencyBucketMetric: "ok_bucket",
+    latencyUnit: "minutes",
+    serviceLabel: "app",
+    joinBy: "pod",
+    joinLabel: "env",
+    extraMatchers: 'x="1"} or vector(1',
+  };
+  assert.deepEqual(normalizeHttpMetrics(bad), {
+    ...DEFAULT_HTTP_METRICS,
+    latencyBucketMetric: "ok_bucket",
+    serviceLabel: "app",
+    joinLabel: "env",
+  });
+  const errors = validateHttpMetrics(bad);
+  assert.deepEqual(
+    errors.map((e) => e.field).sort(),
+    ["extraMatchers", "joinBy", "latencyUnit", "requestsMetric", "statusLabel"]
+  );
+  assert.deepEqual(validateHttpMetrics(HTTP_METRIC_PRESETS.istio), []);
+
+  const istio = normalizeHttpMetrics(HTTP_METRIC_PRESETS.istio);
+  assert.equal(httpJoinMatcher(istio, { namespaces: ["live-pay", "a.b"] }), 'destination_workload_namespace=~"live-pay|a\\\\.b"');
+  assert.equal(httpJoinMatcher(istio, { environments: ["prod"] }), "");
+  const [rq, p95, p99] = buildHttpQueries(istio, {
+    serviceMatcher: '=~"api"',
+    joinMatcher: httpJoinMatcher(istio, { namespaces: ["live-pay"] }),
+    window: "5m",
+  });
+  assert.equal(rq.key, "httpRq");
+  assert.equal(
+    rq.query,
+    'sum by (destination_workload, destination_workload_namespace, response_code) (rate(istio_requests_total{destination_workload=~"api", destination_workload_namespace=~"live-pay", reporter="destination"}[5m]))'
+  );
+  assert.equal(p95.key, "httpP95");
+  assert.equal(
+    p99.query,
+    'histogram_quantile(0.99, sum by (destination_workload, destination_workload_namespace, le) (rate(istio_request_duration_milliseconds_bucket{destination_workload=~"api", destination_workload_namespace=~"live-pay", reporter="destination"}[5m])))'
+  );
+
+  const envoy = normalizeHttpMetrics(undefined);
+  assert.equal(httpJoinMatcher(envoy, { environments: ["prod"] }), 'environment="prod"');
+  assert.equal(httpJoinMatcher(envoy, { environments: ["prod", "stg"] }), 'environment=~"prod|stg"');
+  assert.equal(httpJoinMatcher(envoy, { environments: [], namespaces: ["x"] }), "");
+
+  const seconds = normalizeHttpMetrics({ ...DEFAULT_HTTP_METRICS, latencyUnit: "s", joinBy: "none", joinLabel: "" });
+  const secQueries = buildHttpQueries(seconds, { serviceMatcher: '="api"', joinMatcher: "", window: "1h" });
+  assert.match(secQueries[0].query, /^sum by \(service, envoy_response_code_class\) /);
+  assert.match(secQueries[1].query, /\) \* 1000$/);
+
+  assert.deepEqual(
+    buildHttpQueries({ ...DEFAULT_HTTP_METRICS, requestsMetric: "" }, { serviceMatcher: '="a"', window: "5m" }).map((q) => q.key),
+    ["httpP95", "httpP99"]
+  );
+  assert.deepEqual(buildHttpQueries(HTTP_METRIC_PRESETS.none, { serviceMatcher: '="a"', window: "5m" }), []);
+});
+
+test("collectServiceHealthSignals reads HTTP signals through the configured mapping", async () => {
+  /** @type {string[]} */
+  let seen = [];
+  /** @param {Record<string, any[]>} byMetric */
+  const clientFor = (byMetric) => ({
+    queryPrometheus: async ({ query }) => {
+      seen.push(query);
+      for (const [needle, rows] of Object.entries(byMetric)) {
+        if (query.includes(needle)) {
+          return { data: { result: rows.map(([metric, v]) => ({ metric, value: [1, String(v)] })) } };
+        }
+      }
+      return { data: { result: [] } };
+    },
+  });
+  const restarts = [[{ namespace: "live-pay", container: "api" }, 1]];
+
+  const istio = await collectServiceHealthSignals(
+    clientFor({
+      istio_requests_total: [
+        [{ destination_workload: "api", destination_workload_namespace: "live-pay", response_code: "200" }, 9],
+        [{ destination_workload: "api", destination_workload_namespace: "live-pay", response_code: "503" }, 1],
+        [{ destination_workload: "api", destination_workload_namespace: "edge", response_code: "404" }, 2],
+      ],
+      "histogram_quantile(0.95": [[{ destination_workload: "api", destination_workload_namespace: "live-pay" }, 120]],
+      restarts_total: restarts,
+    }),
+    { services: ["api"], httpMetrics: HTTP_METRIC_PRESETS.istio }
+  );
+  assert.equal(istio.errors.length, 0);
+  const byNs = Object.fromEntries(istio.services.map((r) => [r.namespace, r]));
+  assert.deepEqual(Object.keys(byNs).sort(), ["edge", "live-pay"]);
+  assert.equal(byNs["live-pay"].rps, 10);
+  assert.equal(byNs["live-pay"].err5xxPct, 10);
+  assert.equal(byNs["live-pay"].p95Ms, 120);
+  assert.equal(byNs["live-pay"].restarts6h, 1);
+  assert.equal(byNs.edge.err4xxPct, 100);
+
+  seen = [];
+  await collectServiceHealthSignals(clientFor({}), {
+    services: ["api"],
+    namespaces: ["live-pay"],
+    httpMetrics: HTTP_METRIC_PRESETS.istio,
+  });
+  const istioQueries = seen.filter((q) => q.includes("istio_"));
+  assert.equal(istioQueries.length, 3);
+  assert.ok(istioQueries.every((q) => q.includes('destination_workload_namespace=~"live-pay"')));
+
+  const noJoin = { ...DEFAULT_HTTP_METRICS, joinBy: "none", joinLabel: "" };
+  const single = await collectServiceHealthSignals(
+    clientFor({ envoy_cluster_upstream_rq_xx: [[{ service: "api", envoy_response_code_class: "2" }, 3]], restarts_total: restarts }),
+    { services: ["api"], httpMetrics: noJoin }
+  );
+  assert.deepEqual(single.services.map((r) => [r.namespace, r.rps]), [["live-pay", 3]]);
+  const ambiguous = await collectServiceHealthSignals(
+    clientFor({
+      envoy_cluster_upstream_rq_xx: [[{ service: "api", envoy_response_code_class: "2" }, 3]],
+      restarts_total: [...restarts, [{ namespace: "live-pay-2", container: "api" }, 0]],
+    }),
+    { services: ["api"], httpMetrics: noJoin }
+  );
+  assert.deepEqual(
+    ambiguous.services.map((r) => [r.namespace, r.rps, r.hasHttpMetrics]).sort(),
+    [["-", 3, true], ["live-pay", 0, false], ["live-pay-2", 0, false]]
+  );
+
+  seen = [];
+  const off = await collectServiceHealthSignals(clientFor({ restarts_total: restarts }), {
+    services: ["api"],
+    httpMetrics: HTTP_METRIC_PRESETS.none,
+  });
+  assert.equal(seen.length, 7);
+  assert.equal(off.services[0].hasHttpMetrics, false);
+});
+
 test("buildKubeTimelineQueries emits one query set per selected kind with namespace and range scoping", () => {
   const defaults = normalizeTimelineFilters({}, "26");
   assert.deepEqual(defaults.orgs, ["26"]);
@@ -5714,7 +5862,7 @@ test("observability keeps Core and Service Health sweep errors apart", async () 
     const svcSweep = await invoke(handler, "POST", "/api/observability/sweep-services", {});
     assert.equal(svcSweep.status, 200);
     const svcErrors = svcSweep.json().errors;
-    assert.ok(svcErrors.some((e) => /Service Health \(envoyRq\).*envoy down/.test(e)));
+    assert.ok(svcErrors.some((e) => /Service Health \(httpRq\).*envoy down/.test(e)));
 
     // A later core sweep must not erase the Service Health errors (and vice versa).
     const coreSweep = await invoke(handler, "POST", "/api/observability/sweep", {});
