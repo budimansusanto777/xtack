@@ -421,6 +421,41 @@ test("datasource lookups are cached per org, shared by concurrent queries, and e
   assert.equal(settingsCalls.length, 6);
 });
 
+test("buildExploreLink adds orgId, reuses cached datasources, and returns null without a matching type", async () => {
+  const settingsCalls: string[] = [];
+  const fakeRequest: GrafanaRequestFn = async (url, options) => {
+    if (url.endsWith("/api/frontend/settings")) {
+      settingsCalls.push(options.headers["X-Grafana-Org-Id"] ?? "default");
+      return {
+        status: 200,
+        body: JSON.stringify({
+          datasources: { Thanos: { id: 8, uid: "thanos-uid", name: "Thanos", type: "prometheus" } },
+        }),
+      };
+    }
+    return { status: 200, body: JSON.stringify({ status: "success", data: { result: [] } }) };
+  };
+  const client = createGrafanaClient({ baseUrl: "https://grafana.internal", token: "tok" }, fakeRequest);
+
+  await client.queryPrometheus({ query: "up", org: 26 });
+  const link = await client.buildExploreLink({
+    datasourceType: "prometheus",
+    query: 'up{namespace="a"}',
+    rangeFrom: "now-6h",
+    rangeTo: "now",
+    org: 26,
+  });
+  assert.ok(link);
+  assert.match(link, /^https:\/\/grafana\.internal\/explore\?left=/);
+  assert.match(link, /&orgId=26$/);
+  assert.ok(decodeURIComponent(link).includes('"uid":"thanos-uid"'));
+  assert.equal(
+    await client.buildExploreLink({ datasourceType: "loki", query: "{a=\"b\"}", rangeFrom: "1", rangeTo: "2", org: 26 }),
+    null
+  );
+  assert.deepEqual(settingsCalls, ["26"]);
+});
+
 test("explicit datasource_id is checked against the expected datasource type", async () => {
   const requestedUrls: string[] = [];
   const fakeRequest: GrafanaRequestFn = async (url) => {

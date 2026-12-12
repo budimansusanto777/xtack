@@ -22,7 +22,7 @@ const OBS_LIVE_TABS = new Set([
 const OBS_TITLES = {
   "tab-obs-rules": "Rule Triggers",
   "tab-obs-services": "Service Health",
-  "tab-obs-kube": "Kube Events",
+  "tab-obs-kube": "Kube Event Timeline",
   "tab-obs-pubsub": "Pub/Sub",
   "tab-obs-sqlredis": "SQL & Redis",
   "tab-obs-watchlist": "Watchlist Services",
@@ -68,8 +68,6 @@ const obsState = {
   serviceSweeping: false,
   serviceCountdownSec: 300,
   activeTabId: "",
-  kubeFilter: "ALL",
-  kubeSearch: "",
   svcSearch: "",
   svcIssuesOnly: false,
   svcSort: "severity",
@@ -496,64 +494,6 @@ function renderRulesTable() {
     .join("");
 }
 
-function renderKubeTable() {
-  for (const pill of document.querySelectorAll("#obs-kube-pills .obs-pill")) {
-    const active = /** @type {HTMLElement} */ (pill).dataset.kubeFilter === obsState.kubeFilter;
-    pill.classList.toggle("is-active", active);
-  }
-  const tbody = $("obs-tbody-kube");
-  if (!tbody) return;
-  const q = obsState.kubeSearch.trim().toLowerCase();
-  const rows = obsState.kubeEvents.filter((k) => {
-    if (!passesWatchlistFilter(k)) return false;
-    if (obsState.kubeFilter !== "ALL" && k.kind !== obsState.kubeFilter) return false;
-    const podNames = Array.isArray(k.pods) ? k.pods.join(" ") : "";
-    if (
-      q &&
-      !`${k.namespace} ${k.workload} ${k.pod} ${podNames} ${k.details}`
-        .toLowerCase()
-        .includes(q)
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  if (rows.length === 0) {
-    tbody.innerHTML =
-      '<tr><td colspan="7" class="helper-text">No Kubernetes events match current filter or scope.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows
-    .map((k) => {
-      const exploreLink = k.exploreUrl
-        ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(
-            k.exploreUrl
-          )}" target="_blank" rel="noopener noreferrer">Explore</a>`
-        : "";
-      return `<tr>
-        <td class="obs-nowrap">${formatSinceCell(k.eventTime)}</td>
-        <td><span class="${ruleStateBadgeClass(k.kind)}">${escapeHtml(k.kind)}</span></td>
-        <td class="mono">${escapeHtml(k.namespace)}</td>
-        <td class="mono"><strong>${escapeHtml(k.workload)}</strong></td>
-        <td class="mono" title="${escapeHtml(
-          Array.isArray(k.pods) && k.pods.length > 0 ? k.pods.join("\n") : k.pod || ""
-        )}">${escapeHtml(k.pod || "-")}</td>
-        <td>${escapeHtml(k.details)}</td>
-        <td class="obs-right">
-          <div class="obs-actions">
-            ${watchButtonHtml(k.workload, "k8s", k.namespace)}
-            ${exploreLink}
-            <button type="button" class="btn btn-primary btn-sm" data-obs-action="investigate" data-service="${escapeHtml(
-              k.workload
-            )}" data-symptom="${escapeHtml(k.details)}">Investigate</button>
-          </div>
-        </td>
-      </tr>`;
-    })
-    .join("");
-}
-
 function renderPubsubTable() {
   const tbody = $("obs-tbody-pubsub");
   if (!tbody) return;
@@ -881,7 +821,6 @@ function renderAll() {
   renderKpisAndBadges();
   renderRulesTable();
   renderServiceHealthTable();
-  renderKubeTable();
   renderPubsubTable();
   renderSqlRedisTables();
   renderWatchlistTable();
@@ -1463,19 +1402,6 @@ export function wireObservabilityEvents() {
       showObsBanner("err", err.message);
     }
   });
-
-  $("obs-kube-search")?.addEventListener("input", (ev) => {
-    obsState.kubeSearch = /** @type {HTMLInputElement} */ (ev.target).value;
-    renderKubeTable();
-  });
-
-  for (const pill of document.querySelectorAll("#obs-kube-pills .obs-pill")) {
-    pill.addEventListener("click", () => {
-      obsState.kubeFilter =
-        /** @type {HTMLElement} */ (pill).dataset.kubeFilter || "ALL";
-      renderKubeTable();
-    });
-  }
 
   for (const card of document.querySelectorAll("[data-obs-goto]")) {
     card.addEventListener("click", () => {

@@ -47,7 +47,7 @@ export function workloadFromPod(pod) {
  * restarts of the same sidecar in different deployments stay separate.
  * @param {Record<string, string>} metric
  */
-function resolveKubeWorkload(metric) {
+export function resolveKubeWorkload(metric) {
   const container = String(metric?.container || "").trim();
   const owner = workloadFromPod(metric?.pod || "");
   if (container && INFRA_SIDECAR_CONTAINERS.has(container.toLowerCase())) {
@@ -561,7 +561,7 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
  * @param {number} limit
  * @returns {Promise<Array<PromiseSettledResult<T>>>}
  */
-async function runWithConcurrency(tasks, limit = 3) {
+export async function runWithConcurrency(tasks, limit = 3) {
   const cap = Math.max(1, Math.trunc(limit));
   /** @type {Array<PromiseSettledResult<T>>} */
   const results = new Array(tasks.length);

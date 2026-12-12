@@ -232,6 +232,7 @@ What the Workbench views provide:
 - **Agent Chat**: run `/xtack-god-mode` turns through `agy` (Antigravity), `claude`, or `hybrid` presets from the browser, with a multi-select **Projects** checklist (including an **All** checkbox), collapsible sidebars, streamed output, tool activity, file attachments, and a permission bridge (see below).
 - **Tickets**: scan and inspect local gitignored `ticket-*.md` / `ticket_*.md` files across the configured Projects Root, view progress and chat summaries, and jump straight into Agent Chat for a ticket.
 - **Post-Deploy**: compare `old` vs `new` production releases via Grafana MCP with collapsible parameters, **Saved Service Profiles** (auto-saved per service+env), optional Loki selector/query input, preset selection, live Investigator tool progress, and a **Continue in Agent Chat** handoff.
+- **Kube Event Timeline** (Observability): an on-demand view of what happened to pods in the last 1, 6, or 24 hours (restarts with their last termination reason and exit code, crash loops and image errors, evictions, failed and unschedulable pods, plus optional deploy and autoscaler context), filtered by Grafana org, environment, and namespace. It reads kube-state-metrics through Grafana with 8 PromQL queries per org by default, shows the saved copy with its age, refreshes the same filters at most once a minute, and links each row to Grafana Explore and Loki logs.
 - **PR Reviews**: review saved findings from `/xtack-review-pr` (Phabricator `Dxxxx` or GitHub PR), filter by severity, edit coordinates or comments, delete finished local review JSON files, save drafts privately, or publish publicly.
 - **Workspace**: clickable `/xtack-*` skill commands with descriptions, syntax, and examples, workspace `MEMORY.md` viewer/editor/compactor, Projects Root selector, and Grafana Multi-Org alerts/dashboard inspector.
 - **Roles & Personas**: view read-only `agents/<role>.md` contracts and manage gitignored `personas.local/<role>.md` overrides.
@@ -243,6 +244,8 @@ All Workbench state lives under the install directory (`$XTACK_INSTALL_DIR`, def
 | :--- | :--- |
 | `settings.local.json` | Workbench settings, including `projectsRootPath` and `postDeployProfiles` |
 | `presets.local.json` | Your custom AI presets |
+| `watch-state.local.json` | Observability rule states and the last Core and Service Health sweep results |
+| `kube-timeline.local.json` | Saved Kube Event Timeline snapshots (newest 10 filter sets) |
 | `chat-sessions/<id>.json` | Agent Chat session history |
 | `chat-attachments/<session-id>/` | Uploaded chat attachments |
 | `chat-context/<session-id>/context.md` | Shared context file for the session's turns, assistant reports, and tool results |

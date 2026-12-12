@@ -41,6 +41,12 @@ import {
   normalizeScope,
   workloadFromPod,
 } from "../lib/observability.mjs";
+import {
+  buildKubeTimelineQueries,
+  collectKubeTimeline,
+  normalizeTimelineFilters,
+  timelineFilterKey,
+} from "../lib/kube-timeline.mjs";
 import { runProcess } from "../lib/run-process.mjs";
 import {
   buildSessionContextInstruction,
@@ -4488,6 +4494,192 @@ test("evaluateSweep does not breach Redis on evictions alone or without maxmemor
   assert.equal(s2.nextState.rulesById["redis:cache:no-maxmemory"].state, "OK");
   const lru = s2.redis.find((r) => r.name === "lru-cache");
   assert.equal(lru.warn, true);
+});
+
+test("buildKubeTimelineQueries emits one query set per selected kind with namespace and range scoping", () => {
+  const defaults = normalizeTimelineFilters({}, "26");
+  assert.deepEqual(defaults.orgs, ["26"]);
+  assert.deepEqual(defaults.envs, ["prod"]);
+  assert.equal(defaults.rangeHours, 6);
+  assert.deepEqual(defaults.kinds, ["restart", "cannotStart", "evicted", "failed", "unschedulable"]);
+  assert.deepEqual(defaults.namespaces, []);
+
+  const all = buildKubeTimelineQueries(defaults);
+  assert.equal(all.length, 8);
+  assert.ok(all.every((q) => !q.query.includes("namespace=~")));
+  assert.ok(all.some((q) => q.query.includes("[6h]")));
+
+  const scoped = normalizeTimelineFilters(
+    {
+      orgs: ["26", "26", "bad\"org"],
+      envs: ["stg", "nope"],
+      rangeHours: 24,
+      kinds: ["evicted", "deploy", "bogus"],
+      namespaces: ["tmf-prod", "bad ns"],
+    },
+    ""
+  );
+  assert.deepEqual(scoped.orgs, ["26"]);
+  assert.deepEqual(scoped.envs, ["stg"]);
+  assert.deepEqual(scoped.kinds, ["evicted", "deploy"]);
+  assert.deepEqual(scoped.namespaces, ["tmf-prod"]);
+  const scopedQueries = buildKubeTimelineQueries(scoped);
+  assert.deepEqual(scopedQueries.map((q) => q.kind), ["evicted", "deploy"]);
+  assert.ok(scopedQueries.every((q) => q.query.includes('namespace=~"tmf-prod"')));
+  assert.ok(scopedQueries.every((q) => q.query.includes("24h") || q.query.includes("86400")));
+  assert.equal(normalizeTimelineFilters({ rangeHours: 7 }, "").rangeHours, 6);
+  assert.notEqual(timelineFilterKey(defaults), timelineFilterKey(scoped));
+  assert.equal(
+    timelineFilterKey(normalizeTimelineFilters({ kinds: ["failed", "restart"] }, "26")),
+    timelineFilterKey(normalizeTimelineFilters({ kinds: ["restart", "failed"] }, "26"))
+  );
+});
+
+test("collectKubeTimeline groups restarts per workload, filters environments, and reports failed signals", async () => {
+  const nowMs = Date.UTC(2026, 11, 9, 6, 0, 0);
+  const tsAgo = (min) => String(Math.floor((nowMs - min * 60_000) / 1000));
+  const vec = (rows) => ({ data: { result: rows.map(([metric, value]) => ({ metric, value: [1, value] })) } });
+  const calls = [];
+  const client = {
+    queryPrometheus: async ({ org, query }) => {
+      calls.push({ org, query });
+      if (query.includes("last_terminated_exitcode")) throw new Error("HTTP 400: bad metric");
+      if (query.includes("last_terminated_reason")) {
+        return vec([
+          [{ namespace: "pay-prod", pod: "api-7d9f8b6c5d-aaaaa", container: "api", reason: "OOMKilled" }, "1"],
+          [{ namespace: "pay-prod", pod: "api-7d9f8b6c5d-bbbbb", container: "api", reason: "Error" }, "1"],
+        ]);
+      }
+      if (query.includes("last_terminated_timestamp_seconds")) {
+        return vec([
+          [{ namespace: "pay-prod", pod: "api-7d9f8b6c5d-aaaaa", container: "api" }, tsAgo(30)],
+          [{ namespace: "pay-prod", pod: "api-7d9f8b6c5d-bbbbb", container: "api" }, tsAgo(10)],
+        ]);
+      }
+      if (query.includes("increase(kube_pod_container_status_restarts_total")) {
+        return vec([
+          [{ namespace: "pay-prod", pod: "api-7d9f8b6c5d-aaaaa", container: "api" }, "3.2"],
+          [{ namespace: "pay-prod", pod: "api-7d9f8b6c5d-bbbbb", container: "api" }, "1.9"],
+          [{ namespace: "pay-stg", pod: "api-6c5d7d9f8b-ccccc", container: "api" }, "4"],
+        ]);
+      }
+      if (query.includes('reason="Evicted"')) {
+        return vec([[{ namespace: "pay-prod", pod: "worker-7d9f8b6c5d-x2k9p" }, tsAgo(45)]]);
+      }
+      return { data: { result: [] } };
+    },
+    buildExploreLink: async ({ datasourceType, org }) =>
+      `https://grafana.example.com/explore?type=${datasourceType}&orgId=${org}`,
+  };
+
+  const filters = normalizeTimelineFilters({ orgs: ["26"] }, "");
+  const out = await collectKubeTimeline(client, filters, { nowMs });
+  assert.equal(out.queryCount, 8);
+  assert.equal(calls.length, 8);
+  assert.ok(calls.every((c) => c.org === 26));
+  assert.equal(out.errors.length, 1);
+  assert.match(out.errors[0], /Restart \(last exit code\).*HTTP 400/);
+
+  assert.deepEqual(out.rows.map((r) => `${r.kind}:${r.workload}`), ["restart:api", "evicted:worker"]);
+  const restart = out.rows[0];
+  assert.equal(restart.namespace, "pay-prod");
+  assert.equal(restart.count, 5);
+  assert.equal(restart.podCount, 2);
+  assert.equal(restart.time, new Date(Number(tsAgo(10)) * 1000).toISOString());
+  assert.match(restart.details, /5 restart\(s\) in the last 6h across 2 pods · last reason OOMKilled 3, Error 2/);
+  assert.equal(restart.exploreUrl, "https://grafana.example.com/explore?type=prometheus&orgId=26");
+  assert.equal(restart.logsUrl, "https://grafana.example.com/explore?type=loki&orgId=26");
+  const evicted = out.rows[1];
+  assert.equal(evicted.details, "1 pod evicted");
+  assert.deepEqual(out.counts, { restart: 5, cannotStart: 0, evicted: 1, failed: 0, unschedulable: 0 });
+  assert.equal(out.eventCount, 6);
+
+  calls.length = 0;
+  const multi = await collectKubeTimeline(
+    client,
+    normalizeTimelineFilters({ orgs: ["26", "1032"], kinds: ["evicted"], envs: ["prod", "stg"] }, ""),
+    { nowMs }
+  );
+  assert.deepEqual(calls.map((c) => c.org), [26, 1032]);
+  assert.deepEqual(multi.rows.map((r) => r.org), ["26", "1032"]);
+});
+
+test("kube timeline route caches snapshots per filter, throttles refresh, and persists them", async () => {
+  const fx = setupFixture();
+  try {
+    fs.writeFileSync(
+      path.join(fx.installDir, "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          "xtack-grafana": {
+            env: { GRAFANA_URL: "https://grafana.example.com", GRAFANA_TOKEN: "glsa_test_token", GRAFANA_ORG: "26" },
+          },
+        },
+      })
+    );
+    let nowMs = Date.UTC(2026, 11, 9, 6, 0, 0);
+    let promCalls = 0;
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      nowFn: () => nowMs,
+      grafanaClientFactory: () => ({
+        listOrgs: async () => [{ orgId: 26, name: "org-a" }, { orgId: 1032, name: "org-b" }],
+        queryPrometheus: async () => {
+          promCalls += 1;
+          return { data: { result: [] } };
+        },
+        buildExploreLink: async () => null,
+        close() {},
+      }),
+    });
+
+    const opts = await invoke(handler, "GET", "/api/observability/kube-timeline/options");
+    assert.equal(opts.status, 200);
+    assert.deepEqual(opts.json().orgs, [{ orgId: 26, name: "org-a" }, { orgId: 1032, name: "org-b" }]);
+    assert.deepEqual(opts.json().defaults.orgs, ["26"]);
+
+    const filters = { orgs: ["26"] };
+    const empty = await invoke(handler, "POST", "/api/observability/kube-timeline", { filters });
+    assert.equal(empty.status, 200);
+    assert.equal(empty.json().snapshot, null);
+    assert.equal(promCalls, 0);
+
+    const first = await invoke(handler, "POST", "/api/observability/kube-timeline", { filters, refresh: true });
+    assert.equal(first.status, 200);
+    assert.equal(promCalls, 8);
+    assert.equal(first.json().snapshot.fetchedAt, new Date(nowMs).toISOString());
+    assert.equal(first.json().throttled, false);
+
+    const cached = await invoke(handler, "POST", "/api/observability/kube-timeline", { filters });
+    assert.equal(promCalls, 8);
+    assert.equal(cached.json().snapshot.fetchedAt, first.json().snapshot.fetchedAt);
+
+    nowMs += 30_000;
+    const throttled = await invoke(handler, "POST", "/api/observability/kube-timeline", { filters, refresh: true });
+    assert.equal(promCalls, 8);
+    assert.equal(throttled.json().throttled, true);
+    assert.equal(throttled.json().nextRefreshInMs, 30_000);
+
+    nowMs += 31_000;
+    const refreshed = await invoke(handler, "POST", "/api/observability/kube-timeline", { filters, refresh: true });
+    assert.equal(promCalls, 16);
+    assert.equal(refreshed.json().snapshot.fetchedAt, new Date(nowMs).toISOString());
+
+    const stored = JSON.parse(fs.readFileSync(path.join(fx.installDir, "kube-timeline.local.json"), "utf8"));
+    assert.equal(Object.keys(stored.snapshots).length, 1);
+
+    const other = await invoke(handler, "POST", "/api/observability/kube-timeline", {
+      filters: { orgs: ["26"], rangeHours: 1 },
+    });
+    assert.equal(other.json().snapshot, null);
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
 });
 
 test("observability separates Core sweep and Service Health sweep routes with paused auto-sweep default", async () => {

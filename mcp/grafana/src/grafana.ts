@@ -829,6 +829,37 @@ export function createGrafanaClient(
     return matching[0];
   }
 
+  /**
+   * Explore deep link for a query against the org's datasource of `datasourceType`, with
+   * `orgId` set when known. Uses the cached datasource list; returns null when the org has
+   * no datasource of that type.
+   */
+  async function buildExploreLink(options: {
+    datasourceType: string;
+    query: string;
+    rangeFrom: string;
+    rangeTo: string;
+    org?: string | number;
+    preferredName?: string;
+  }): Promise<string | null> {
+    const orgId = await resolveOrgId(options.org);
+    let ds: DatasourceInfo;
+    try {
+      ds = await resolveDatasource(undefined, options.datasourceType, options.preferredName, orgId);
+    } catch (err) {
+      if (err instanceof Error && /No Grafana datasource of type/.test(err.message)) return null;
+      throw err;
+    }
+    const url = buildExploreUrl(baseUrl, {
+      datasourceUid: ds.uid ?? String(ds.id),
+      datasourceType: ds.type,
+      query: options.query,
+      rangeFrom: options.rangeFrom,
+      rangeTo: options.rangeTo,
+    });
+    return typeof orgId === "number" ? `${url}&orgId=${orgId}` : url;
+  }
+
   async function queryPrometheus(options: {
     query: string;
     datasourceId?: number;
@@ -951,6 +982,7 @@ export function createGrafanaClient(
     getDashboard,
     listAlerts,
     listDatasources,
+    buildExploreLink,
     queryPrometheus,
     queryLoki,
     close,

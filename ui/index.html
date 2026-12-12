@@ -1969,35 +1969,76 @@
             <div class="panel">
               <div class="panel-head">
                 <div>
-                  <h3>Kubernetes Pod &amp; Deployment Signals</h3>
-                  <p class="helper-text">Source: Grafana Thanos kube-state-metrics PromQL (mTLS)</p>
+                  <h3>Kube Event Timeline</h3>
+                  <p class="helper-text">
+                    What happened to pods, newest first: container restarts with their last termination reason,
+                    crash loops and image errors, evictions, failed pods, and pods that could not be scheduled.
+                    Every row comes from kube-state-metrics through Grafana's Thanos datasource.
+                  </p>
+                  <p class="helper-text">
+                    The table shows the copy saved the last time these filters were read; its age is at the top right,
+                    and Refresh reads Grafana again (at most once a minute per filter set). Kubernetes event messages
+                    such as "Liveness probe failed" are not in Prometheus; use a row's Logs link instead.
+                  </p>
                 </div>
-                <div class="obs-filter-bar">
-                  <div id="obs-kube-pills" class="obs-pills">
-                    <button type="button" class="btn btn-secondary btn-sm obs-pill is-active" data-kube-filter="ALL">All</button>
-                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="ReplicaFailure">ReplicaFailure</button>
-                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="ErrImagePull">ErrImagePull</button>
-                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="CrashLoopBackOff">CrashLoopBackOff</button>
-                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="OOMKilled">OOMKilled</button>
-                    <button type="button" class="btn btn-secondary btn-sm obs-pill" data-kube-filter="Restart">Restart</button>
-                  </div>
-                  <input id="obs-kube-search" type="search" placeholder="Filter workload, pod, namespace..." />
+                <div class="kt-head-actions">
+                  <span id="kt-age" class="badge badge-neutral">No data</span>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-kt-refresh">Refresh</button>
                 </div>
+              </div>
+
+              <div class="kt-filters">
+                <fieldset class="kt-fieldset">
+                  <legend>Environments</legend>
+                  <div id="kt-envs" class="kt-checks"></div>
+                </fieldset>
+                <fieldset class="kt-fieldset">
+                  <legend>Orgs</legend>
+                  <div id="kt-orgs" class="kt-checks"><span class="helper-text">Loading orgs...</span></div>
+                </fieldset>
+                <label class="kt-field">
+                  <span>Time range</span>
+                  <select id="kt-range"></select>
+                </label>
+                <fieldset class="kt-fieldset kt-wide">
+                  <legend>What to show</legend>
+                  <div id="kt-kinds" class="kt-checks"></div>
+                  <p class="helper-text">
+                    Deploys and Autoscaler changes are context: they can explain a restart but are not problems themselves.
+                  </p>
+                </fieldset>
+                <label class="kt-field kt-wide">
+                  <span>Namespaces (comma-separated; empty = every namespace of the ticked orgs)</span>
+                  <input id="kt-namespaces" type="text" placeholder="payments-prod, orders-prod" />
+                </label>
+              </div>
+
+              <div id="kt-banner" class="result-box" aria-live="polite" hidden></div>
+              <p id="kt-summary" class="helper-text"></p>
+              <div id="kt-chips" class="obs-chips"></div>
+              <details id="kt-queries" class="kt-queries">
+                <summary>The PromQL behind these rows</summary>
+                <div id="kt-queries-body"></div>
+              </details>
+
+              <div class="kt-table-tools">
+                <input id="kt-search" type="search" placeholder="Filter namespace, workload, pod, details..." />
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-kt-copy">Copy report</button>
               </div>
               <div class="obs-table-wrap">
                 <table class="obs-table">
                   <thead>
                     <tr>
                       <th>Time</th>
-                      <th>Kind</th>
+                      <th>What</th>
                       <th>Namespace</th>
                       <th>Workload</th>
-                      <th>Pod</th>
+                      <th>Pods</th>
                       <th>Details</th>
-                      <th class="obs-right">Actions</th>
+                      <th class="obs-right">Links</th>
                     </tr>
                   </thead>
-                  <tbody id="obs-tbody-kube"></tbody>
+                  <tbody id="kt-tbody"></tbody>
                 </table>
               </div>
             </div>

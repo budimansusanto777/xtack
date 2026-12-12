@@ -22,6 +22,17 @@ import {
   resolveServiceHealthTargets,
   resolveWatchlist,
 } from "../lib/observability.mjs";
+import {
+  KUBE_TIMELINE_MAX_SNAPSHOTS,
+  KUBE_TIMELINE_MIN_REFRESH_MS,
+  KUBE_TIMELINE_STALE_AFTER_MS,
+  TIMELINE_ENVS,
+  TIMELINE_KINDS,
+  TIMELINE_RANGE_HOURS,
+  collectKubeTimeline,
+  normalizeTimelineFilters,
+  timelineFilterKey,
+} from "../lib/kube-timeline.mjs";
 
 /**
  * Observability routes: scoped 5m/1m sweep, discovery, stateful rules, and watchlist.
@@ -30,6 +41,61 @@ import {
 export function createObservabilityRoutes(ctx) {
   const { env, installDir, nowFn, clients } = ctx;
   const watchStatePath = path.join(installDir, "watch-state.local.json");
+  const timelineStorePath = path.join(installDir, "kube-timeline.local.json");
+
+  /** @returns {{ schemaVersion: number, snapshots: Record<string, any> }} */
+  function readTimelineStore() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(timelineStorePath, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.snapshots && typeof parsed.snapshots === "object") {
+        return { schemaVersion: 1, snapshots: parsed.snapshots };
+      }
+    } catch {
+      // Missing or unreadable store: start empty.
+    }
+    return { schemaVersion: 1, snapshots: {} };
+  }
+
+  /** Keep the newest snapshots only. @param {Record<string, any>} snapshots */
+  function writeTimelineStore(snapshots) {
+    const kept = Object.entries(snapshots)
+      .sort((a, b) => Date.parse(b[1]?.fetchedAt || "") - Date.parse(a[1]?.fetchedAt || ""))
+      .slice(0, KUBE_TIMELINE_MAX_SNAPSHOTS);
+    fs.mkdirSync(installDir, { recursive: true });
+    const tmp = `${timelineStorePath}.tmp`;
+    fs.writeFileSync(
+      tmp,
+      JSON.stringify({ schemaVersion: 1, snapshots: Object.fromEntries(kept) }) + "\n",
+      "utf8"
+    );
+    fs.renameSync(tmp, timelineStorePath);
+  }
+
+  /** @type {Map<string, Promise<any>>} */
+  const inFlightTimelines = new Map();
+
+  /** @param {ReturnType<typeof normalizeTimelineFilters>} filters @param {string} key */
+  async function refreshTimeline(filters, key) {
+    let gClient;
+    try {
+      const gEnv = getGrafanaEnv(installDir, env).env;
+      gClient = await clients.createGrafana(gEnv);
+      const nowMs = nowFn();
+      const result = await collectKubeTimeline(gClient, filters, { nowMs });
+      const snapshot = {
+        key,
+        filters,
+        fetchedAt: new Date(nowMs).toISOString(),
+        staleAfterMs: KUBE_TIMELINE_STALE_AFTER_MS,
+        ...result,
+      };
+      const store = readTimelineStore();
+      writeTimelineStore({ ...store.snapshots, [key]: snapshot });
+      return snapshot;
+    } finally {
+      gClient?.close?.();
+    }
+  }
 
   function readWatchState() {
     if (!fs.existsSync(watchStatePath)) {
@@ -450,6 +516,76 @@ export function createObservabilityRoutes(ctx) {
         (a, b) => a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace)
       );
       return sendJson(res, 200, { services, errors });
+    }
+
+    if (method === "GET" && pathname === "/api/observability/kube-timeline/options") {
+      const { scope } = getScopeAndWatchlist();
+      /** @type {Array<{ orgId: number, name: string }>} */
+      let orgs = [];
+      const errors = [];
+      let gClient;
+      try {
+        gClient = await clients.createGrafana(getGrafanaEnv(installDir, env).env);
+        orgs = (await gClient.listOrgs()).map((o) => ({ orgId: o.orgId, name: o.name }));
+      } catch (err) {
+        errors.push(`Grafana orgs: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        gClient?.close?.();
+      }
+      // A configured org name is mapped to its id so it matches the org checkboxes.
+      const byName = orgs.find((o) => o.name.toLowerCase() === scope.org.toLowerCase());
+      const defaults = normalizeTimelineFilters(
+        { namespaces: scope.namespaces },
+        byName ? String(byName.orgId) : scope.org
+      );
+      return sendJson(res, 200, {
+        orgs,
+        defaults,
+        kinds: TIMELINE_KINDS,
+        envs: TIMELINE_ENVS,
+        rangeHours: TIMELINE_RANGE_HOURS,
+        minRefreshMs: KUBE_TIMELINE_MIN_REFRESH_MS,
+        errors,
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/observability/kube-timeline") {
+      const body = await readJsonBody(req);
+      const { scope } = getScopeAndWatchlist();
+      const filters = normalizeTimelineFilters(body?.filters, scope.org);
+      const key = timelineFilterKey(filters);
+      const cached = readTimelineStore().snapshots[key] || null;
+      const ageMs = cached ? nowFn() - Date.parse(cached.fetchedAt || "") : Infinity;
+      const wantsRefresh = body?.refresh === true;
+      // Protect a rate-limited Grafana: refreshes of the same filters are spaced out.
+      if (!wantsRefresh || (cached && ageMs < KUBE_TIMELINE_MIN_REFRESH_MS)) {
+        return sendJson(res, 200, {
+          filters,
+          snapshot: cached,
+          throttled: wantsRefresh,
+          nextRefreshInMs: cached ? Math.max(0, KUBE_TIMELINE_MIN_REFRESH_MS - ageMs) : 0,
+        });
+      }
+      let pending = inFlightTimelines.get(key);
+      if (!pending) {
+        pending = refreshTimeline(filters, key).finally(() => inFlightTimelines.delete(key));
+        inFlightTimelines.set(key, pending);
+      }
+      try {
+        const snapshot = await pending;
+        return sendJson(res, 200, {
+          filters,
+          snapshot,
+          throttled: false,
+          nextRefreshInMs: KUBE_TIMELINE_MIN_REFRESH_MS,
+        });
+      } catch (err) {
+        return sendJson(res, 502, {
+          error: `Kube timeline refresh failed: ${err instanceof Error ? err.message : String(err)}`,
+          filters,
+          snapshot: cached,
+        });
+      }
     }
 
     if (method === "GET" && pathname === "/api/observability/state") {
