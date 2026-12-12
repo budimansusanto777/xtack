@@ -4361,6 +4361,84 @@ test("workloadFromPod strips generated Deployment, StatefulSet, and DaemonSet po
   assert.equal(workloadFromPod(""), "");
 });
 
+test("collectGrafanaSignals reports HPAs held at maxReplicas that still want more pods", async () => {
+  /** @type {string[]} */
+  const queries = [];
+  const client = {
+    listAlerts: async () => [],
+    queryPrometheus: async ({ query }) => {
+      queries.push(query);
+      if (query.includes("kube_horizontalpodautoscaler_spec_max_replicas")) {
+        return {
+          exploreUrl: "https://grafana.example.com/explore?hpa=1",
+          data: {
+            result: [
+              { metric: { namespace: "pay-prod", horizontalpodautoscaler: "api" }, value: [1, "10"] },
+              { metric: { namespace: "pay-prod", horizontalpodautoscaler: "worker" }, value: [1, "4"] },
+            ],
+          },
+        };
+      }
+      return { data: { result: [] } };
+    },
+  };
+  const out = await collectGrafanaSignals(client, { namespaces: ["pay-prod"] });
+  assert.deepEqual(out.errors, []);
+  const hpaQuery = queries.find((q) => q.includes("kube_horizontalpodautoscaler_spec_max_replicas"));
+  assert.ok(hpaQuery, "one HPA query per sweep");
+  assert.match(hpaQuery, /kube_horizontalpodautoscaler_status_current_replicas\{namespace=~"pay-prod"\}/);
+  assert.match(hpaQuery, /condition="ScalingLimited", status="true"/);
+  assert.match(hpaQuery, /unless on \(namespace, horizontalpodautoscaler\)/, "HPAs with minReplicas == maxReplicas are skipped");
+  assert.match(hpaQuery, /kube_horizontalpodautoscaler_spec_min_replicas/);
+
+  const hpa = out.kubeEvents.filter((k) => k.kind === "HPAMaxed").sort((a, b) => a.workload.localeCompare(b.workload));
+  assert.deepEqual(
+    hpa.map((k) => [k.namespace, k.workload, k.value]),
+    [["pay-prod", "api", 10], ["pay-prod", "worker", 4]]
+  );
+  assert.equal(hpa[0].details, "HPA api is at maxReplicas (10 replicas) and still wants more (ScalingLimited)");
+  assert.equal(hpa[0].exploreUrl, "https://grafana.example.com/explore?hpa=1");
+});
+
+test("evaluateSweep fires an HPA-at-max rule after two sweeps and holds it when the HPA query fails", () => {
+  const nowMs = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const event = {
+    kind: "HPAMaxed",
+    namespace: "pay-prod",
+    workload: "api",
+    pod: "api",
+    value: 10,
+    details: "HPA api is at maxReplicas (10 replicas) and still wants more (ScalingLimited)",
+  };
+  const first = evaluateSweep({ prevState: {}, signals: { kubeEvents: [event] }, nowMs, includeServiceHealth: false });
+  const id = "k8s:pay-prod:api:HPAMaxed";
+  const warming = first.nextState.rulesById[id];
+  assert.equal(warming.state, "OK");
+  assert.equal(warming.consecutiveSweeps, 1);
+  assert.equal(warming.requiredSweeps, 2);
+  assert.equal(warming.ruleText, "HPA at maxReplicas and still wants more pods (api)");
+  assert.equal(warming.symptom, event.details);
+
+  const second = evaluateSweep({
+    prevState: first.nextState,
+    signals: { kubeEvents: [event] },
+    nowMs: nowMs + 5 * 60_000,
+    includeServiceHealth: false,
+  });
+  const firing = second.nextState.rulesById[id];
+  assert.equal(firing.state, "FIRING");
+  assert.deepEqual(firing.history.slice(-2), [10, 10]);
+
+  const held = evaluateSweep({
+    prevState: second.nextState,
+    signals: { kubeEvents: [], coreGaps: [{ source: "hpaMaxed", status: "failed", detail: "timeout" }] },
+    nowMs: nowMs + 10 * 60_000,
+    includeServiceHealth: false,
+  });
+  assert.equal(held.nextState.rulesById[id].state, "FIRING", "a failed HPA query must not resolve the rule");
+  assert.equal(held.nextState.rulesById[id].dataStatus, "NO_DATA");
+});
+
 test("collectGrafanaSignals reports failed and partial queries and namespaces without pods", async () => {
   const client = {
     listAlerts: async () => {

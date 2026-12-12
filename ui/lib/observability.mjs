@@ -357,6 +357,17 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
             }),
         },
         {
+          // HPAs at maxReplicas whose metrics want more pods: the controller sets ScalingLimited=true
+          // (reason TooManyReplicas). HPAs pinned with minReplicas == maxReplicas are skipped, since
+          // ScalingLimited there usually means TooFewReplicas. kube-state-metrics v2 label names.
+          key: "hpaMaxed",
+          fn: () =>
+            grafanaClient.queryPrometheus({
+              org,
+              query: `(max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_current_replicas{namespace=~"${nsRe}"}) >= on (namespace, horizontalpodautoscaler) max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace=~"${nsRe}"})) and on (namespace, horizontalpodautoscaler) (max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_condition{namespace=~"${nsRe}", condition="ScalingLimited", status="true"}) == 1) unless on (namespace, horizontalpodautoscaler) (max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_min_replicas{namespace=~"${nsRe}"}) >= on (namespace, horizontalpodautoscaler) max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace=~"${nsRe}"}))`,
+            }),
+        },
+        {
           key: "lastTermTs",
           fn: () =>
             grafanaClient.queryPrometheus({
@@ -469,7 +480,7 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
   /**
    * @param {string} kind
    * @param {Record<string, string>} metric
-   * @param {{ workload?: string, restarts?: number, eventTime?: string | null, exploreUrl?: string }} [extra]
+   * @param {{ workload?: string, restarts?: number, replicas?: number, eventTime?: string | null, exploreUrl?: string }} [extra]
    */
   const addKubeEvent = (kind, metric, extra = {}) => {
     const namespace = metric.namespace || "";
@@ -484,11 +495,13 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
         podSet: new Set(),
         restarts: 0,
         maxPodRestarts: 0,
+        replicas: 0,
         eventTime: null,
         exploreUrl: extra.exploreUrl || "",
       };
       kubeByKey.set(key, ev);
     }
+    ev.replicas = Math.max(ev.replicas, Number(extra.replicas || 0));
     if (metric.pod) ev.podSet.add(metric.pod);
     const restarts = Number(extra.restarts || 0);
     ev.restarts = Math.round((ev.restarts + restarts) * 10) / 10;
@@ -504,6 +517,17 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
     for (const { metric } of extractPromVector(promResults.replicaFailure)) {
       addKubeEvent("ReplicaFailure", metric, {
         workload: metric.deployment || "unknown",
+        exploreUrl,
+      });
+    }
+  }
+
+  if (promResults.hpaMaxed) {
+    const exploreUrl = promResults.hpaMaxed.exploreUrl || "";
+    for (const { metric, value } of extractPromVector(promResults.hpaMaxed)) {
+      addKubeEvent("HPAMaxed", metric, {
+        workload: metric.horizontalpodautoscaler || "unknown",
+        replicas: Math.round(value),
         exploreUrl,
       });
     }
@@ -541,7 +565,7 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
     const pods = Array.from(ev.podSet).sort((a, b) => a.localeCompare(b));
     const podCount = pods.length;
     const podLabel =
-      ev.kind === "ReplicaFailure"
+      ev.kind === "ReplicaFailure" || ev.kind === "HPAMaxed"
         ? ev.workload
         : podCount === 1
         ? pods[0]
@@ -551,6 +575,8 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
     let details;
     if (ev.kind === "ReplicaFailure") {
       details = `Deployment ${ev.workload} ReplicaFailure=true`;
+    } else if (ev.kind === "HPAMaxed") {
+      details = `HPA ${ev.workload} is at maxReplicas (${ev.replicas} replicas) and still wants more (ScalingLimited)`;
     } else if (ev.kind === "Restart") {
       details =
         podCount > 1
@@ -570,7 +596,7 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
       podCount,
       restarts: ev.restarts,
       maxPodRestarts: ev.maxPodRestarts,
-      value: ev.kind === "Restart" ? ev.restarts : 1,
+      value: ev.kind === "Restart" ? ev.restarts : ev.kind === "HPAMaxed" ? ev.replicas : 1,
       eventTime: ev.eventTime,
       details,
       exploreUrl: ev.exploreUrl,
@@ -1249,7 +1275,7 @@ function indexGaps(list) {
   return map;
 }
 
-const K8S_KIND_SOURCES = { Restart: "restarts", OOMKilled: "oom", ReplicaFailure: "replicaFailure" };
+const K8S_KIND_SOURCES = { Restart: "restarts", OOMKilled: "oom", ReplicaFailure: "replicaFailure", HPAMaxed: "hpaMaxed" };
 
 /** Query keys behind each Service Health check. */
 const SERVICE_CHECK_SOURCES = {
@@ -1381,10 +1407,11 @@ export function evaluateSweep({
 
   for (const k of kubeEvents) {
     const isRestart = k.kind === "Restart";
+    const isHpa = k.kind === "HPAMaxed";
     const id = `k8s:${k.namespace}:${k.workload}:${k.kind}`;
     k.ruleId = id;
-    // Restart rule is per pod: the worst pod of the workload decides.
-    const val = isRestart ? Number(k.maxPodRestarts ?? k.restarts ?? 0) : 1;
+    // Restart rule is per pod: the worst pod of the workload decides. HPA rules track the replica count.
+    const val = isRestart ? Number(k.maxPodRestarts ?? k.restarts ?? 0) : isHpa ? Number(k.value || 1) : 1;
     const breached = isRestart ? val >= 3 : true;
     candidates.push({
       id,
@@ -1395,9 +1422,12 @@ export function evaluateSweep({
       source: "Thanos",
       ruleText: isRestart
         ? `Pod restarts >= 3 in 6h on one pod (${k.workload})`
+        : isHpa
+        ? `HPA at maxReplicas and still wants more pods (${k.workload})`
         : `Kubernetes ${k.kind} (${k.workload})`,
       value: val,
-      requiredSweeps: isRestart ? 2 : 1,
+      // A busy HPA touches its max briefly during spikes: require it to stay there for two sweeps.
+      requiredSweeps: isRestart || isHpa ? 2 : 1,
       breached,
       suppressedReason: "",
       exploreUrl: k.exploreUrl || "",
