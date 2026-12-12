@@ -121,6 +121,65 @@ function passesWatchlistFilter(item) {
   return isWatchedName(name);
 }
 
+/** "25m" / "3h 10m" for a positive duration in ms. @param {number} ms */
+function shortDuration(ms) {
+  const mins = Math.max(0, Math.round(ms / 60000));
+  if (mins < 60) return `${mins}m`;
+  const h = Math.floor(mins / 60);
+  return mins % 60 ? `${h}h ${mins % 60}m` : `${h}h`;
+}
+
+/**
+ * When the rule's related deploy happened, relative to the rule firing (or to now while warming).
+ * @param {any} r
+ */
+function deployTiming(r) {
+  const deployMs = Date.parse(r.recentDeploy?.createdAt || "");
+  if (!Number.isFinite(deployMs)) return "";
+  const firingMs = Date.parse(r.firingSince || "");
+  if (!Number.isFinite(firingMs)) return `${shortDuration(Date.now() - deployMs)} ago`;
+  const diff = firingMs - deployMs;
+  return diff >= 0 ? `${shortDuration(diff)} before firing` : `${shortDuration(-diff)} after firing started`;
+}
+
+/** Rule symptom for investigations, with the related deploy when there is one. @param {any} r */
+function ruleSymptom(r) {
+  const base = r.symptom || r.ruleText || "";
+  const d = r.recentDeploy;
+  if (!d) return base;
+  return `${base}. Recent deploy: Deployment ${d.deployment} (ReplicaSet ${d.replicaset}) created ${d.createdAt}, ${deployTiming(r)}.`;
+}
+
+/** Chronic, flapping, and recent-deploy tags for a rule row. @param {any} r */
+function ruleTagsHtml(r) {
+  const tags = [];
+  if (r.flapping) {
+    const n = Array.isArray(r.fireStarts) ? r.fireStarts.length : 0;
+    tags.push(
+      `<span class="badge badge-warn" title="${escapeHtml(
+        `Started firing ${n} times in 24h. The AI trigger is suppressed until it settles.`
+      )}">flapping</span>`
+    );
+  }
+  if (r.chronic) {
+    const since = Date.parse(r.firingSince || "");
+    tags.push(
+      `<span class="badge badge-neutral" title="${escapeHtml(
+        Number.isFinite(since) ? `Firing for ${shortDuration(Date.now() - since)} without a break` : "Firing for over a day"
+      )}">chronic</span>`
+    );
+  }
+  if (r.recentDeploy) {
+    const d = r.recentDeploy;
+    tags.push(
+      `<span class="badge badge-neutral" title="${escapeHtml(
+        `Deployment ${d.deployment} rolled out ReplicaSet ${d.replicaset} at ${new Date(d.createdAt).toLocaleString()}`
+      )}">deploy ${escapeHtml(deployTiming(r))}</span>`
+    );
+  }
+  return tags.length > 0 ? `<div class="obs-rule-tags">${tags.join("")}</div>` : "";
+}
+
 function ruleStateBadgeClass(ruleState) {
   if (ruleState === "FIRING" || ruleState === "ReplicaFailure" || ruleState === "OOMKilled") {
     return "badge badge-err";
@@ -410,7 +469,14 @@ function renderKpisAndBadges() {
 
   if ($("obs-kpi-rules-val")) $("obs-kpi-rules-val").textContent = `${firingCount} firing`;
   if ($("obs-kpi-rules-sub")) {
-    $("obs-kpi-rules-sub").textContent = `${invCount} investigating · ${mutedCount} muted`;
+    const chronicCount = rules.filter((r) => r.state === "FIRING" && r.chronic).length;
+    const flappingCount = rules.filter((r) => r.state === "FIRING" && r.flapping).length;
+    $("obs-kpi-rules-sub").textContent = [
+      `${invCount} investigating`,
+      `${mutedCount} muted`,
+      ...(chronicCount > 0 ? [`${chronicCount} chronic`] : []),
+      ...(flappingCount > 0 ? [`${flappingCount} flapping`] : []),
+    ].join(" · ");
   }
 
   const modeEl = $("obs-sweep-mode");
@@ -578,6 +644,7 @@ function renderRulesTable() {
         <td>
           <div class="mono"><strong>${escapeHtml(r.service)}</strong></div>
           <div class="helper-text">${escapeHtml(r.ruleText)}</div>
+          ${ruleTagsHtml(r)}
         </td>
         <td class="mono">${escapeHtml(r.source)}</td>
         <td class="mono">${escapeHtml(r.trendText || "-")}</td>
@@ -590,7 +657,7 @@ function renderRulesTable() {
             <button type="button" class="btn btn-primary btn-sm" data-obs-action="investigate" data-rule-id="${escapeHtml(
               r.id
             )}" data-service="${r.kind === "alert" ? "" : escapeHtml(r.service)}" data-symptom="${escapeHtml(
-        r.symptom || r.ruleText
+        ruleSymptom(r)
       )}">Investigate</button>
             ${chatBtn}
             <button type="button" class="btn btn-secondary btn-sm" data-obs-action="${muteAction}" data-rule-id="${escapeHtml(
@@ -1032,7 +1099,7 @@ async function handleAutoTriggers(eligibleRules) {
         service: rule.kind === "k8s" ? rule.service : undefined,
         org: obsState.scope.org || undefined,
         since: "2h",
-        symptom: rule.symptom || rule.ruleText,
+        symptom: ruleSymptom(rule),
       });
 
       fetch(`/api/chat/sessions/${encodeURIComponent(created.id)}/turn`, {

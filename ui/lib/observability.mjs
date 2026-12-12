@@ -19,6 +19,16 @@ export const MAX_EVENT_POD_NAMES = 20;
 export const MAX_SERVICE_HEALTH_TARGETS = 100;
 export const SERVICE_HEALTH_BATCH_SIZE = 25;
 export const VALID_SERVICE_WINDOWS = new Set(["5m", "15m", "1h"]);
+/** A rule firing this long without a break is chronic: known, not news. */
+export const CHRONIC_FIRING_MS = 24 * 60 * 60 * 1000;
+/** A rule that started firing this many times within FLAP_WINDOW_MS is flapping. */
+export const FLAP_MIN_STARTS = 3;
+export const FLAP_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** Deploys are read this far back, and count as related when created up to this long before a rule fired. */
+export const DEPLOY_LOOKBACK_HOURS = 6;
+export const DEPLOY_BEFORE_FIRING_MS = 2 * 60 * 60 * 1000;
+/** Slack after the firing start, since a Kubernetes rule's start comes from the event time. */
+const DEPLOY_AFTER_FIRING_MS = 15 * 60 * 1000;
 export const INFRA_SIDECAR_CONTAINERS = new Set([
   "pod",
   "envoy",
@@ -603,6 +613,68 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
   }
 
   return { kubeEvents, redis, grafanaAlerts, errors, gaps, noDataNamespaces };
+}
+
+/**
+ * New Deployment ReplicaSets (deploys and rollbacks) in the namespaces, newest within the lookback.
+ * One query; callers only ask for namespaces with active rules.
+ * @param {any} grafanaClient
+ * @param {{ org?: string, namespaces?: string[], lookbackHours?: number }} opts
+ * @returns {Promise<{ deploys: Array<{ namespace: string, deployment: string, replicaset: string, createdAt: string }>, error: string }>}
+ */
+export async function collectRecentDeploys(grafanaClient, opts = {}) {
+  const namespaces = normalizeIdentifierList(opts.namespaces).filter((ns) => ns !== "-");
+  if (!grafanaClient || namespaces.length === 0) return { deploys: [], error: "" };
+  const hours = Number(opts.lookbackHours) > 0 ? Number(opts.lookbackHours) : DEPLOY_LOOKBACK_HOURS;
+  const nsRe = escapePromRegex(namespaces);
+  const query = `max by (namespace, replicaset, owner_name) (kube_replicaset_created{namespace=~"${nsRe}"} * on (namespace, replicaset) group_left (owner_name) max by (namespace, replicaset, owner_name) (kube_replicaset_owner{namespace=~"${nsRe}", owner_kind="Deployment"})) > time() - ${Math.round(hours * 3600)}`;
+  try {
+    const resp = await grafanaClient.queryPrometheus({ org: opts.org ? String(opts.org).trim() : undefined, query });
+    const deploys = extractPromVector(resp)
+      .filter(({ metric, value }) => metric.owner_name && value > 1_000_000_000)
+      .map(({ metric, value }) => ({
+        namespace: metric.namespace || "",
+        deployment: metric.owner_name,
+        replicaset: metric.replicaset || "",
+        createdAt: new Date(Math.round(value) * 1000).toISOString(),
+      }));
+    return { deploys, error: "" };
+  } catch (err) {
+    return { deploys: [], error: reasonText(err) };
+  }
+}
+
+/**
+ * Tie each active Kubernetes-scoped rule (firing, investigating, or warming) to the newest deploy
+ * of its workload created from 2h before it fired (or now, while warming) to shortly after.
+ * A Deployment matches a rule's service by name or as "<service>-...". Other rules lose any old annotation.
+ * @param {any[]} rules
+ * @param {Array<{ namespace: string, deployment: string, replicaset: string, createdAt: string }>} deploys
+ * @param {number} nowMs
+ */
+export function annotateRecentDeploys(rules, deploys, nowMs) {
+  for (const rule of rules) {
+    delete rule.recentDeploy;
+    const active =
+      rule.state === "FIRING" || rule.state === "INVESTIGATING" || Number(rule.consecutiveSweeps || 0) > 0;
+    if (!active || rule.scopeKind !== "ns") continue;
+    const firingMs = Date.parse(rule.firingSince || "");
+    const startMs = Number.isFinite(firingMs) ? firingMs : nowMs;
+    const fromMs = startMs - DEPLOY_BEFORE_FIRING_MS;
+    const toMs = Math.min(nowMs, startMs + DEPLOY_AFTER_FIRING_MS);
+    const service = String(rule.service || "");
+    let best = null;
+    for (const d of deploys) {
+      if (d.namespace !== rule.scope) continue;
+      if (d.deployment !== service && !d.deployment.startsWith(`${service}-`)) continue;
+      const t = Date.parse(d.createdAt);
+      if (!(t >= fromMs && t <= toMs)) continue;
+      if (!best || t > Date.parse(best.createdAt)) best = d;
+    }
+    if (best) {
+      rule.recentDeploy = { deployment: best.deployment, replicaset: best.replicaset, createdAt: best.createdAt };
+    }
+  }
 }
 
 /**
@@ -1625,11 +1697,23 @@ export function evaluateSweep({
     const inCooldown = Boolean(
       lastTriggeredAt && nowMs - lastTriggeredAt < cooldownMs
     );
+    // Fire starts in the last day: OK -> FIRING transitions, not a held or muted rule firing on.
+    const startsSoFar = (Array.isArray(prev.fireStarts) ? prev.fireStarts : [])
+      .map(Number)
+      .filter((t) => Number.isFinite(t) && nowMs - t < FLAP_WINDOW_MS);
+    const startedNow =
+      nextState === "FIRING" &&
+      prev.state !== "FIRING" &&
+      prev.state !== "INVESTIGATING" &&
+      prev.state !== "MUTED";
+    const fireStarts = startedNow ? [...startsSoFar, nowMs] : startsSoFar;
+    const flapping = fireStarts.length >= FLAP_MIN_STARTS;
     const eligibleForAi =
       nextState === "FIRING" &&
       prev.state !== "FIRING" &&
       prev.state !== "INVESTIGATING" &&
-      !inCooldown;
+      !inCooldown &&
+      !flapping;
 
     let cooldownNote = "Ready";
     if (isMuted) {
@@ -1651,6 +1735,8 @@ export function evaluateSweep({
       cooldownNote = `Cooldown ${minsLeft}m left`;
     } else if (c.breached && consecutiveSweeps < c.requiredSweeps) {
       cooldownNote = `Warming (${consecutiveSweeps}/${c.requiredSweeps} sweeps)`;
+    } else if (nextState === "FIRING" && flapping) {
+      cooldownNote = `Flapping (${fireStarts.length} starts in 24h): AI trigger suppressed`;
     } else if (nextState === "FIRING") {
       cooldownNote = "Eligible for AI trigger";
     } else {
@@ -1699,6 +1785,12 @@ export function evaluateSweep({
       symptom: c.symptom,
       dataStatus,
       dataNote,
+      fireStarts,
+      flapping,
+      chronic:
+        (nextState === "FIRING" || nextState === "INVESTIGATING") &&
+        Boolean(firingSince) &&
+        nowMs - Date.parse(String(firingSince)) >= CHRONIC_FIRING_MS,
     };
 
     nextRulesById[c.id] = record;

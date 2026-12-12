@@ -2794,6 +2794,13 @@ details.drawer[open] > summary {
   font-weight: 600;
 }
 
+.obs-rule-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.3rem;
+}
+
 /* Kube Event Timeline */
 .kt-head-actions {
   display: flex;

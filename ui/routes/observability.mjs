@@ -11,8 +11,10 @@ import {
   INFRA_SIDECAR_CONTAINERS,
   MIN_SWEEP_GAP_MS,
   VALID_WATCH_KINDS,
+  annotateRecentDeploys,
   collectGcpSignals,
   collectGrafanaSignals,
+  collectRecentDeploys,
   collectServiceHealthSignals,
   escapePromRegex,
   evaluateSweep,
@@ -225,8 +227,9 @@ export function createObservabilityRoutes(ctx) {
     const sig = watchState.lastSignals || {};
     const rules = Object.values(watchState.rulesById || {}).sort((a, b) => {
       const rank = { FIRING: 0, INVESTIGATING: 1, MUTED: 2, NO_DATA: 3, OK: 4 };
-      const ra = rank[a?.state] ?? 9;
-      const rb = rank[b?.state] ?? 9;
+      // New problems first: chronic (long known) firing rules sort after fresh ones.
+      const ra = (rank[a?.state] ?? 9) + (a?.chronic ? 0.5 : 0);
+      const rb = (rank[b?.state] ?? 9) + (b?.chronic ? 0.5 : 0);
       if (ra !== rb) return ra - rb;
       return String(a?.service || "").localeCompare(String(b?.service || ""));
     });
@@ -289,132 +292,162 @@ export function createObservabilityRoutes(ctx) {
     let gcpResult = { pubsub: [], sql: [], errors: [], gaps: [] };
 
     const tasks = [];
+    /** Kept open after the signal reads for the deploy lookup; closed at the end of the sweep. @type {any} */
+    let gClient;
 
-    if (isCore || serviceTargets.length > 0) {
-      tasks.push(
-        (async () => {
-          let gClient;
-          try {
-            const gEnv = getGrafanaEnv(installDir, env).env;
-            gClient = await clients.createGrafana(gEnv);
-            const org = effectiveScope.org || undefined;
-            if (isCore) {
-              grafanaResult = await collectGrafanaSignals(gClient, {
-                org,
-                namespaces: effectiveScope.namespaces,
-              });
-              errors.push(...grafanaResult.errors);
+    try {
+      if (isCore || serviceTargets.length > 0) {
+        tasks.push(
+          (async () => {
+            try {
+              const gEnv = getGrafanaEnv(installDir, env).env;
+              gClient = await clients.createGrafana(gEnv);
+              const org = effectiveScope.org || undefined;
+              if (isCore) {
+                grafanaResult = await collectGrafanaSignals(gClient, {
+                  org,
+                  namespaces: effectiveScope.namespaces,
+                });
+                errors.push(...grafanaResult.errors);
+              }
+              if (isServices && serviceTargets.length > 0) {
+                svcHealthResult = await collectServiceHealthSignals(gClient, {
+                  org,
+                  services: serviceTargets,
+                  namespaces: effectiveScope.namespaces,
+                  window: effectiveScope.serviceHealthWindow,
+                  environments: effectiveScope.environments,
+                  httpMetrics: effectiveScope.httpMetrics,
+                });
+                errors.push(...svcHealthResult.errors);
+              }
+            } catch (err) {
+              if ((isCore && effectiveScope.namespaces.length > 0) || (isServices && serviceTargets.length > 0)) {
+                const message = err instanceof Error ? err.message : String(err);
+                errors.push(`${isServices ? "Service Health" : "Grafana"} sweep skipped: ${message}`);
+                skippedGaps.push({ source: "grafana", status: "failed", detail: message.slice(0, 300) });
+              }
             }
-            if (isServices && serviceTargets.length > 0) {
-              svcHealthResult = await collectServiceHealthSignals(gClient, {
-                org,
-                services: serviceTargets,
-                namespaces: effectiveScope.namespaces,
-                window: effectiveScope.serviceHealthWindow,
-                environments: effectiveScope.environments,
-                httpMetrics: effectiveScope.httpMetrics,
+          })()
+        );
+      }
+
+      if (isCore && effectiveScope.gcpProjects.length > 0) {
+        tasks.push(
+          (async () => {
+            try {
+              const gcpClient = await clients.createGcpClient();
+              gcpResult = await collectGcpSignals(gcpClient, {
+                gcpProjects: effectiveScope.gcpProjects,
               });
-              errors.push(...svcHealthResult.errors);
-            }
-          } catch (err) {
-            if ((isCore && effectiveScope.namespaces.length > 0) || (isServices && serviceTargets.length > 0)) {
+              errors.push(...gcpResult.errors);
+            } catch (err) {
               const message = err instanceof Error ? err.message : String(err);
-              errors.push(`${isServices ? "Service Health" : "Grafana"} sweep skipped: ${message}`);
-              skippedGaps.push({ source: "grafana", status: "failed", detail: message.slice(0, 300) });
+              errors.push(`GCP sweep skipped: ${message}`);
+              skippedGaps.push({ source: "gcp", status: "failed", detail: message.slice(0, 300) });
             }
-          } finally {
-            gClient?.close?.();
-          }
-        })()
+          })()
+        );
+      }
+
+      await Promise.all(tasks);
+
+      const nowMs = nowFn();
+      const prevState = readWatchState();
+      const prevSig = prevState.lastSignals || {};
+      const coreGaps = isCore ? [...grafanaResult.gaps, ...gcpResult.gaps, ...skippedGaps] : [];
+      const serviceGaps = isServices ? [...svcHealthResult.gaps, ...skippedGaps] : [];
+      const evaluated = evaluateSweep({
+        prevState,
+        includeCore: isCore,
+        includeServiceHealth: isServices,
+        signals: {
+          kubeEvents: grafanaResult.kubeEvents,
+          redis: grafanaResult.redis,
+          grafanaAlerts: grafanaResult.grafanaAlerts,
+          pubsub: gcpResult.pubsub,
+          sql: gcpResult.sql,
+          serviceHealth: svcHealthResult.services,
+          coreGaps,
+          serviceGaps,
+        },
+        nowMs,
+        // Persistence needs breached sweeps at least half an interval apart, so manual
+        // "Sweep Now" clicks or a sweep right after saving scope cannot fire a rule early.
+        minSweepGapMs: Math.max(
+          MIN_SWEEP_GAP_MS,
+          Math.trunc((effectiveScope.intervalSec * 1000) / 2)
+        ),
+      });
+
+      // Recent deploys for the rules this sweep evaluated, read only when one of them is active.
+      const inTrack = (/** @type {any} */ r) =>
+        r.kind === "service" || String(r.id).startsWith("svc:") ? isServices : isCore;
+      const trackRules = evaluated.rules.filter(inTrack);
+      const activeNamespaces = new Set(
+        trackRules
+          .filter(
+            (r) =>
+              r.scopeKind === "ns" &&
+              r.scope &&
+              r.scope !== "-" &&
+              (r.state === "FIRING" || r.state === "INVESTIGATING" || Number(r.consecutiveSweeps || 0) > 0)
+          )
+          .map((r) => r.scope)
       );
+      if (activeNamespaces.size === 0) {
+        annotateRecentDeploys(trackRules, [], nowMs);
+      } else if (gClient) {
+        const { deploys, error } = await collectRecentDeploys(gClient, {
+          org: effectiveScope.org || undefined,
+          namespaces: Array.from(activeNamespaces),
+        });
+        if (error) errors.push(`Grafana PromQL (recent deploys): ${error}`);
+        else annotateRecentDeploys(trackRules, deploys, nowMs);
+      }
+
+      // Keep errors per track so a core sweep does not erase Service Health errors and vice versa.
+      const coreErrors = isCore
+        ? errors
+        : Array.isArray(prevSig.coreErrors)
+        ? prevSig.coreErrors
+        : [];
+      const serviceErrors = isServices
+        ? errors
+        : Array.isArray(prevSig.serviceErrors)
+        ? prevSig.serviceErrors
+        : [];
+      const nextWatchState = {
+        ...evaluated.nextState,
+        lastSignals: {
+          kubeEvents: isCore ? evaluated.kubeEvents : Array.isArray(prevSig.kubeEvents) ? prevSig.kubeEvents : [],
+          pubsub: isCore ? evaluated.pubsub : Array.isArray(prevSig.pubsub) ? prevSig.pubsub : [],
+          sql: isCore ? evaluated.sql : Array.isArray(prevSig.sql) ? prevSig.sql : [],
+          redis: isCore ? evaluated.redis : Array.isArray(prevSig.redis) ? prevSig.redis : [],
+          serviceHealth: isServices
+            ? evaluated.serviceHealth
+            : Array.isArray(prevSig.serviceHealth)
+            ? prevSig.serviceHealth
+            : [],
+          coreErrors,
+          serviceErrors,
+          errors: [...coreErrors, ...serviceErrors],
+          coreGaps: isCore ? coreGaps : Array.isArray(prevSig.coreGaps) ? prevSig.coreGaps : [],
+          serviceGaps: isServices ? serviceGaps : Array.isArray(prevSig.serviceGaps) ? prevSig.serviceGaps : [],
+          noDataNamespaces: isCore
+            ? grafanaResult.noDataNamespaces
+            : Array.isArray(prevSig.noDataNamespaces)
+            ? prevSig.noDataNamespaces
+            : [],
+        },
+      };
+      writeWatchState(nextWatchState);
+      return buildSnapshotPayload(nextWatchState, {
+        newlyEligibleRules: evaluated.newlyEligibleRules,
+      });
+    } finally {
+      gClient?.close?.();
     }
-
-    if (isCore && effectiveScope.gcpProjects.length > 0) {
-      tasks.push(
-        (async () => {
-          try {
-            const gcpClient = await clients.createGcpClient();
-            gcpResult = await collectGcpSignals(gcpClient, {
-              gcpProjects: effectiveScope.gcpProjects,
-            });
-            errors.push(...gcpResult.errors);
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            errors.push(`GCP sweep skipped: ${message}`);
-            skippedGaps.push({ source: "gcp", status: "failed", detail: message.slice(0, 300) });
-          }
-        })()
-      );
-    }
-
-    await Promise.all(tasks);
-
-    const prevState = readWatchState();
-    const prevSig = prevState.lastSignals || {};
-    const coreGaps = isCore ? [...grafanaResult.gaps, ...gcpResult.gaps, ...skippedGaps] : [];
-    const serviceGaps = isServices ? [...svcHealthResult.gaps, ...skippedGaps] : [];
-    const evaluated = evaluateSweep({
-      prevState,
-      includeCore: isCore,
-      includeServiceHealth: isServices,
-      signals: {
-        kubeEvents: grafanaResult.kubeEvents,
-        redis: grafanaResult.redis,
-        grafanaAlerts: grafanaResult.grafanaAlerts,
-        pubsub: gcpResult.pubsub,
-        sql: gcpResult.sql,
-        serviceHealth: svcHealthResult.services,
-        coreGaps,
-        serviceGaps,
-      },
-      nowMs: nowFn(),
-      // Persistence needs breached sweeps at least half an interval apart, so manual
-      // "Sweep Now" clicks or a sweep right after saving scope cannot fire a rule early.
-      minSweepGapMs: Math.max(
-        MIN_SWEEP_GAP_MS,
-        Math.trunc((effectiveScope.intervalSec * 1000) / 2)
-      ),
-    });
-
-    // Keep errors per track so a core sweep does not erase Service Health errors and vice versa.
-    const coreErrors = isCore
-      ? errors
-      : Array.isArray(prevSig.coreErrors)
-      ? prevSig.coreErrors
-      : [];
-    const serviceErrors = isServices
-      ? errors
-      : Array.isArray(prevSig.serviceErrors)
-      ? prevSig.serviceErrors
-      : [];
-    const nextWatchState = {
-      ...evaluated.nextState,
-      lastSignals: {
-        kubeEvents: isCore ? evaluated.kubeEvents : Array.isArray(prevSig.kubeEvents) ? prevSig.kubeEvents : [],
-        pubsub: isCore ? evaluated.pubsub : Array.isArray(prevSig.pubsub) ? prevSig.pubsub : [],
-        sql: isCore ? evaluated.sql : Array.isArray(prevSig.sql) ? prevSig.sql : [],
-        redis: isCore ? evaluated.redis : Array.isArray(prevSig.redis) ? prevSig.redis : [],
-        serviceHealth: isServices
-          ? evaluated.serviceHealth
-          : Array.isArray(prevSig.serviceHealth)
-          ? prevSig.serviceHealth
-          : [],
-        coreErrors,
-        serviceErrors,
-        errors: [...coreErrors, ...serviceErrors],
-        coreGaps: isCore ? coreGaps : Array.isArray(prevSig.coreGaps) ? prevSig.coreGaps : [],
-        serviceGaps: isServices ? serviceGaps : Array.isArray(prevSig.serviceGaps) ? prevSig.serviceGaps : [],
-        noDataNamespaces: isCore
-          ? grafanaResult.noDataNamespaces
-          : Array.isArray(prevSig.noDataNamespaces)
-          ? prevSig.noDataNamespaces
-          : [],
-      },
-    };
-    writeWatchState(nextWatchState);
-    return buildSnapshotPayload(nextWatchState, {
-      newlyEligibleRules: evaluated.newlyEligibleRules,
-    });
   }
 
   /** @returns {Promise<boolean>} */

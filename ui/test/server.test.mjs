@@ -34,7 +34,9 @@ import {
 import { findEditedSinceDraft } from "../js/reviews.js";
 import { buildInvestigatePrompt, buildPostDeployPrompt } from "../js/post-deploy.js";
 import {
+  annotateRecentDeploys,
   collectGrafanaSignals,
+  collectRecentDeploys,
   collectServiceHealthSignals,
   evaluateSweep,
   isMemTrendBreached,
@@ -4395,6 +4397,172 @@ test("collectGrafanaSignals reports failed and partial queries and namespaces wi
   );
   assert.deepEqual(partialCount.noDataNamespaces, [], "partial pod counts must not claim a namespace is empty");
   assert.deepEqual(partialCount.gaps.map((g) => g.source), ["podCount"]);
+});
+
+test("evaluateSweep marks chronic and flapping rules and keeps flapping rules away from the AI trigger", () => {
+  const nowMs = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const hour = 3_600_000;
+  const signals = {
+    kubeEvents: [
+      { kind: "ReplicaFailure", namespace: "pay-prod", workload: "api", pod: "api", details: "ReplicaFailure" },
+      { kind: "ReplicaFailure", namespace: "pay-prod", workload: "web", pod: "web", details: "ReplicaFailure" },
+      { kind: "ReplicaFailure", namespace: "pay-prod", workload: "new", pod: "new", details: "ReplicaFailure" },
+    ],
+  };
+  const prevState = {
+    sweepNumber: 10,
+    rulesById: {
+      // Firing for 25 hours without a break.
+      "k8s:pay-prod:api:ReplicaFailure": {
+        id: "k8s:pay-prod:api:ReplicaFailure",
+        state: "FIRING",
+        consecutiveSweeps: 5,
+        lastCountedAt: nowMs - 5 * 60_000,
+        firingSince: new Date(nowMs - 25 * hour).toISOString(),
+        fireStarts: [nowMs - 25 * hour],
+        history: [1, 1],
+      },
+      // Resolved after firing twice today; firing again now is its third start.
+      "k8s:pay-prod:web:ReplicaFailure": {
+        id: "k8s:pay-prod:web:ReplicaFailure",
+        state: "OK",
+        consecutiveSweeps: 0,
+        fireStarts: [nowMs - 30 * hour, nowMs - 6 * hour, nowMs - 2 * hour],
+        history: [1, 0],
+      },
+    },
+  };
+  const out = evaluateSweep({ prevState, signals, nowMs, includeServiceHealth: false });
+  const byId = out.nextState.rulesById;
+
+  const api = byId["k8s:pay-prod:api:ReplicaFailure"];
+  assert.equal(api.state, "FIRING");
+  assert.equal(api.chronic, true);
+  assert.equal(api.flapping, false);
+  assert.deepEqual(api.fireStarts, [], "starts older than 24h are dropped");
+
+  const web = byId["k8s:pay-prod:web:ReplicaFailure"];
+  assert.equal(web.state, "FIRING");
+  assert.equal(web.flapping, true);
+  assert.equal(web.chronic, false);
+  assert.deepEqual(web.fireStarts, [nowMs - 6 * hour, nowMs - 2 * hour, nowMs]);
+  assert.equal(web.eligibleForAi, false);
+  assert.match(web.cooldownNote, /Flapping \(3 starts in 24h\)/);
+
+  const fresh = byId["k8s:pay-prod:new:ReplicaFailure"];
+  assert.equal(fresh.state, "FIRING");
+  assert.equal(fresh.flapping, false);
+  assert.equal(fresh.chronic, false);
+  assert.equal(fresh.eligibleForAi, true);
+  assert.deepEqual(out.newlyEligibleRules.map((r) => r.id), ["k8s:pay-prod:new:ReplicaFailure"]);
+});
+
+test("collectRecentDeploys reads new Deployment ReplicaSets and annotateRecentDeploys ties them to active rules", async () => {
+  const nowMs = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const sec = (minAgo) => String(Math.floor((nowMs - minAgo * 60_000) / 1000));
+  /** @type {string[]} */
+  const queries = [];
+  const client = {
+    queryPrometheus: async ({ query }) => {
+      queries.push(query);
+      return {
+        data: {
+          result: [
+            { metric: { namespace: "pay-prod", owner_name: "api", replicaset: "api-7d9f8b6c5d" }, value: [1, sec(50)] },
+            { metric: { namespace: "pay-prod", owner_name: "api", replicaset: "api-5c6d7e8f9a" }, value: [1, sec(200)] },
+            { metric: { namespace: "pay-prod", owner_name: "mmdw-deployment", replicaset: "mmdw-deployment-6b7c8d" }, value: [1, sec(10)] },
+            { metric: { namespace: "orders-prod", owner_name: "api", replicaset: "api-1a2b3c" }, value: [1, sec(5)] },
+          ],
+        },
+      };
+    },
+  };
+  const found = await collectRecentDeploys(client, { namespaces: ["pay-prod", "orders-prod"], lookbackHours: 6 });
+  assert.equal(found.error, "");
+  assert.equal(queries.length, 1);
+  assert.match(queries[0], /kube_replicaset_created\{namespace=~"pay-prod\|orders-prod"\}/);
+  assert.match(queries[0], /owner_kind="Deployment"/);
+  assert.match(queries[0], /> time\(\) - 21600$/);
+  assert.equal(found.deploys.length, 4);
+
+  const rules = [
+    { id: "k8s:pay-prod:api:Restart", service: "api", scope: "pay-prod", scopeKind: "ns", state: "FIRING", consecutiveSweeps: 2, firingSince: new Date(nowMs - 30 * 60_000).toISOString() },
+    { id: "svc:pay-prod:mmdw:5xx", service: "mmdw", scope: "pay-prod", scopeKind: "ns", state: "OK", consecutiveSweeps: 1, firingSince: null },
+    { id: "svc:pay-prod:billing:cpu", service: "billing", scope: "pay-prod", scopeKind: "ns", state: "FIRING", consecutiveSweeps: 3, firingSince: new Date(nowMs - 30 * 60_000).toISOString() },
+    { id: "k8s:pay-prod:old:Restart", service: "api", scope: "pay-prod", scopeKind: "ns", state: "FIRING", consecutiveSweeps: 2, firingSince: new Date(nowMs - 5 * 3_600_000).toISOString() },
+    { id: "svc:pay-prod:api:mem", service: "api", scope: "pay-prod", scopeKind: "ns", state: "OK", consecutiveSweeps: 0, recentDeploy: { deployment: "stale" } },
+    { id: "pubsub:proj:sub", service: "sub", scope: "proj", scopeKind: "project", state: "FIRING", consecutiveSweeps: 2 },
+  ];
+  annotateRecentDeploys(rules, found.deploys, nowMs);
+  assert.deepEqual(rules[0].recentDeploy, {
+    deployment: "api",
+    replicaset: "api-7d9f8b6c5d",
+    createdAt: new Date(Math.floor((nowMs - 50 * 60_000) / 1000) * 1000).toISOString(),
+  });
+  assert.equal(rules[1].recentDeploy.deployment, "mmdw-deployment", "a warming rule matches <service>-* Deployments");
+  assert.equal(rules[2].recentDeploy, undefined);
+  assert.equal(rules[3].recentDeploy, undefined, "deploys more than 2h before firing started are not related");
+  assert.equal(rules[4].recentDeploy, undefined, "inactive rules lose an old annotation");
+  assert.equal(rules[5].recentDeploy, undefined);
+
+  const failing = await collectRecentDeploys(
+    { queryPrometheus: async () => { throw new Error("timeout"); } },
+    { namespaces: ["pay-prod"] }
+  );
+  assert.deepEqual(failing, { deploys: [], error: "timeout" });
+  assert.deepEqual(await collectRecentDeploys(client, { namespaces: [] }), { deploys: [], error: "" });
+});
+
+test("a sweep looks up recent deploys only when Kubernetes-scoped rules are active", async () => {
+  const fx = setupFixture();
+  try {
+    fs.writeFileSync(
+      path.join(fx.installDir, "mcp_config.json"),
+      JSON.stringify({ mcpServers: { "xtack-grafana": { env: { GRAFANA_URL: "https://grafana.example.com", GRAFANA_TOKEN: "glsa_test" } } } })
+    );
+    let crashing = true;
+    /** @type {string[]} */
+    const queries = [];
+    const handler = createAppHandler({
+      repoDir: fx.repoDir,
+      uiDir: REAL_UI_DIR,
+      installDir: fx.installDir,
+      arcrcPath: fx.arcrcPath,
+      homeDir: fx.root,
+      env: {},
+      grafanaClientFactory: () => ({
+        listAlerts: async () => [],
+        queryPrometheus: async ({ query }) => {
+          queries.push(query);
+          if (query.includes("waiting_reason") && crashing) {
+            return { data: { result: [{ metric: { namespace: "pay-prod", pod: "api-7d9f8b6c5d-aaaaa", container: "api", reason: "CrashLoopBackOff" }, value: [1, "1"] }] } };
+          }
+          if (query.includes("kube_replicaset_created")) {
+            return { data: { result: [{ metric: { namespace: "pay-prod", owner_name: "api", replicaset: "api-7d9f8b6c5d" }, value: [1, String(Math.floor(Date.now() / 1000) - 600)] }] } };
+          }
+          if (query.includes("kube_pod_info")) return { data: { result: [{ metric: { namespace: "pay-prod" }, value: [1, "3"] }] } };
+          return { data: { result: [] } };
+        },
+        close() {},
+      }),
+    });
+    assert.equal((await invoke(handler, "PUT", "/api/observability/config", { namespaces: ["pay-prod"] })).status, 200);
+
+    const sweep = await invoke(handler, "POST", "/api/observability/sweep", {});
+    assert.equal(sweep.status, 200);
+    const rule = sweep.json().rules.find((r) => r.id === "k8s:pay-prod:api:CrashLoopBackOff");
+    assert.equal(rule.state, "FIRING");
+    assert.equal(rule.recentDeploy.replicaset, "api-7d9f8b6c5d");
+    assert.equal(queries.filter((q) => q.includes("kube_replicaset_created")).length, 1);
+
+    crashing = false;
+    queries.length = 0;
+    const quiet = await invoke(handler, "POST", "/api/observability/sweep", {});
+    assert.equal(quiet.status, 200);
+    assert.equal(queries.filter((q) => q.includes("kube_replicaset_created")).length, 0, "no active rules, no deploy query");
+  } finally {
+    fs.rmSync(fx.root, { recursive: true, force: true });
+  }
 });
 
 test("evaluateSweep holds rules whose source query failed or was partial instead of resolving them", () => {
