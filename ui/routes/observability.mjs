@@ -26,13 +26,14 @@ import {
   KUBE_TIMELINE_MAX_SNAPSHOTS,
   KUBE_TIMELINE_MIN_REFRESH_MS,
   KUBE_TIMELINE_STALE_AFTER_MS,
-  TIMELINE_ENVS,
   TIMELINE_KINDS,
   TIMELINE_RANGE_HOURS,
+  applyEnvironments,
   collectKubeTimeline,
   normalizeTimelineFilters,
   timelineFilterKey,
 } from "../lib/kube-timeline.mjs";
+import { DEFAULT_ENVIRONMENT_RULES } from "../lib/environments.mjs";
 import {
   PUBSUB_HIGH_BACKLOG,
   PUBSUB_INVENTORY_MIN_REFRESH_MS,
@@ -152,13 +153,18 @@ export function createObservabilityRoutes(ctx) {
   }
 
   /** @param {ReturnType<typeof normalizeTimelineFilters>} filters @param {string} key */
-  async function refreshTimeline(filters, key) {
+  /**
+   * @param {ReturnType<typeof normalizeTimelineFilters>} filters
+   * @param {string} key
+   * @param {unknown} environments
+   */
+  async function refreshTimeline(filters, key, environments) {
     let gClient;
     try {
       const gEnv = getGrafanaEnv(installDir, env).env;
       gClient = await clients.createGrafana(gEnv);
       const nowMs = nowFn();
-      const result = await collectKubeTimeline(gClient, filters, { nowMs });
+      const result = await collectKubeTimeline(gClient, filters, { nowMs, environments });
       const snapshot = {
         key,
         filters,
@@ -296,6 +302,7 @@ export function createObservabilityRoutes(ctx) {
                 services: serviceTargets,
                 namespaces: effectiveScope.namespaces,
                 window: effectiveScope.serviceHealthWindow,
+                environments: effectiveScope.environments,
               });
               errors.push(...svcHealthResult.errors);
             }
@@ -395,7 +402,7 @@ export function createObservabilityRoutes(ctx) {
   return async function handle(req, res, { method, pathname, reqUrl }) {
     if (method === "GET" && pathname === "/api/observability/config") {
       const { scope, watchlist } = getScopeAndWatchlist();
-      return sendJson(res, 200, { scope, watchlist });
+      return sendJson(res, 200, { scope, watchlist, defaultEnvironments: DEFAULT_ENVIRONMENT_RULES });
     }
 
     if (method === "PUT" && pathname === "/api/observability/config") {
@@ -648,7 +655,7 @@ export function createObservabilityRoutes(ctx) {
         orgs,
         defaults,
         kinds: TIMELINE_KINDS,
-        envs: TIMELINE_ENVS,
+        environments: scope.environments.map((r) => r.name),
         rangeHours: TIMELINE_RANGE_HOURS,
         minRefreshMs: KUBE_TIMELINE_MIN_REFRESH_MS,
         errors,
@@ -660,6 +667,12 @@ export function createObservabilityRoutes(ctx) {
       const { scope } = getScopeAndWatchlist();
       const filters = normalizeTimelineFilters(body?.filters, scope.org);
       const key = timelineFilterKey(filters);
+      // Rows are re-tagged with the current environment rules, so editing them needs no refresh.
+      /** @param {any} snap */
+      const tagged = (snap) =>
+        snap
+          ? { ...snap, rows: applyEnvironments((snap.rows || []).map((r) => ({ ...r })), scope.environments) }
+          : snap;
       const cached = readTimelineStore().snapshots[key] || null;
       const ageMs = cached ? nowFn() - Date.parse(cached.fetchedAt || "") : Infinity;
       const wantsRefresh = body?.refresh === true;
@@ -667,21 +680,21 @@ export function createObservabilityRoutes(ctx) {
       if (!wantsRefresh || (cached && ageMs < KUBE_TIMELINE_MIN_REFRESH_MS)) {
         return sendJson(res, 200, {
           filters,
-          snapshot: cached,
+          snapshot: tagged(cached),
           throttled: wantsRefresh,
           nextRefreshInMs: cached ? Math.max(0, KUBE_TIMELINE_MIN_REFRESH_MS - ageMs) : 0,
         });
       }
       let pending = inFlightTimelines.get(key);
       if (!pending) {
-        pending = refreshTimeline(filters, key).finally(() => inFlightTimelines.delete(key));
+        pending = refreshTimeline(filters, key, scope.environments).finally(() => inFlightTimelines.delete(key));
         inFlightTimelines.set(key, pending);
       }
       try {
         const snapshot = await pending;
         return sendJson(res, 200, {
           filters,
-          snapshot,
+          snapshot: tagged(snapshot),
           throttled: false,
           nextRefreshInMs: KUBE_TIMELINE_MIN_REFRESH_MS,
         });
@@ -689,7 +702,7 @@ export function createObservabilityRoutes(ctx) {
         return sendJson(res, 502, {
           error: `Kube timeline refresh failed: ${err instanceof Error ? err.message : String(err)}`,
           filters,
-          snapshot: cached,
+          snapshot: tagged(cached),
         });
       }
     }

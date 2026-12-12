@@ -1,4 +1,5 @@
 // @ts-check
+import { createEnvironmentClassifier, normalizeEnvironmentRules } from "./environments.mjs";
 
 export const VALID_WATCH_KINDS = new Set(["k8s", "pubsub", "sql", "redis"]);
 export const VALID_IDENTIFIER_RE = /^[a-zA-Z0-9._-]+$/;
@@ -140,6 +141,7 @@ export function normalizeScope(raw, fallbackOrg = "") {
     intervalSec,
     adaptiveOnFiring: src.adaptiveOnFiring === true,
     autoTriggerAi: src.autoTriggerAi === true,
+    environments: normalizeEnvironmentRules(src.environments),
   };
 }
 
@@ -156,18 +158,6 @@ export function resolveServiceHealthTargets(scope, watchlist = []) {
     .filter((w) => w?.kind === "k8s" && w?.name)
     .map((w) => w.name);
   return normalizeIdentifierList(k8sWatched).slice(0, MAX_SERVICE_HEALTH_TARGETS);
-}
-
-/**
- * Infer Kubernetes deployment environment label (`prod`, `stg`, `sandbox`, `dev`) from namespace.
- * @param {string} namespace
- */
-export function inferEnvFromNamespace(namespace) {
-  const ns = String(namespace || "").toLowerCase();
-  if (ns.endsWith("-stg") || ns.includes("-staging")) return "stg";
-  if (ns.endsWith("-sandbox") || ns.endsWith("-sbx")) return "sandbox";
-  if (ns.endsWith("-dev")) return "dev";
-  return "prod";
 }
 
 /**
@@ -589,10 +579,13 @@ export async function runWithConcurrency(tasks, limit = 3) {
  * Fetch per-service Golden Signals (Restarts, RPS, 5xx, 4xx, CPU %, Memory %, Throttle %,
  * p95/p99 latency) strictly for explicitly selected services (never scanning whole clusters).
  * @param {any} grafanaClient
- * @param {{ org?: string, services?: string[], namespaces?: string[], window?: string, concurrency?: number, batchSize?: number }} opts
+ * Envoy series are joined to namespace rows by environment: the configured environment rules
+ * name each namespace, and those names must match the Envoy `environment` label values.
+ * @param {{ org?: string, services?: string[], namespaces?: string[], window?: string, concurrency?: number, batchSize?: number, environments?: unknown }} opts
  */
 export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
   const org = opts.org ? String(opts.org).trim() : undefined;
+  const classifyEnv = createEnvironmentClassifier(opts.environments);
   const services = normalizeIdentifierList(opts.services).slice(
     0,
     MAX_SERVICE_HEALTH_TARGETS
@@ -618,9 +611,10 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
 
   const nsRe = escapePromRegex(namespaces);
   const nsClause = nsRe ? `, namespace=~"${nsRe}"` : "";
-  const envList = Array.from(
-    new Set(namespaces.map((ns) => inferEnvFromNamespace(ns)).filter(Boolean))
-  );
+  // Narrow the Envoy queries to the scoped namespaces' environments, unless one of them
+  // matches no rule (its traffic would otherwise be filtered out).
+  const scopedEnvs = namespaces.map((ns) => classifyEnv(ns));
+  const envList = scopedEnvs.includes("") ? [] : Array.from(new Set(scopedEnvs));
   const envClause =
     envList.length === 1
       ? `, environment="${envList[0]}"`
@@ -701,14 +695,16 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
 
   /** @type {Map<string, any>} */
   const svcMap = new Map();
-  const getRow = (namespace, service) => {
+  // Rows without a namespace ("-") hold Envoy traffic that matched no namespace row; they are
+  // kept apart per environment.
+  const getRow = (namespace, service, envName = "") => {
     const ns = String(namespace || "-").trim() || "-";
-    const key = `${ns}:${service}`;
+    const key = ns === "-" ? `-:${envName}:${service}` : `${ns}:${service}`;
     if (!svcMap.has(key)) {
       svcMap.set(key, {
         service,
         namespace: ns,
-        environment: ns === "-" ? "prod" : inferEnvFromNamespace(ns),
+        environment: ns === "-" ? envName : classifyEnv(ns),
         hasHttpMetrics: false,
         restarts6h: 0,
         rps: 0,
@@ -775,7 +771,7 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
   /** @type {Map<string, any>} */
   const envoyMap = new Map();
   const getEnvoy = (svc, envName) => {
-    const env = String(envName || "prod").trim() || "prod";
+    const env = String(envName || "").trim();
     const key = `${svc}:${env}`;
     if (!envoyMap.has(key)) {
       envoyMap.set(key, { service: svc, environment: env, rps: 0, err5xx: 0, err4xx: 0, p95: null, p99: null });
@@ -808,8 +804,8 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
     const targets =
       matchingRows.length > 0
         ? matchingRows
-        : namespaces.length === 0 && entry.environment === "prod"
-        ? [getRow("-", entry.service)]
+        : namespaces.length === 0
+        ? [getRow("-", entry.service, entry.environment)]
         : [];
     for (const row of targets) {
       row.hasHttpMetrics = true;

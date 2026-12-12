@@ -44,6 +44,7 @@ const obsState = {
     intervalSec: 300,
     adaptiveOnFiring: false,
     autoTriggerAi: false,
+    environments: /** @type {Array<{ name: string, namespacePattern: string }>} */ ([]),
   },
   watchlist: /** @type {any[]} */ ([]),
   rules: /** @type {any[]} */ ([]),
@@ -139,6 +140,56 @@ function watchButtonHtml(name, kind, scope) {
   )}" data-watch-kind="${escapeHtml(kind)}" data-watch-scope="${escapeHtml(
     scope
   )}">${label}</button>`;
+}
+
+const ENV_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$/;
+const MAX_ENV_RULES = 12;
+
+/** @param {Array<{ name: string, namespacePattern: string }> | undefined} rules */
+function formatEnvRules(rules) {
+  return (rules || []).map((r) => `${r.name}: ${r.namespacePattern}`).join("\n");
+}
+
+/**
+ * Parse "name: regex" lines from the Environments editor; the server re-validates.
+ * @param {string} text
+ */
+function parseEnvRules(text) {
+  /** @type {Array<{ name: string, namespacePattern: string }>} */
+  const rules = [];
+  /** @type {string[]} */
+  const errors = [];
+  const seen = new Set();
+  text.split("\n").forEach((raw, i) => {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) return;
+    const sep = line.indexOf(":");
+    const name = sep > 0 ? line.slice(0, sep).trim() : "";
+    const namespacePattern = sep > 0 ? line.slice(sep + 1).trim() : "";
+    const where = `Line ${i + 1}`;
+    if (!ENV_NAME_RE.test(name)) {
+      errors.push(`${where}: write it as "name: regex"; the name uses letters, digits, ".", "_" or "-" (max 32).`);
+      return;
+    }
+    if (name.toLowerCase() === "other" || seen.has(name.toLowerCase())) {
+      errors.push(`${where}: "${name}" is reserved or already used.`);
+      return;
+    }
+    if (!namespacePattern || namespacePattern.length > 200) {
+      errors.push(`${where}: the namespace regex is empty or longer than 200 characters.`);
+      return;
+    }
+    try {
+      new RegExp(namespacePattern, "i");
+    } catch (err) {
+      errors.push(`${where}: invalid regex (${err.message}).`);
+      return;
+    }
+    seen.add(name.toLowerCase());
+    rules.push({ name, namespacePattern });
+  });
+  if (rules.length > MAX_ENV_RULES) errors.push(`At most ${MAX_ENV_RULES} environments.`);
+  return { rules, errors };
 }
 
 function showObsBanner(kind, message) {
@@ -590,7 +641,7 @@ function renderServiceHealthInspector(row) {
   wrap.hidden = false;
   const svc = row.service;
   const ns = row.namespace && row.namespace !== "-" ? row.namespace : "<namespace>";
-  const env = row.environment || "prod";
+  const env = row.environment || "<environment>";
   const win = obsState.scope.serviceHealthWindow || "5m";
   if (badgeEl) badgeEl.textContent = `${ns} / ${svc} (${win})`;
   const envoyQ = `# RPS & Error Classes (Envoy)\nsum by (service, environment, envoy_response_code_class) (\n  rate(envoy_cluster_upstream_rq_xx{service="${svc}", environment="${env}"}[${win}])\n)\n\n# Latency p95 / p99 (ms)\nhistogram_quantile(0.95,\n  sum by (le) (rate(envoy_cluster_upstream_rq_time_bucket{service="${svc}", environment="${env}"}[${win}]))\n)`;
@@ -1403,8 +1454,24 @@ export function wireObservabilityEvents() {
     if (nsFilter) nsFilter.value = "";
     if (projFilter) projFilter.value = "";
     renderScopeModalChecklists();
+    const envsEl = /** @type {HTMLTextAreaElement | null} */ ($("obs-scope-envs"));
+    if (envsEl) envsEl.value = formatEnvRules(obsState.scope.environments);
+    const envsStatus = $("obs-scope-envs-status");
+    if (envsStatus) envsStatus.textContent = "";
     const modal = $("obs-scope-modal");
     if (modal) modal.hidden = false;
+  });
+
+  $("btn-obs-env-defaults")?.addEventListener("click", async () => {
+    const envsEl = /** @type {HTMLTextAreaElement | null} */ ($("obs-scope-envs"));
+    const envsStatus = $("obs-scope-envs-status");
+    try {
+      const res = await apiJson("/api/observability/config");
+      if (envsEl) envsEl.value = formatEnvRules(res.defaultEnvironments);
+      if (envsStatus) envsStatus.textContent = "Filled in; edit them to match your namespaces, then save.";
+    } catch (err) {
+      if (envsStatus) envsStatus.textContent = err.message;
+    }
   });
 
   $("obs-scope-ns-filter")?.addEventListener("input", (ev) => {
@@ -1463,6 +1530,14 @@ export function wireObservabilityEvents() {
       }
     }
 
+    const envsEl = /** @type {HTMLTextAreaElement | null} */ ($("obs-scope-envs"));
+    const envsStatus = $("obs-scope-envs-status");
+    const parsedEnvs = parseEnvRules(envsEl?.value || "");
+    if (parsedEnvs.errors.length > 0) {
+      if (envsStatus) envsStatus.textContent = parsedEnvs.errors.join(" ");
+      return;
+    }
+
     try {
       const res = await apiJson("/api/observability/config", {
         method: "PUT",
@@ -1472,9 +1547,11 @@ export function wireObservabilityEvents() {
           adaptiveOnFiring: adaptiveEl?.checked === true,
           namespaces,
           gcpProjects,
+          environments: parsedEnvs.rules,
         }),
       });
       obsState.scope = res.scope;
+      window.dispatchEvent(new CustomEvent("xtack:obs-scope-changed", { detail: { scope: res.scope } }));
       if (nsManual) nsManual.value = "";
       if (projManual) projManual.value = "";
       const modal = $("obs-scope-modal");

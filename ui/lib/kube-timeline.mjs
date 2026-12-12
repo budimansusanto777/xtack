@@ -7,11 +7,11 @@
 import {
   VALID_IDENTIFIER_RE,
   escapePromRegex,
-  inferEnvFromNamespace,
   resolveKubeWorkload,
   runWithConcurrency,
   workloadFromPod,
 } from "./observability.mjs";
+import { OTHER_ENVIRONMENT, createEnvironmentClassifier } from "./environments.mjs";
 
 export const TIMELINE_KINDS = [
   "restart",
@@ -25,7 +25,6 @@ export const TIMELINE_KINDS = [
 export const DEFAULT_TIMELINE_KINDS = ["restart", "cannotStart", "evicted", "failed", "unschedulable"];
 // Context kinds explain a restart (a rollout, a scale-down) but are not problems themselves.
 export const CONTEXT_TIMELINE_KINDS = new Set(["deploy", "autoscaler"]);
-export const TIMELINE_ENVS = ["prod", "stg", "sandbox", "dev"];
 export const TIMELINE_RANGE_HOURS = [1, 6, 24];
 export const KUBE_TIMELINE_MIN_REFRESH_MS = 60_000;
 export const KUBE_TIMELINE_STALE_AFTER_MS = 15 * 60_000;
@@ -76,7 +75,6 @@ export function normalizeTimelineFilters(raw, fallbackOrg = "") {
   const fallback = String(fallbackOrg || "").trim();
   if (orgs.length === 0 && fallback && ORG_RE.test(fallback)) orgs.push(fallback);
 
-  const envs = pickCanonical(src.envs, TIMELINE_ENVS);
   const kinds = pickCanonical(src.kinds, TIMELINE_KINDS);
   const rangeHours = TIMELINE_RANGE_HOURS.includes(Number(src.rangeHours))
     ? Number(src.rangeHours)
@@ -89,7 +87,6 @@ export function normalizeTimelineFilters(raw, fallbackOrg = "") {
   namespaces.sort((a, b) => a.localeCompare(b));
   return {
     orgs: orgs.slice(0, MAX_TIMELINE_ORGS),
-    envs: envs.length > 0 ? envs : ["prod"],
     rangeHours,
     kinds: kinds.length > 0 ? kinds : [...DEFAULT_TIMELINE_KINDS],
     namespaces,
@@ -103,7 +100,6 @@ export function normalizeTimelineFilters(raw, fallbackOrg = "") {
 export function timelineFilterKey(filters) {
   return JSON.stringify({
     orgs: [...filters.orgs].sort(),
-    envs: filters.envs,
     rangeHours: filters.rangeHours,
     kinds: filters.kinds,
     namespaces: filters.namespaces,
@@ -271,7 +267,7 @@ function buildRowsForOrg(org, results, filters) {
         context: CONTEXT_TIMELINE_KINDS.has(kind),
         org,
         namespace,
-        environment: inferEnvFromNamespace(namespace),
+        environment: OTHER_ENVIRONMENT,
         workload,
         time: null,
         count: 0,
@@ -351,10 +347,8 @@ function buildRowsForOrg(org, results, filters) {
     bumpTime(row, isoFromSeconds(value));
   }
 
-  const envs = new Set(filters.envs);
   const out = [];
   for (const row of rows.values()) {
-    if (!envs.has(row.environment)) continue;
     row.pods.sort((a, b) => (Date.parse(b.time || "") || 0) - (Date.parse(a.time || "") || 0) || a.pod.localeCompare(b.pod));
     const podCount = row.pods.length;
     const podsText = plural(podCount, "pod", "pods");
@@ -429,10 +423,23 @@ function rowLokiSelector(row) {
 }
 
 /**
+ * Tag each row with its environment from the current rules ("other" when none match). The
+ * environment filter is applied in the browser, so changing rules or the filter needs no new
+ * Grafana queries; saved snapshots are re-tagged when served.
+ * @param {any[]} rows
+ * @param {unknown} environments
+ */
+export function applyEnvironments(rows, environments) {
+  const classify = createEnvironmentClassifier(environments);
+  for (const row of rows) row.environment = classify(row.namespace) || OTHER_ENVIRONMENT;
+  return rows;
+}
+
+/**
  * Run the timeline queries for every selected org and group them into rows, newest first.
  * @param {any} grafanaClient
  * @param {ReturnType<typeof normalizeTimelineFilters>} filters
- * @param {{ nowMs: number, concurrency?: number }} opts
+ * @param {{ nowMs: number, concurrency?: number, environments?: unknown }} opts
  */
 export async function collectKubeTimeline(grafanaClient, filters, opts) {
   const nowMs = opts.nowMs;
@@ -465,6 +472,7 @@ export async function collectKubeTimeline(grafanaClient, filters, opts) {
   /** @type {any[]} */
   const rows = [];
   for (const org of orgs) rows.push(...buildRowsForOrg(org, byOrg.get(org) || {}, filters));
+  applyEnvironments(rows, opts.environments);
 
   const kindOrder = new Map(TIMELINE_KINDS.map((k, i) => [k, i]));
   rows.sort(

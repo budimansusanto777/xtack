@@ -16,7 +16,8 @@ const KIND_LABELS = {
   autoscaler: "Autoscaler changes",
 };
 const CONTEXT_KINDS = new Set(["deploy", "autoscaler"]);
-const ENV_LABELS = { prod: "Production", stg: "Staging", sandbox: "Sandbox", dev: "Dev" };
+const OTHER_ENV = "other";
+const HIDDEN_ENVS_STORAGE_KEY = "xtack-kube-timeline-hidden-envs";
 
 const kt = {
   loaded: false,
@@ -28,9 +29,39 @@ const kt = {
   /** @type {any} */
   snapshot: null,
   search: "",
+  /** Environments unticked in the filter; new environments therefore start visible. @type {Set<string>} */
+  hiddenEnvs: new Set(),
   /** @type {number | null} */
   ageTimer: null,
 };
+
+/** @returns {string[]} */
+function environmentNames() {
+  return Array.isArray(kt.options?.environments) ? kt.options.environments : [];
+}
+
+function loadHiddenEnvs() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HIDDEN_ENVS_STORAGE_KEY) || "[]");
+    kt.hiddenEnvs = new Set(Array.isArray(raw) ? raw.map(String) : []);
+  } catch {
+    kt.hiddenEnvs = new Set();
+  }
+}
+
+function saveHiddenEnvs() {
+  try {
+    localStorage.setItem(HIDDEN_ENVS_STORAGE_KEY, JSON.stringify(Array.from(kt.hiddenEnvs)));
+  } catch {
+    // Storage full or disabled: the environment filter just resets on reload.
+  }
+}
+
+/** Environment filter only; it runs in the browser, so toggling it needs no Grafana query. @param {any} row */
+function rowInEnvironments(row) {
+  if (environmentNames().length === 0) return true;
+  return !kt.hiddenEnvs.has(row.environment || OTHER_ENV);
+}
 
 /** @param {string} kind @param {string} message */
 function showBanner(kind, message) {
@@ -98,12 +129,25 @@ function renderFilters() {
   const opts = kt.options;
   const f = kt.filters;
   if (!opts || !f) return;
-  renderChecks(
-    "kt-envs",
-    opts.envs.map((v) => ({ value: v, label: ENV_LABELS[v] || v })),
-    f.envs,
-    "env"
-  );
+  const envNames = environmentNames();
+  if (envNames.length === 0) {
+    const envsEl = $("kt-envs");
+    if (envsEl) {
+      envsEl.innerHTML =
+        '<span class="helper-text">No environments set up. Add them under Edit Scope / Discover at the top of Observability.</span>';
+    }
+  } else {
+    const envItems = [
+      ...envNames.map((n) => ({ value: n, label: n })),
+      { value: OTHER_ENV, label: "other (matches no rule)", italic: true },
+    ];
+    renderChecks(
+      "kt-envs",
+      envItems,
+      envItems.map((i) => i.value).filter((v) => !kt.hiddenEnvs.has(v)),
+      "env"
+    );
+  }
   const orgItems = opts.orgs.map((o) => ({ value: String(o.orgId), label: o.name }));
   for (const org of f.orgs) {
     if (!orgItems.some((o) => o.value === org)) orgItems.push({ value: org, label: org });
@@ -133,6 +177,7 @@ function renderFilters() {
 
 /** @param {any} row */
 function rowMatchesSearch(row) {
+  if (!rowInEnvironments(row)) return false;
   const q = kt.search.trim().toLowerCase();
   if (!q) return true;
   const pods = (row.pods || []).map((p) => p.pod).join(" ");
@@ -172,6 +217,7 @@ function renderTable() {
   const tbody = $("kt-tbody");
   if (!tbody) return;
   const rows = (kt.snapshot?.rows || []).filter(rowMatchesSearch);
+  const showEnv = environmentNames().length > 0;
   if (!kt.snapshot) {
     tbody.innerHTML = `<tr><td colspan="7" class="helper-text">${
       kt.loading ? "Loading..." : "Nothing saved for these filters yet. Click Refresh to read Grafana."
@@ -198,7 +244,9 @@ function renderTable() {
       return `<tr class="${row.context ? "kt-context-row" : ""}">
         <td class="mono obs-nowrap">${escapeHtml(formatStamp(row.time) || "-")}</td>
         <td>${whatBadgeHtml(row)}</td>
-        <td class="mono">${escapeHtml(row.namespace)}</td>
+        <td class="mono">${escapeHtml(row.namespace)}${
+          showEnv ? ` <span class="badge badge-neutral">${escapeHtml(row.environment || OTHER_ENV)}</span>` : ""
+        }</td>
         <td class="mono"><strong>${escapeHtml(row.workload)}</strong></td>
         <td>${podsCellHtml(row)}</td>
         <td>${escapeHtml(row.details)}</td>
@@ -220,14 +268,19 @@ function renderSummary() {
     if (queriesBody) queriesBody.innerHTML = "";
     return;
   }
-  const rows = snap.rows || [];
+  const allRows = snap.rows || [];
+  const rows = allRows.filter(rowInEnvironments);
+  const { counts, eventCount } = countRows(rows, snap.counts);
+  const hidden = allRows.length - rows.length;
   if (summary) {
-    summary.textContent = `${snap.eventCount} event(s) in ${rows.length} row(s), newest first, last ${
+    summary.textContent = `${eventCount} event(s) in ${rows.length} row(s)${
+      hidden > 0 ? ` (${hidden} hidden by the environment filter)` : ""
+    }, newest first, last ${
       snap.range?.hours
     }h (${formatStamp(snap.range?.fromIso)} to ${formatStamp(snap.range?.toIso)}) · ${snap.queryCount} Prometheus queries`;
   }
   if (chips) {
-    chips.innerHTML = Object.entries(snap.counts || {})
+    chips.innerHTML = Object.entries(counts)
       .map(
         ([kind, n]) =>
           `<span class="service-pill${CONTEXT_KINDS.has(kind) ? " kt-context" : ""}">${escapeHtml(
@@ -244,6 +297,22 @@ function renderSummary() {
       )
       .join("");
   }
+}
+
+/**
+ * Per-kind event counts for the rows shown; kinds come from the snapshot so empty kinds still show 0.
+ * @param {any[]} rows
+ * @param {Record<string, number> | undefined} snapshotCounts
+ */
+function countRows(rows, snapshotCounts) {
+  /** @type {Record<string, number>} */
+  const counts = Object.fromEntries(Object.keys(snapshotCounts || {}).map((k) => [k, 0]));
+  let eventCount = 0;
+  for (const row of rows) {
+    counts[row.kind] = (counts[row.kind] || 0) + Number(row.count || 0);
+    if (!row.context) eventCount += Number(row.count || 0);
+  }
+  return { counts, eventCount };
 }
 
 function renderAll() {
@@ -305,7 +374,10 @@ async function ensureLoaded() {
   if (Array.isArray(kt.options.errors) && kt.options.errors.length > 0) {
     showBanner("info", kt.options.errors.join(" | "));
   }
-  kt.filters = { ...kt.options.defaults, ...(readSavedFilters() || {}) };
+  const saved = readSavedFilters() || {};
+  delete saved.envs;
+  kt.filters = { ...kt.options.defaults, ...saved };
+  loadHiddenEnvs();
   await loadTimeline(false);
   if (kt.ageTimer === null) kt.ageTimer = window.setInterval(renderAge, 30_000);
 }
@@ -316,7 +388,7 @@ async function ensureLoaded() {
  * @param {boolean} checked
  */
 function toggleFilterValue(name, value, checked) {
-  const field = name === "env" ? "envs" : name === "org" ? "orgs" : "kinds";
+  const field = name === "org" ? "orgs" : "kinds";
   const current = new Set(kt.filters[field]);
   if (checked) current.add(value);
   else current.delete(value);
@@ -334,7 +406,7 @@ function buildReport() {
   const rows = (snap.rows || []).filter(rowMatchesSearch);
   const lines = [
     `Kube Event Timeline · last ${snap.range?.hours}h · read ${formatStamp(snap.fetchedAt)}`,
-    `${snap.eventCount} event(s) in ${rows.length} row(s)`,
+    `${countRows(rows, snap.counts).eventCount} event(s) in ${rows.length} row(s)`,
     "",
     ...rows.map(
       (r) =>
@@ -353,6 +425,14 @@ export function wireKubeTimelineEvents() {
 
   $("btn-kt-refresh")?.addEventListener("click", () => loadTimeline(true));
 
+  // Saved environment rules re-tag the saved rows on the server; reload them without a refresh.
+  window.addEventListener("xtack:obs-scope-changed", (ev) => {
+    const scope = /** @type {CustomEvent} */ (ev).detail?.scope;
+    if (!kt.options || !Array.isArray(scope?.environments)) return;
+    kt.options = { ...kt.options, environments: scope.environments.map((/** @type {any} */ r) => r.name) };
+    loadTimeline(false);
+  });
+
   for (const [id, name] of [
     ["kt-envs", "env"],
     ["kt-orgs", "org"],
@@ -362,6 +442,14 @@ export function wireKubeTimelineEvents() {
       const input = /** @type {HTMLInputElement | null} */ (ev.target);
       const value = input?.getAttribute(`data-kt-${name}`);
       if (!input || value === null || !kt.filters) return;
+      if (name === "env") {
+        if (input.checked) kt.hiddenEnvs.delete(value);
+        else kt.hiddenEnvs.add(value);
+        saveHiddenEnvs();
+        renderSummary();
+        renderTable();
+        return;
+      }
       toggleFilterValue(name, value, input.checked);
       onFiltersChanged();
     });

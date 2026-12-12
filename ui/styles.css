@@ -2744,6 +2744,14 @@ details.drawer[open] > summary {
   margin: 0;
 }
 
+.obs-env-tools {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-top: 0.35rem;
+}
+
 /* Kube Event Timeline */
 .kt-head-actions {
   display: flex;

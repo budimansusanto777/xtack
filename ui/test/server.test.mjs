@@ -42,11 +42,17 @@ import {
   workloadFromPod,
 } from "../lib/observability.mjs";
 import {
+  DEFAULT_ENVIRONMENT_RULES,
+  createEnvironmentClassifier,
+  normalizeEnvironmentRules,
+} from "../lib/environments.mjs";
+import {
   PUBSUB_HIGH_BACKLOG,
   collectPubsubInventory,
   describeGcpError,
 } from "../lib/pubsub-inventory.mjs";
 import {
+  applyEnvironments,
   buildKubeTimelineQueries,
   collectKubeTimeline,
   normalizeTimelineFilters,
@@ -4501,10 +4507,101 @@ test("evaluateSweep does not breach Redis on evictions alone or without maxmemor
   assert.equal(lru.warn, true);
 });
 
+test("environment rules are configurable, validated, and default to common namespace suffixes", () => {
+  assert.deepEqual(
+    normalizeEnvironmentRules(undefined).map((r) => r.name),
+    ["prod", "stg", "sandbox", "dev"]
+  );
+  assert.deepEqual(normalizeEnvironmentRules(undefined), DEFAULT_ENVIRONMENT_RULES);
+  assert.deepEqual(normalizeEnvironmentRules([]), []);
+  assert.deepEqual(
+    normalizeEnvironmentRules([
+      { name: "uat", namespacePattern: "^uat-" },
+      { name: "bad name", namespacePattern: "x" },
+      { name: "other", namespacePattern: "x" },
+      { name: "UAT", namespacePattern: "dup" },
+      { name: "broken", namespacePattern: "(" },
+      { name: "empty", namespacePattern: "  " },
+      { name: "long", namespacePattern: "a".repeat(201) },
+      { name: "live", namespacePattern: " ^live- " },
+    ]),
+    [
+      { name: "uat", namespacePattern: "^uat-" },
+      { name: "live", namespacePattern: "^live-" },
+    ]
+  );
+
+  const byDefault = createEnvironmentClassifier(undefined);
+  assert.equal(byDefault("payments-prod"), "prod");
+  assert.equal(byDefault("orders-staging"), "stg");
+  assert.equal(byDefault("jobs-sbx"), "sandbox");
+  assert.equal(byDefault("kube-system"), "");
+
+  const custom = createEnvironmentClassifier([
+    { name: "uat", namespacePattern: "^uat-" },
+    { name: "live", namespacePattern: "^live-" },
+  ]);
+  assert.equal(custom("uat-billing"), "uat");
+  assert.equal(custom("LIVE-billing"), "live");
+  assert.equal(custom("billing-prod"), "");
+  assert.equal(createEnvironmentClassifier([])("billing-prod"), "");
+
+  assert.deepEqual(normalizeScope({}).environments, DEFAULT_ENVIRONMENT_RULES);
+  assert.deepEqual(normalizeScope({ environments: [] }).environments, []);
+  assert.deepEqual(
+    normalizeScope({ environments: [{ name: "live", namespacePattern: "^live-" }] }).environments,
+    [{ name: "live", namespacePattern: "^live-" }]
+  );
+});
+
+test("collectServiceHealthSignals derives the Envoy environment filter from the configured rules", async () => {
+  /** @type {string[]} */
+  const seen = [];
+  const client = {
+    queryPrometheus: async ({ query }) => {
+      seen.push(query);
+      return { data: { result: [] } };
+    },
+  };
+  const environments = [{ name: "live", namespacePattern: "^live-" }];
+  await collectServiceHealthSignals(client, { services: ["api"], namespaces: ["live-payments"], environments });
+  const envoy = seen.filter((q) => q.includes("envoy_cluster_upstream_rq"));
+  assert.equal(envoy.length, 3);
+  assert.ok(envoy.every((q) => q.includes('environment="live"')));
+
+  seen.length = 0;
+  await collectServiceHealthSignals(client, {
+    services: ["api"],
+    namespaces: ["live-payments", "kube-system"],
+    environments,
+  });
+  assert.ok(
+    seen.filter((q) => q.includes("envoy_cluster_upstream_rq")).every((q) => !q.includes("environment=")),
+    "a namespace without an environment must not narrow the Envoy queries"
+  );
+
+  /** @type {Array<{ metric: any, value: [number, string] }>} */
+  const envoyRows = [
+    { metric: { service: "api", environment: "live", envoy_response_code_class: "2" }, value: [1, "4"] },
+    { metric: { service: "api", environment: "uat", envoy_response_code_class: "2" }, value: [1, "2"] },
+  ];
+  const noNamespaces = await collectServiceHealthSignals(
+    {
+      queryPrometheus: async ({ query }) =>
+        query.includes("envoy_cluster_upstream_rq_xx") ? { data: { result: envoyRows } } : { data: { result: [] } },
+    },
+    { services: ["api"], environments }
+  );
+  assert.deepEqual(
+    noNamespaces.services.map((r) => [r.namespace, r.environment, r.rps]).sort(),
+    [["-", "live", 4], ["-", "uat", 2]]
+  );
+});
+
 test("buildKubeTimelineQueries emits one query set per selected kind with namespace and range scoping", () => {
   const defaults = normalizeTimelineFilters({}, "26");
   assert.deepEqual(defaults.orgs, ["26"]);
-  assert.deepEqual(defaults.envs, ["prod"]);
+  assert.equal("envs" in defaults, false);
   assert.equal(defaults.rangeHours, 6);
   assert.deepEqual(defaults.kinds, ["restart", "cannotStart", "evicted", "failed", "unschedulable"]);
   assert.deepEqual(defaults.namespaces, []);
@@ -4517,7 +4614,6 @@ test("buildKubeTimelineQueries emits one query set per selected kind with namesp
   const scoped = normalizeTimelineFilters(
     {
       orgs: ["26", "26", "bad\"org"],
-      envs: ["stg", "nope"],
       rangeHours: 24,
       kinds: ["evicted", "deploy", "bogus"],
       namespaces: ["tmf-prod", "bad ns"],
@@ -4525,7 +4621,6 @@ test("buildKubeTimelineQueries emits one query set per selected kind with namesp
     ""
   );
   assert.deepEqual(scoped.orgs, ["26"]);
-  assert.deepEqual(scoped.envs, ["stg"]);
   assert.deepEqual(scoped.kinds, ["evicted", "deploy"]);
   assert.deepEqual(scoped.namespaces, ["tmf-prod"]);
   const scopedQueries = buildKubeTimelineQueries(scoped);
@@ -4540,7 +4635,7 @@ test("buildKubeTimelineQueries emits one query set per selected kind with namesp
   );
 });
 
-test("collectKubeTimeline groups restarts per workload, filters environments, and reports failed signals", async () => {
+test("collectKubeTimeline groups restarts per workload, tags configured environments, and reports failed signals", async () => {
   const nowMs = Date.UTC(2026, 11, 9, 6, 0, 0);
   const tsAgo = (min) => String(Math.floor((nowMs - min * 60_000) / 1000));
   const vec = (rows) => ({ data: { result: rows.map(([metric, value]) => ({ metric, value: [1, value] })) } });
@@ -4578,14 +4673,18 @@ test("collectKubeTimeline groups restarts per workload, filters environments, an
   };
 
   const filters = normalizeTimelineFilters({ orgs: ["26"] }, "");
-  const out = await collectKubeTimeline(client, filters, { nowMs });
+  const environments = [{ name: "live", namespacePattern: "-prod$" }];
+  const out = await collectKubeTimeline(client, filters, { nowMs, environments });
   assert.equal(out.queryCount, 8);
   assert.equal(calls.length, 8);
   assert.ok(calls.every((c) => c.org === 26));
   assert.equal(out.errors.length, 1);
   assert.match(out.errors[0], /Restart \(last exit code\).*HTTP 400/);
 
-  assert.deepEqual(out.rows.map((r) => `${r.kind}:${r.workload}`), ["restart:api", "evicted:worker"]);
+  assert.deepEqual(
+    out.rows.map((r) => `${r.kind}:${r.namespace}:${r.environment}`),
+    ["restart:pay-prod:live", "evicted:pay-prod:live", "restart:pay-stg:other"]
+  );
   const restart = out.rows[0];
   assert.equal(restart.namespace, "pay-prod");
   assert.equal(restart.count, 5);
@@ -4596,13 +4695,18 @@ test("collectKubeTimeline groups restarts per workload, filters environments, an
   assert.equal(restart.logsUrl, "https://grafana.example.com/explore?type=loki&orgId=26");
   const evicted = out.rows[1];
   assert.equal(evicted.details, "1 pod evicted");
-  assert.deepEqual(out.counts, { restart: 5, cannotStart: 0, evicted: 1, failed: 0, unschedulable: 0 });
-  assert.equal(out.eventCount, 6);
+  assert.deepEqual(out.counts, { restart: 9, cannotStart: 0, evicted: 1, failed: 0, unschedulable: 0 });
+  assert.equal(out.eventCount, 10);
+  assert.deepEqual(
+    applyEnvironments(out.rows, [{ name: "payments", namespacePattern: "^pay-" }]).map((r) => r.environment),
+    ["payments", "payments", "payments"]
+  );
+  assert.deepEqual(applyEnvironments(out.rows, []).map((r) => r.environment), ["other", "other", "other"]);
 
   calls.length = 0;
   const multi = await collectKubeTimeline(
     client,
-    normalizeTimelineFilters({ orgs: ["26", "1032"], kinds: ["evicted"], envs: ["prod", "stg"] }, ""),
+    normalizeTimelineFilters({ orgs: ["26", "1032"], kinds: ["evicted"] }, ""),
     { nowMs }
   );
   assert.deepEqual(calls.map((c) => c.org), [26, 1032]);
@@ -4643,8 +4747,13 @@ test("kube timeline route caches snapshots per filter, throttles refresh, and pe
       }),
     });
 
+    fs.writeFileSync(
+      path.join(fx.installDir, "settings.local.json"),
+      JSON.stringify({ observabilityScope: { environments: [{ name: "live", namespacePattern: "^live-" }] } })
+    );
     const opts = await invoke(handler, "GET", "/api/observability/kube-timeline/options");
     assert.equal(opts.status, 200);
+    assert.deepEqual(opts.json().environments, ["live"]);
     assert.deepEqual(opts.json().orgs, [{ orgId: 26, name: "org-a" }, { orgId: 1032, name: "org-b" }]);
     assert.deepEqual(opts.json().defaults.orgs, ["26"]);
 
