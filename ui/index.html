@@ -2067,20 +2067,18 @@
                 </div>
               </div>
 
-              <div class="kt-table-tools">
-                <div class="ps-filter-left">
-                  <input id="ps-search" type="search" placeholder="Search topic or subscription name" />
-                  <label class="obs-inline-check">
-                    <input id="ps-only-high" type="checkbox" />
-                    <span>Only subscriptions with 1,000+ messages</span>
-                  </label>
-                  <label class="obs-inline-check">
-                    <input id="ps-hide-empty" type="checkbox" />
-                    <span>Hide topics with no subscriptions</span>
-                  </label>
-                </div>
-                <div class="obs-actions">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-ps-open-all">Open all projects</button>
+              <div class="obs-filter-bar ps-toolbar">
+                <input id="ps-search" type="search" placeholder="Search topic or subscription name" />
+                <label class="obs-inline-check" title="Only subscriptions with 1,000 or more undelivered messages">
+                  <input id="ps-only-high" type="checkbox" />
+                  <span>1,000+ backlog only</span>
+                </label>
+                <label class="obs-inline-check" title="Hide topics with no subscriptions">
+                  <input id="ps-hide-empty" type="checkbox" />
+                  <span>Hide empty topics</span>
+                </label>
+                <div class="obs-actions ps-toolbar-actions">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-ps-open-all" title="Open every project section">Open all</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-ps-close-all">Close all</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-ps-reset">Reset filters</button>
                 </div>
