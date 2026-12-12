@@ -8,6 +8,7 @@ import {
   VALID_IDENTIFIER_RE,
   escapePromRegex,
   resolveKubeWorkload,
+  promWarnings,
   runWithConcurrency,
   workloadFromPod,
 } from "./observability.mjs";
@@ -447,6 +448,9 @@ export async function collectKubeTimeline(grafanaClient, filters, opts) {
   const orgs = filters.orgs.length > 0 ? filters.orgs : [""];
   /** @type {string[]} */
   const errors = [];
+  /** Thanos partial-response warnings: rows may be missing even though every query answered. */
+  /** @type {string[]} */
+  const warnings = [];
 
   const jobs = [];
   for (const org of orgs) {
@@ -463,6 +467,7 @@ export async function collectKubeTimeline(grafanaClient, filters, opts) {
     const res = settled[i];
     if (res.status === "fulfilled") {
       byOrg.get(org)[q.key] = res.value;
+      for (const w of promWarnings(res.value)) if (!warnings.includes(w)) warnings.push(w);
     } else {
       const reason = res.reason instanceof Error ? res.reason.message : String(res.reason);
       errors.push(`${q.label}${org ? ` [org ${org}]` : ""}: ${reason}`);
@@ -522,6 +527,7 @@ export async function collectKubeTimeline(grafanaClient, filters, opts) {
     counts,
     eventCount,
     errors,
+    warnings,
     queries: queries.map(({ kind, label, query }) => ({ kind, label, query })),
     queryCount: jobs.length,
     range: {

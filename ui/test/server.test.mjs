@@ -4359,6 +4359,165 @@ test("workloadFromPod strips generated Deployment, StatefulSet, and DaemonSet po
   assert.equal(workloadFromPod(""), "");
 });
 
+test("collectGrafanaSignals reports failed and partial queries and namespaces without pods", async () => {
+  const client = {
+    listAlerts: async () => {
+      throw new Error("alerts down");
+    },
+    queryPrometheus: async ({ query }) => {
+      if (query.includes("restarts_total")) throw new Error("timeout");
+      if (query.includes("waiting_reason")) {
+        return { status: "success", data: { result: [] }, warnings: ["partial response: store eu-1 unavailable", ""] };
+      }
+      if (query.includes("kube_pod_info")) {
+        return { data: { result: [{ metric: { namespace: "pay-prod" }, value: [1, "4"] }] } };
+      }
+      return { data: { result: [] } };
+    },
+  };
+  const out = await collectGrafanaSignals(client, { namespaces: ["pay-prod", "typo-prod"] });
+  assert.deepEqual(
+    out.gaps.map((g) => [g.source, g.status]).sort(),
+    [["alerts", "failed"], ["restarts", "failed"], ["waiting", "partial"]]
+  );
+  assert.equal(out.gaps.find((g) => g.source === "waiting").detail, "partial response: store eu-1 unavailable");
+  assert.equal(out.gaps.find((g) => g.source === "restarts").detail, "timeout");
+  assert.deepEqual(out.noDataNamespaces, ["typo-prod"]);
+  assert.ok(out.errors.some((e) => e.includes("(restarts): timeout")));
+
+  const partialCount = await collectGrafanaSignals(
+    {
+      listAlerts: async () => [],
+      queryPrometheus: async ({ query }) =>
+        query.includes("kube_pod_info") ? { data: { result: [] }, warnings: ["partial response"] } : { data: { result: [] } },
+    },
+    { namespaces: ["pay-prod"] }
+  );
+  assert.deepEqual(partialCount.noDataNamespaces, [], "partial pod counts must not claim a namespace is empty");
+  assert.deepEqual(partialCount.gaps.map((g) => g.source), ["podCount"]);
+});
+
+test("evaluateSweep holds rules whose source query failed or was partial instead of resolving them", () => {
+  const nowMs = Date.UTC(2026, 11, 12, 10, 0, 0);
+  const firing = (id, kind) => ({
+    id,
+    kind,
+    state: "FIRING",
+    consecutiveSweeps: 2,
+    requiredSweeps: 2,
+    lastCountedAt: nowMs - 300_000,
+    firingSince: "2026-12-12T09:00:00.000Z",
+    history: [5, 6],
+  });
+  const prevState = {
+    sweepNumber: 4,
+    rulesById: {
+      "k8s:pay-prod:api:Restart": firing("k8s:pay-prod:api:Restart", "k8s"),
+      "k8s:pay-prod:web:CrashLoopBackOff": firing("k8s:pay-prod:web:CrashLoopBackOff", "k8s"),
+      "redis:pay-prod:cache": firing("redis:pay-prod:cache", "redis"),
+      "pubsub:proj-a:orders-sub": firing("pubsub:proj-a:orders-sub", "pubsub"),
+      "sql:proj-b:main": firing("sql:proj-b:main", "sql"),
+    },
+  };
+  const out = evaluateSweep({
+    prevState,
+    nowMs,
+    includeServiceHealth: false,
+    signals: {
+      kubeEvents: [],
+      redis: [],
+      pubsub: [],
+      sql: [],
+      coreGaps: [
+        { source: "restarts", status: "failed", detail: "timeout" },
+        { source: "redisMem", status: "partial", detail: "partial response" },
+        { source: "gcp:pubsub:proj-a", status: "failed", detail: "403" },
+      ],
+    },
+  });
+  const byId = out.nextState.rulesById;
+  assert.equal(byId["k8s:pay-prod:api:Restart"].state, "FIRING");
+  assert.equal(byId["k8s:pay-prod:api:Restart"].dataStatus, "NO_DATA");
+  assert.match(byId["k8s:pay-prod:api:Restart"].cooldownNote, /timeout/);
+  assert.equal(byId["redis:pay-prod:cache"].state, "FIRING");
+  assert.equal(byId["redis:pay-prod:cache"].dataStatus, "PARTIAL");
+  assert.equal(byId["pubsub:proj-a:orders-sub"].dataStatus, "NO_DATA");
+  assert.equal(byId["k8s:pay-prod:web:CrashLoopBackOff"], undefined, "waiting was read fine, so the rule resolves");
+  assert.equal(byId["sql:proj-b:main"], undefined);
+  assert.deepEqual(out.newlyEligibleRules, []);
+
+  const whole = evaluateSweep({
+    prevState,
+    nowMs,
+    includeServiceHealth: false,
+    signals: { coreGaps: [{ source: "grafana", status: "failed", detail: "no client" }, { source: "gcp", status: "failed", detail: "no ADC" }] },
+  });
+  assert.deepEqual(Object.keys(whole.nextState.rulesById).sort(), Object.keys(prevState.rulesById).sort());
+  assert.ok(Object.values(whole.nextState.rulesById).every((r) => r.state === "FIRING" && r.dataStatus === "NO_DATA"));
+});
+
+test("Service Health marks rows without data, and their checks hold state instead of resolving", async () => {
+  const client = {
+    queryPrometheus: async ({ query }) => {
+      if (query.includes("container_memory_working_set_bytes") && !query.includes("predict_linear")) {
+        throw new Error("memory query timeout");
+      }
+      const at = (rows, warnings) => ({ data: { result: rows.map(([metric, v]) => ({ metric, value: [1, String(v)] })) }, warnings });
+      if (query.startsWith("max by (namespace, container) (rate(container_cpu_usage_seconds_total")) {
+        return at([[{ namespace: "live-pay", container: "api" }, 0.2]], ["partial response: store b down"]);
+      }
+      if (query.includes('resource="cpu"')) return at([[{ namespace: "live-pay", container: "api" }, 1]]);
+      if (query.includes("restarts_total")) return at([[{ namespace: "live-pay", container: "api" }, 0]]);
+      return at([]);
+    },
+  };
+  const health = await collectServiceHealthSignals(client, { services: ["api", "ghost"], httpMetrics: { requestsMetric: "", latencyBucketMetric: "" } });
+  const api = health.services.find((r) => r.service === "api");
+  const ghost = health.services.find((r) => r.service === "ghost");
+  assert.equal(api.dataStatus, "PARTIAL");
+  assert.deepEqual(api.dataGaps, { failed: ["memUse"], partial: ["cpuUse"] });
+  assert.equal(ghost.namespace, "-");
+  assert.equal(ghost.dataStatus, "NO_DATA");
+  assert.deepEqual(
+    health.gaps.map((g) => [g.source, g.status]).sort(),
+    [["cpuUse", "partial"], ["memUse", "failed"]]
+  );
+
+  const nowMs = Date.UTC(2026, 11, 12, 10, 0, 0);
+  const prevState = {
+    serviceSweepNumber: 3,
+    rulesById: {
+      "svc:live-pay:api:mem": {
+        id: "svc:live-pay:api:mem",
+        kind: "service",
+        state: "FIRING",
+        consecutiveSweeps: 2,
+        requiredSweeps: 2,
+        lastCountedAt: nowMs - 300_000,
+        firingSince: "2026-12-12T09:00:00.000Z",
+        history: [90, 91],
+      },
+    },
+  };
+  const out = evaluateSweep({ prevState, nowMs, includeCore: false, signals: { serviceHealth: health.services } });
+  const byId = out.nextState.rulesById;
+  const mem = byId["svc:live-pay:api:mem"];
+  assert.equal(mem.state, "FIRING");
+  assert.equal(mem.dataStatus, "NO_DATA");
+  assert.equal(mem.consecutiveSweeps, 2);
+  assert.deepEqual(mem.history, [90, 91]);
+  assert.equal(mem.firingSince, "2026-12-12T09:00:00.000Z");
+  assert.equal(byId["svc:live-pay:api:cpu"].state, "OK");
+  assert.equal(byId["svc:live-pay:api:cpu"].dataStatus, "PARTIAL");
+  assert.equal(byId["svc:live-pay:api:throttle"].dataStatus, "OK", "no gap and no value: genuinely absent");
+  const ghostRule = byId["svc:-:ghost:cpu"];
+  assert.equal(ghostRule.state, "NO_DATA");
+  assert.equal(ghostRule.firingSince, null);
+  assert.equal(ghostRule.eligibleForAi, false);
+  assert.equal(out.serviceHealth.find((r) => r.service === "ghost").severity, "NO_DATA");
+  assert.equal(out.serviceHealth.find((r) => r.service === "api").severity, "OK");
+});
+
 test("collectGrafanaSignals aggregates kube events per workload and keeps sidecars apart per deployment", async () => {
   const tsSec = Math.floor(Date.UTC(2026, 11, 9, 12, 0, 0) / 1000);
   const queries = [];
@@ -4781,6 +4940,16 @@ test("buildKubeTimelineQueries emits one query set per selected kind with namesp
     timelineFilterKey(normalizeTimelineFilters({ kinds: ["failed", "restart"] }, "26")),
     timelineFilterKey(normalizeTimelineFilters({ kinds: ["restart", "failed"] }, "26"))
   );
+});
+
+test("collectKubeTimeline reports Thanos partial-response warnings once per message", async () => {
+  const filters = normalizeTimelineFilters({ kinds: ["restart", "evicted"] }, "");
+  const out = await collectKubeTimeline(
+    { queryPrometheus: async () => ({ data: { result: [] }, warnings: ["partial response: store eu-1 down"] }) },
+    filters,
+    { nowMs: Date.UTC(2026, 11, 12) }
+  );
+  assert.deepEqual(out.warnings, ["partial response: store eu-1 down"]);
 });
 
 test("collectKubeTimeline groups restarts per workload, tags configured environments, and reports failed signals", async () => {
@@ -5863,11 +6032,14 @@ test("observability keeps Core and Service Health sweep errors apart", async () 
     assert.equal(svcSweep.status, 200);
     const svcErrors = svcSweep.json().errors;
     assert.ok(svcErrors.some((e) => /Service Health \(httpRq\).*envoy down/.test(e)));
+    assert.ok(svcSweep.json().gaps.some((g) => g.source === "httpRq" && g.status === "failed"));
 
     // A later core sweep must not erase the Service Health errors (and vice versa).
     const coreSweep = await invoke(handler, "POST", "/api/observability/sweep", {});
     assert.equal(coreSweep.status, 200);
     assert.deepEqual(coreSweep.json().errors, svcErrors);
+    assert.deepEqual(coreSweep.json().noDataNamespaces, ["tmf-n8n-prod"]);
+    assert.ok(coreSweep.json().gaps.some((g) => g.source === "httpRq"), "core sweep keeps Service Health gaps");
     const state = await invoke(handler, "GET", "/api/observability/state");
     assert.deepEqual(state.json().errors, svcErrors);
   } finally {

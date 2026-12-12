@@ -224,7 +224,7 @@ export function createObservabilityRoutes(ctx) {
     const { scope, watchlist } = getScopeAndWatchlist();
     const sig = watchState.lastSignals || {};
     const rules = Object.values(watchState.rulesById || {}).sort((a, b) => {
-      const rank = { FIRING: 0, INVESTIGATING: 1, MUTED: 2, OK: 3 };
+      const rank = { FIRING: 0, INVESTIGATING: 1, MUTED: 2, NO_DATA: 3, OK: 4 };
       const ra = rank[a?.state] ?? 9;
       const rb = rank[b?.state] ?? 9;
       if (ra !== rb) return ra - rb;
@@ -244,6 +244,12 @@ export function createObservabilityRoutes(ctx) {
       redis: Array.isArray(sig.redis) ? sig.redis : [],
       serviceHealth: Array.isArray(sig.serviceHealth) ? sig.serviceHealth : [],
       errors: Array.isArray(sig.errors) ? sig.errors : [],
+      // Queries that failed or came back partial in the last sweep of each track.
+      gaps: [
+        ...(Array.isArray(sig.coreGaps) ? sig.coreGaps : []),
+        ...(Array.isArray(sig.serviceGaps) ? sig.serviceGaps : []),
+      ],
+      noDataNamespaces: Array.isArray(sig.noDataNamespaces) ? sig.noDataNamespaces : [],
       inFlight: Boolean(inFlightSweep),
       inFlightServices: Boolean(inFlightServiceSweep),
       ...overrides,
@@ -275,9 +281,12 @@ export function createObservabilityRoutes(ctx) {
       : [];
 
     const errors = [];
-    let grafanaResult = { kubeEvents: [], redis: [], grafanaAlerts: [], errors: [] };
-    let svcHealthResult = { services: [], errors: [] };
-    let gcpResult = { pubsub: [], sql: [], errors: [] };
+    /** Whole sweep parts that could not run; rules they feed keep their last state. */
+    /** @type {Array<{ source: string, status: "failed" | "partial", detail: string }>} */
+    const skippedGaps = [];
+    let grafanaResult = { kubeEvents: [], redis: [], grafanaAlerts: [], errors: [], gaps: [], noDataNamespaces: [] };
+    let svcHealthResult = { services: [], errors: [], gaps: [] };
+    let gcpResult = { pubsub: [], sql: [], errors: [], gaps: [] };
 
     const tasks = [];
 
@@ -309,11 +318,9 @@ export function createObservabilityRoutes(ctx) {
             }
           } catch (err) {
             if ((isCore && effectiveScope.namespaces.length > 0) || (isServices && serviceTargets.length > 0)) {
-              errors.push(
-                `${isServices ? "Service Health" : "Grafana"} sweep skipped: ${
-                  err instanceof Error ? err.message : String(err)
-                }`
-              );
+              const message = err instanceof Error ? err.message : String(err);
+              errors.push(`${isServices ? "Service Health" : "Grafana"} sweep skipped: ${message}`);
+              skippedGaps.push({ source: "grafana", status: "failed", detail: message.slice(0, 300) });
             }
           } finally {
             gClient?.close?.();
@@ -332,9 +339,9 @@ export function createObservabilityRoutes(ctx) {
             });
             errors.push(...gcpResult.errors);
           } catch (err) {
-            errors.push(
-              `GCP sweep skipped: ${err instanceof Error ? err.message : String(err)}`
-            );
+            const message = err instanceof Error ? err.message : String(err);
+            errors.push(`GCP sweep skipped: ${message}`);
+            skippedGaps.push({ source: "gcp", status: "failed", detail: message.slice(0, 300) });
           }
         })()
       );
@@ -344,6 +351,8 @@ export function createObservabilityRoutes(ctx) {
 
     const prevState = readWatchState();
     const prevSig = prevState.lastSignals || {};
+    const coreGaps = isCore ? [...grafanaResult.gaps, ...gcpResult.gaps, ...skippedGaps] : [];
+    const serviceGaps = isServices ? [...svcHealthResult.gaps, ...skippedGaps] : [];
     const evaluated = evaluateSweep({
       prevState,
       includeCore: isCore,
@@ -355,6 +364,8 @@ export function createObservabilityRoutes(ctx) {
         pubsub: gcpResult.pubsub,
         sql: gcpResult.sql,
         serviceHealth: svcHealthResult.services,
+        coreGaps,
+        serviceGaps,
       },
       nowMs: nowFn(),
       // Persistence needs breached sweeps at least half an interval apart, so manual
@@ -391,6 +402,13 @@ export function createObservabilityRoutes(ctx) {
         coreErrors,
         serviceErrors,
         errors: [...coreErrors, ...serviceErrors],
+        coreGaps: isCore ? coreGaps : Array.isArray(prevSig.coreGaps) ? prevSig.coreGaps : [],
+        serviceGaps: isServices ? serviceGaps : Array.isArray(prevSig.serviceGaps) ? prevSig.serviceGaps : [],
+        noDataNamespaces: isCore
+          ? grafanaResult.noDataNamespaces
+          : Array.isArray(prevSig.noDataNamespaces)
+          ? prevSig.noDataNamespaces
+          : [],
       },
     };
     writeWatchState(nextWatchState);

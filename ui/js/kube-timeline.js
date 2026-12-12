@@ -323,11 +323,14 @@ function applyResponse(res) {
   kt.snapshot = res?.snapshot || null;
   if (res?.filters) kt.filters = { ...res.filters, namespaces: kt.filters.namespaces };
   const errors = Array.isArray(kt.snapshot?.errors) ? kt.snapshot.errors : [];
+  const warnings = Array.isArray(kt.snapshot?.warnings) ? kt.snapshot.warnings : [];
   if (res?.throttled) {
     const secs = Math.ceil(Number(res.nextRefreshInMs || 0) / 1000);
     showBanner("info", `Showing the copy read ${formatAge(Date.now() - Date.parse(kt.snapshot?.fetchedAt || ""))}. Refresh works once a minute; try again in ${secs}s.`);
   } else if (errors.length > 0) {
     showBanner("info", `Some signals could not be read, so rows may be missing: ${errors.slice(0, 3).join(" | ")}${errors.length > 3 ? ` (+${errors.length - 3} more)` : ""}`);
+  } else if (warnings.length > 0) {
+    showBanner("info", `Thanos returned partial data, so some rows may be missing: ${warnings.slice(0, 2).join(" | ")}`);
   } else {
     showBanner("info", "");
   }

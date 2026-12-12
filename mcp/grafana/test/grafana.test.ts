@@ -154,7 +154,11 @@ test("listDatasources filters synthetic entries and queryPrometheus prefers Than
     }
     return {
       status: 200,
-      body: JSON.stringify({ status: "success", data: { result: [] } }),
+      body: JSON.stringify({
+        status: "success",
+        data: { result: [] },
+        warnings: ["partial response: store eu-1 unavailable"],
+      }),
     };
   };
 
@@ -171,7 +175,9 @@ test("listDatasources filters synthetic entries and queryPrometheus prefers Than
   ]);
 
   // listDatasources() filled the datasource cache, so queries go straight to the proxy.
-  await client.queryPrometheus({ query: "up" });
+  const instant = (await client.queryPrometheus({ query: "up" })) as { warnings?: string[] };
+  // Thanos partial-response warnings must reach callers so they can flag incomplete data.
+  assert.deepEqual(instant.warnings, ["partial response: store eu-1 unavailable"]);
   assert.equal(
     requestedUrls[1],
     "https://grafana.internal/api/datasources/proxy/8/api/v1/query?query=up"

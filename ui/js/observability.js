@@ -62,6 +62,9 @@ const obsState = {
   sql: /** @type {any[]} */ ([]),
   redis: /** @type {any[]} */ ([]),
   errors: /** @type {string[]} */ ([]),
+  /** Queries that failed or came back partial in the last sweeps. */
+  gaps: /** @type {Array<{ source: string, status: string, detail: string }>} */ ([]),
+  noDataNamespaces: /** @type {string[]} */ ([]),
   discoveredNamespaces: /** @type {string[]} */ ([]),
   discoveredProjects: /** @type {any[]} */ ([]),
   discoveredServices: /** @type {Array<{ name: string, namespace: string }>} */ ([]),
@@ -478,7 +481,10 @@ function renderKpisAndBadges() {
   }
   if ($("obs-kpi-services-sub")) {
     const svcModeLabel = obsState.scope.serviceHealthAutoSweep === true ? "Auto" : "Paused";
-    $("obs-kpi-services-sub").textContent = `${svcTargetsCount} picked · ${svcRows.length} row(s) · ${svcModeLabel}`;
+    const svcNoData = svcRows.filter((s) => s.severity === "NO_DATA").length;
+    $("obs-kpi-services-sub").textContent = `${svcTargetsCount} picked · ${svcRows.length} row(s)${
+      svcNoData > 0 ? ` · ${svcNoData} no data` : ""
+    } · ${svcModeLabel}`;
   }
   if ($("nav-obs-services-badge")) {
     $("nav-obs-services-badge").textContent = String(svcDegraded);
@@ -532,12 +538,13 @@ function renderRulesTable() {
   const tbody = $("obs-tbody-rules");
   if (!tbody) return;
   const scoped = obsState.rules.filter(passesWatchlistFilter);
-  const okCount = scoped.filter((r) => r.state === "OK").length;
+  const isQuiet = (/** @type {any} */ r) => r.state === "OK" || r.state === "NO_DATA";
+  const okCount = scoped.filter(isQuiet).length;
   const okLabelEl = $("obs-show-ok-label");
-  if (okLabelEl) okLabelEl.textContent = `Show OK (${okCount})`;
+  if (okLabelEl) okLabelEl.textContent = `Show OK & no data (${okCount})`;
   const rows = obsState.showOkRules
     ? scoped
-    : scoped.filter((r) => r.state !== "OK");
+    : scoped.filter((r) => !isQuiet(r));
   if (rows.length === 0) {
     const emptyMsg =
       scoped.length > 0
@@ -556,7 +563,17 @@ function renderRulesTable() {
           )}">View Chat</button>`
         : "";
       return `<tr>
-        <td><span class="${ruleStateBadgeClass(r.state)}">${escapeHtml(r.state)}</span></td>
+        <td>
+          <span class="${ruleStateBadgeClass(r.state)}" title="${escapeHtml(r.dataNote || "")}">${escapeHtml(
+            r.state === "NO_DATA" ? "NO DATA" : r.state
+          )}</span>${
+            r.state !== "NO_DATA" && (r.dataStatus === "NO_DATA" || r.dataStatus === "PARTIAL")
+              ? ` <span class="badge badge-neutral" title="${escapeHtml(r.dataNote || "")}">${
+                  r.dataStatus === "NO_DATA" ? "no data" : "partial"
+                }</span>`
+              : ""
+          }
+        </td>
         <td>${formatSinceCell(r.firingSince)}</td>
         <td>
           <div class="mono"><strong>${escapeHtml(r.service)}</strong></div>
@@ -719,7 +736,7 @@ function renderServiceHealthTable() {
     return true;
   });
 
-  const sevRank = { CRITICAL: 3, WARN: 2, OK: 1 };
+  const sevRank = { CRITICAL: 4, WARN: 3, NO_DATA: 2, OK: 1 };
   const sortBy = obsState.svcSort;
   list.sort((a, b) => {
     if (sortBy === "err5xx") return Number(b.err5xxPct || 0) - Number(a.err5xxPct || 0);
@@ -772,8 +789,23 @@ function renderServiceHealthTable() {
           ? "badge badge-err"
           : sev === "WARN"
           ? "badge badge-warn"
+          : sev === "NO_DATA"
+          ? "badge badge-neutral"
           : "badge badge-ok";
-      const sevShort = sev === "CRITICAL" ? "CRIT" : sev;
+      const sevShort = sev === "CRITICAL" ? "CRIT" : sev === "NO_DATA" ? "NO DATA" : sev;
+      const gapKeys = [...(s.dataGaps?.failed || []), ...(s.dataGaps?.partial || [])];
+      const sevTitle =
+        sev === "NO_DATA"
+          ? gapKeys.length > 0
+            ? `No data: these queries failed or were partial: ${gapKeys.join(", ")}`
+            : "No data: no series for this container in any query. Check the service name."
+          : sev;
+      const partialTag =
+        sev !== "NO_DATA" && s.dataStatus === "PARTIAL"
+          ? `<span class="badge badge-neutral" title="${escapeHtml(
+              `Some queries failed or were partial, so values may be missing: ${gapKeys.join(", ")}`
+            )}">partial</span>`
+          : "";
       const restarts = Number(s.restarts6h || 0);
       const restartCls =
         restarts >= 3 ? "obs-val-err" : restarts > 0 ? "obs-val-warn" : "helper-text";
@@ -820,8 +852,9 @@ function renderServiceHealthTable() {
       return `<tr class="obs-svc-row${rowKey === obsState.selectedSvcKey ? " is-selected" : ""}" data-svc-key="${escapeHtml(rowKey)}">
         <td>
           <div class="obs-svc-head">
-            <span class="${sevCls}" title="${escapeHtml(sev)}">${escapeHtml(sevShort)}</span>
+            <span class="${sevCls}" title="${escapeHtml(sevTitle)}">${escapeHtml(sevShort)}</span>
             <strong class="mono">${escapeHtml(s.service)}</strong>
+            ${partialTag}
           </div>
           <div class="helper-text mono">${escapeHtml(s.namespace || "-")}</div>
         </td>
@@ -914,9 +947,25 @@ function applySnapshot(snapshot) {
   if (Array.isArray(snapshot.sql)) obsState.sql = snapshot.sql;
   if (Array.isArray(snapshot.redis)) obsState.redis = snapshot.redis;
   if (Array.isArray(snapshot.errors)) obsState.errors = snapshot.errors;
+  if (Array.isArray(snapshot.gaps)) obsState.gaps = snapshot.gaps;
+  if (Array.isArray(snapshot.noDataNamespaces)) obsState.noDataNamespaces = snapshot.noDataNamespaces;
   renderAll();
-  if (obsState.errors.length > 0) {
-    showObsBanner("warn", summarizeSweepErrors(obsState.errors));
+  const notes = [];
+  if (obsState.errors.length > 0) notes.push(summarizeSweepErrors(obsState.errors));
+  const partial = obsState.gaps.filter((g) => g.status === "partial");
+  if (partial.length > 0) {
+    const sources = Array.from(new Set(partial.map((g) => g.source)));
+    notes.push(
+      `Thanos returned partial data for ${sources.join(", ")} (${partial[0].detail}). Rules read from them keep their last state.`
+    );
+  }
+  if (obsState.noDataNamespaces.length > 0) {
+    const shown = obsState.noDataNamespaces.slice(0, 5).join(", ");
+    const more = obsState.noDataNamespaces.length > 5 ? ` (+${obsState.noDataNamespaces.length - 5} more)` : "";
+    notes.push(`No pods found in ${shown}${more}. Check the names in Edit Scope; nothing there can raise a Kubernetes rule.`);
+  }
+  if (notes.length > 0) {
+    showObsBanner("warn", notes.join(" · "));
   } else {
     showObsBanner("info", "");
   }

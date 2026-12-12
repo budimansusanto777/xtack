@@ -256,6 +256,36 @@ export function extractPromVector(resp) {
   return out;
 }
 
+const MAX_GAP_DETAIL_CHARS = 300;
+
+/**
+ * A query that returned nothing usable this sweep ("failed") or only part of the data
+ * ("partial", e.g. a Thanos partial response because a store was down).
+ * @typedef {{ source: string, status: "failed" | "partial", detail: string }} DataGap
+ */
+
+/**
+ * Warnings on a Prometheus API response. Thanos sets them on partial responses, when some
+ * stores did not answer and series may be missing.
+ * @param {any} resp
+ * @returns {string[]}
+ */
+export function promWarnings(resp) {
+  const raw = Array.isArray(resp?.warnings) ? resp.warnings : [];
+  const out = [];
+  for (const w of raw) {
+    const text = String(w ?? "").trim().slice(0, MAX_GAP_DETAIL_CHARS);
+    if (text && !out.includes(text)) out.push(text);
+  }
+  return out;
+}
+
+/** @param {unknown} reason */
+function reasonText(reason) {
+  const msg = reason instanceof Error ? reason.message : String(/** @type {any} */ (reason)?.message || reason);
+  return msg.slice(0, MAX_GAP_DETAIL_CHARS);
+}
+
 /**
  * Fetch deterministic Kubernetes, Redis, and Alert signals via Grafana Thanos/Alerts.
  * @param {any} grafanaClient
@@ -271,9 +301,14 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
   const redis = [];
   /** @type {any[]} */
   const grafanaAlerts = [];
+  /** @type {DataGap[]} */
+  const gaps = [];
+  /** Scoped namespaces with no kube_pod_info series: nothing there can raise a Kubernetes rule. */
+  /** @type {string[]} */
+  const noDataNamespaces = [];
 
   if (!grafanaClient) {
-    return { kubeEvents, redis, grafanaAlerts, errors };
+    return { kubeEvents, redis, grafanaAlerts, errors, gaps, noDataNamespaces };
   }
 
   const nsRe = escapePromRegex(namespaces);
@@ -336,6 +371,14 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
               query: `sum by (namespace, instance) (increase(redis_evicted_keys_total{namespace=~"${nsRe}"}[5m]))`,
             }),
         },
+        {
+          key: "podCount",
+          fn: () =>
+            grafanaClient.queryPrometheus({
+              org,
+              query: `count by (namespace) (kube_pod_info{namespace=~"${nsRe}"})`,
+            }),
+        },
       ]
     : [];
 
@@ -349,11 +392,21 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
     const res = settled[i];
     if (res.status === "fulfilled") {
       promResults[promJobs[i].key] = res.value;
+      const warnings = promWarnings(res.value);
+      if (warnings.length > 0) {
+        gaps.push({ source: promJobs[i].key, status: "partial", detail: warnings.join(" | ") });
+      }
     } else {
       errors.push(
         `Grafana PromQL (${promJobs[i].key}): ${res.reason?.message || String(res.reason)}`
       );
+      gaps.push({ source: promJobs[i].key, status: "failed", detail: reasonText(res.reason) });
     }
+  }
+  // Only a complete pod count can prove a namespace is empty (or misspelled in the scope).
+  if (promResults.podCount && promWarnings(promResults.podCount).length === 0) {
+    const seen = new Set(extractPromVector(promResults.podCount).map((s) => s.metric.namespace));
+    for (const ns of namespaces) if (!seen.has(ns)) noDataNamespaces.push(ns);
   }
 
   const alertsRes = settled[promJobs.length];
@@ -373,6 +426,7 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
     errors.push(
       `Grafana alerts: ${alertsRes.reason?.message || String(alertsRes.reason)}`
     );
+    gaps.push({ source: "alerts", status: "failed", detail: reasonText(alertsRes.reason) });
   }
 
   const termTsMap = new Map();
@@ -548,7 +602,7 @@ export async function collectGrafanaSignals(grafanaClient, opts = {}) {
     redis.push(entry);
   }
 
-  return { kubeEvents, redis, grafanaAlerts, errors };
+  return { kubeEvents, redis, grafanaAlerts, errors, gaps, noDataNamespaces };
 }
 
 /**
@@ -613,8 +667,14 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
   /** @type {any[]} */
   const rows = [];
 
+  /** @type {Map<string, DataGap>} */
+  const gapByKey = new Map();
+  /** Query keys that failed or came back partial, per service (queries run in batches of services). */
+  /** @type {Map<string, { failed: Set<string>, partial: Set<string> }>} */
+  const gapsBySvc = new Map();
+
   if (!grafanaClient || services.length === 0) {
-    return { services: rows, errors };
+    return { services: rows, errors, gaps: [] };
   }
 
   const nsRe = escapePromRegex(namespaces);
@@ -629,12 +689,14 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
   });
   const wantedSet = new Set(services);
 
-  /** @type {Array<{ key: string, query: string }>} */
+  /** @type {Array<{ key: string, query: string, chunk: string[] }>} */
   const jobs = [];
   for (let i = 0; i < services.length; i += batchSize) {
     const chunk = services.slice(i, i + batchSize);
     const svcRe = escapePromRegex(chunk);
-    jobs.push(
+    /** @type {Array<{ key: string, query: string }>} */
+    const batch = [];
+    batch.push(
       ...buildHttpQueries(http, { serviceMatcher: `=~"${svcRe}"`, joinMatcher, window: win }),
       {
         key: "restarts6h",
@@ -665,12 +727,26 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
         query: `max by (namespace, container) (rate(container_cpu_cfs_throttled_periods_total{container=~"${svcRe}"${nsClause}}[${win}]) / clamp_min(rate(container_cpu_cfs_periods_total{container=~"${svcRe}"${nsClause}}[${win}]), 1) * 100)`,
       }
     );
+    jobs.push(...batch.map((j) => ({ ...j, chunk })));
   }
 
   const settled = await runWithConcurrency(
     jobs.map((j) => () => grafanaClient.queryPrometheus({ org, query: j.query })),
     concurrency
   );
+
+  /**
+   * @param {{ key: string, chunk: string[] }} job
+   * @param {"failed" | "partial"} status
+   * @param {string} detail
+   */
+  const noteGap = (job, status, detail) => {
+    for (const svc of job.chunk) {
+      if (!gapsBySvc.has(svc)) gapsBySvc.set(svc, { failed: new Set(), partial: new Set() });
+      gapsBySvc.get(svc)[status].add(job.key);
+    }
+    if (!gapByKey.has(`${job.key}:${status}`)) gapByKey.set(`${job.key}:${status}`, { source: job.key, status, detail });
+  };
 
   /** @type {Record<string, { data: { result: any[] } }>} */
   const resByKey = {};
@@ -681,10 +757,13 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
       const vec = Array.isArray(r.value?.data?.result) ? r.value.data.result : [];
       if (!resByKey[key]) resByKey[key] = { data: { result: [] } };
       resByKey[key].data.result.push(...vec);
+      const warnings = promWarnings(r.value);
+      if (warnings.length > 0) noteGap(jobs[i], "partial", warnings.join(" | "));
     } else {
       errors.push(
         `Service Health (${key}): ${r.reason?.message || String(r.reason)}`
       );
+      noteGap(jobs[i], "failed", reasonText(r.reason));
     }
   }
 
@@ -828,13 +907,22 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
     }
   }
 
-  // Ensure every explicitly picked service appears even when telemetry is idle/absent.
+  // Ensure every explicitly picked service appears even when telemetry is idle/absent. Such a
+  // row matched no series at all (wrong container name, or its queries failed): no data.
   for (const svc of services) {
     const hasRow = Array.from(svcMap.values()).some((r) => r.service === svc);
-    if (!hasRow) getRow("-", svc);
+    if (!hasRow) getRow("-", svc).dataStatus = "NO_DATA";
   }
 
   for (const row of svcMap.values()) {
+    const g = gapsBySvc.get(row.service);
+    row.dataGaps = {
+      failed: g ? Array.from(g.failed).sort() : [],
+      partial: g ? Array.from(g.partial).sort() : [],
+    };
+    if (row.dataStatus !== "NO_DATA") {
+      row.dataStatus = row.dataGaps.failed.length > 0 || row.dataGaps.partial.length > 0 ? "PARTIAL" : "OK";
+    }
     if (typeof row.cpuCores === "number" && typeof row.cpuLimitCores === "number" && row.cpuLimitCores > 0) {
       row.cpuPct = Math.round((row.cpuCores / row.cpuLimitCores) * 1000) / 10;
     }
@@ -857,7 +945,7 @@ export async function collectServiceHealthSignals(grafanaClient, opts = {}) {
     rows.push(row);
   }
 
-  return { services: rows, errors };
+  return { services: rows, errors, gaps: Array.from(gapByKey.values()) };
 }
 
 /**
@@ -873,8 +961,11 @@ export async function collectGcpSignals(gcpClient, opts = {}) {
   /** @type {any[]} */
   const sql = [];
 
+  /** @type {DataGap[]} */
+  const gaps = [];
+
   if (!gcpClient || projects.length === 0) {
-    return { pubsub, sql, errors };
+    return { pubsub, sql, errors, gaps };
   }
 
   await Promise.all(
@@ -941,6 +1032,7 @@ export async function collectGcpSignals(gcpClient, opts = {}) {
         errors.push(
           `GCP Pub/Sub undelivered (${projectId}): ${undelivRes.reason?.message || String(undelivRes.reason)}`
         );
+        gaps.push({ source: `gcp:pubsub:${projectId}`, status: "failed", detail: reasonText(undelivRes.reason) });
       }
 
       if (ageRes.status === "fulfilled") {
@@ -958,6 +1050,7 @@ export async function collectGcpSignals(gcpClient, opts = {}) {
         errors.push(
           `GCP Pub/Sub unacked age (${projectId}): ${ageRes.reason?.message || String(ageRes.reason)}`
         );
+        gaps.push({ source: `gcp:pubsub:${projectId}`, status: "failed", detail: reasonText(ageRes.reason) });
       }
 
       for (const entry of subMap.values()) {
@@ -995,6 +1088,7 @@ export async function collectGcpSignals(gcpClient, opts = {}) {
         errors.push(
           `GCP Cloud SQL list (${projectId}): ${sqlListRes.reason?.message || String(sqlListRes.reason)}`
         );
+        gaps.push({ source: `gcp:sql:${projectId}`, status: "failed", detail: reasonText(sqlListRes.reason) });
       }
 
       const parseDbName = (series) => {
@@ -1018,6 +1112,7 @@ export async function collectGcpSignals(gcpClient, opts = {}) {
         errors.push(
           `GCP Cloud SQL CPU (${projectId}): ${sqlCpuRes.reason?.message || String(sqlCpuRes.reason)}`
         );
+        gaps.push({ source: `gcp:sql:${projectId}`, status: "failed", detail: reasonText(sqlCpuRes.reason) });
       }
 
       if (sqlConnRes.status === "fulfilled") {
@@ -1032,6 +1127,7 @@ export async function collectGcpSignals(gcpClient, opts = {}) {
         errors.push(
           `GCP Cloud SQL connections (${projectId}): ${sqlConnRes.reason?.message || String(sqlConnRes.reason)}`
         );
+        gaps.push({ source: `gcp:sql:${projectId}`, status: "failed", detail: reasonText(sqlConnRes.reason) });
       }
 
       for (const entry of sqlMap.values()) {
@@ -1040,7 +1136,7 @@ export async function collectGcpSignals(gcpClient, opts = {}) {
     })
   );
 
-  return { pubsub, sql, errors };
+  return { pubsub, sql, errors, gaps };
 }
 
 /**
@@ -1065,6 +1161,73 @@ export function computeTrendDirection(history) {
  * rule's `requiredSweeps`; a breached sweep sooner than that keeps the current count.
  * @param {{ prevState?: any, signals: any, nowMs: number, cooldownMs?: number, maxSignalAgeMs?: number, minSweepGapMs?: number, includeCore?: boolean, includeServiceHealth?: boolean }} params
  */
+/**
+ * One gap per source; "failed" wins over "partial".
+ * @param {unknown} list
+ * @returns {Map<string, DataGap>}
+ */
+function indexGaps(list) {
+  /** @type {Map<string, DataGap>} */
+  const map = new Map();
+  for (const g of Array.isArray(list) ? list : []) {
+    if (!g || typeof g.source !== "string") continue;
+    const prev = map.get(g.source);
+    if (!prev || (prev.status === "partial" && g.status === "failed")) map.set(g.source, g);
+  }
+  return map;
+}
+
+const K8S_KIND_SOURCES = { Restart: "restarts", OOMKilled: "oom", ReplicaFailure: "replicaFailure" };
+
+/** Query keys behind each Service Health check. */
+const SERVICE_CHECK_SOURCES = {
+  "5xx": ["httpRq"],
+  mem: ["memUse", "memLimit"],
+  "mem-trend": ["memUse", "memLimit", "memProj24h"],
+  cpu: ["cpuUse", "cpuLimit"],
+  throttle: ["throttle"],
+  latency: ["httpRq", "httpP95"],
+};
+
+/**
+ * Core sources a rule id is read from; "grafana" and "gcp" stand for a sweep part that could not run at all.
+ * @param {string} id
+ */
+function coreRuleSources(id) {
+  const parts = String(id).split(":");
+  switch (parts[0]) {
+    case "k8s":
+      return [K8S_KIND_SOURCES[parts[parts.length - 1]] || "waiting", "grafana"];
+    case "redis":
+      return ["redisMem", "grafana"];
+    case "alert":
+      return ["alerts", "grafana"];
+    case "pubsub":
+      return [`gcp:pubsub:${parts[1]}`, "gcp"];
+    case "sql":
+      return [`gcp:sql:${parts[1]}`, "gcp"];
+    default:
+      return [];
+  }
+}
+
+/**
+ * @param {Map<string, DataGap>} gaps
+ * @param {string[]} sources
+ * @returns {DataGap | null}
+ */
+function firstGap(gaps, sources) {
+  const found = sources.map((src) => gaps.get(src)).filter(Boolean);
+  return found.find((g) => g.status === "failed") || found[0] || null;
+}
+
+/** @param {DataGap} gap @param {boolean} noData */
+function describeGap(gap, noData) {
+  return `${noData ? "No data" : "Partial data"}: ${gap.source} ${gap.status === "failed" ? "failed" : "was partial"}${
+    gap.detail ? ` (${gap.detail})` : ""
+  }`;
+}
+
 export function evaluateSweep({
   prevState,
   signals,
@@ -1112,6 +1275,34 @@ export function evaluateSweep({
   const serviceHealth = includeServiceHealth
     ? (signals?.serviceHealth || []).map((s) => ({ ...s }))
     : [];
+
+  // Sources that failed or came back partial this sweep. Rules read from them keep their last
+  // state instead of resolving: missing data is not the same as healthy.
+  const coreGaps = includeCore ? indexGaps(signals?.coreGaps) : new Map();
+  const serviceGaps = includeServiceHealth ? indexGaps(signals?.serviceGaps) : new Map();
+  /** @type {Map<string, { failed: Set<string>, partial: Set<string> }>} */
+  const svcRowGaps = new Map();
+  for (const sh of serviceHealth) {
+    const entry = svcRowGaps.get(sh.service) || { failed: new Set(), partial: new Set() };
+    for (const k of sh.dataGaps?.failed || []) entry.failed.add(k);
+    for (const k of sh.dataGaps?.partial || []) entry.partial.add(k);
+    svcRowGaps.set(sh.service, entry);
+  }
+  /**
+   * Gap behind a Service Health rule id ("svc:<ns>:<service>:<check>").
+   * @param {string} id
+   * @returns {DataGap | null}
+   */
+  const serviceRuleGap = (id) => {
+    const [, , service, suffix] = String(id).split(":");
+    const keys = SERVICE_CHECK_SOURCES[suffix] || [];
+    const row = svcRowGaps.get(service);
+    for (const status of /** @type {const} */ (["failed", "partial"])) {
+      const key = keys.find((k) => row?.[status].has(k));
+      if (key) return { source: key, status, detail: serviceGaps.get(key)?.detail || "" };
+    }
+    return firstGap(serviceGaps, ["grafana"]);
+  };
 
   /** @type {any[]} */
   const candidates = [];
@@ -1259,6 +1450,7 @@ export function evaluateSweep({
     const svcChecks = [
       {
         suffix: "5xx",
+        present: sh.hasHttpMetrics === true,
         breached: sh.rps >= 0.5 && sh.err5xxPct >= 5,
         value: sh.err5xxPct,
         ruleText: `HTTP 5xx >= 5% (with >= 0.5 rps)`,
@@ -1266,6 +1458,7 @@ export function evaluateSweep({
       },
       {
         suffix: "mem",
+        present: typeof sh.memPct === "number",
         breached: typeof sh.memPct === "number" && sh.memPct >= 85,
         value: typeof sh.memPct === "number" ? sh.memPct : 0,
         ruleText: `Container memory >= 85% of limit`,
@@ -1273,6 +1466,7 @@ export function evaluateSweep({
       },
       {
         suffix: "mem-trend",
+        present: typeof sh.memProjected24hPct === "number",
         breached: isMemTrendBreached(sh),
         value: typeof sh.memProjected24hPct === "number" ? sh.memProjected24hPct : 0,
         ruleText: "Memory projected >= 100% of limit within 24h (6h predict_linear)",
@@ -1280,6 +1474,7 @@ export function evaluateSweep({
       },
       {
         suffix: "cpu",
+        present: typeof sh.cpuPct === "number",
         breached: typeof sh.cpuPct === "number" && sh.cpuPct >= 85,
         value: typeof sh.cpuPct === "number" ? sh.cpuPct : 0,
         ruleText: `Container CPU >= 85% of limit`,
@@ -1287,6 +1482,7 @@ export function evaluateSweep({
       },
       {
         suffix: "throttle",
+        present: typeof sh.throttlePct === "number",
         breached: typeof sh.throttlePct === "number" && sh.throttlePct >= 25,
         value: typeof sh.throttlePct === "number" ? sh.throttlePct : 0,
         ruleText: `CPU CFS throttled >= 25%`,
@@ -1294,6 +1490,7 @@ export function evaluateSweep({
       },
       {
         suffix: "latency",
+        present: typeof sh.p95Ms === "number",
         breached: sh.rps >= 0.5 && typeof sh.p95Ms === "number" && sh.p95Ms >= 2000,
         value: typeof sh.p95Ms === "number" ? sh.p95Ms : 0,
         ruleText: `Latency p95 >= 2000ms (with >= 0.5 rps)`,
@@ -1308,7 +1505,28 @@ export function evaluateSweep({
       (typeof sh.throttlePct === "number" && sh.throttlePct >= 15) ||
       (sh.rps >= 0.5 && sh.err5xxPct >= 1) ||
       (sh.rps >= 0.5 && typeof sh.p95Ms === "number" && sh.p95Ms >= 1000);
+    const failedKeys = new Set(sh.dataGaps?.failed || []);
+    const partialKeys = new Set(sh.dataGaps?.partial || []);
+    const rowNoData = sh.dataStatus === "NO_DATA";
     for (const chk of svcChecks) {
+      // A check only lacks data when its value is missing because a query failed or was partial;
+      // a missing value with complete data is genuine (no traffic, no limit set).
+      const keys = SERVICE_CHECK_SOURCES[chk.suffix] || [];
+      const gapKey = keys.find((k) => failedKeys.has(k)) || keys.find((k) => partialKeys.has(k)) || "";
+      const noData = rowNoData || (!chk.present && Boolean(gapKey));
+      const gap = gapKey
+        ? {
+            source: gapKey,
+            status: failedKeys.has(gapKey) ? "failed" : "partial",
+            detail: serviceGaps.get(gapKey)?.detail || "",
+          }
+        : null;
+      const dataStatus = noData ? "NO_DATA" : gap ? "PARTIAL" : "OK";
+      const dataNote = gap
+        ? describeGap(/** @type {DataGap} */ (gap), noData)
+        : rowNoData
+        ? "No data: no series for this container in any query (check the service name)"
+        : "";
       if (chk.breached && chk.suffix !== "latency" && chk.suffix !== "mem-trend") {
         hasCritical = true;
       } else if (chk.breached) {
@@ -1328,9 +1546,12 @@ export function evaluateSweep({
         suppressedReason: "",
         exploreUrl: "",
         symptom: chk.symptom,
+        noData,
+        dataStatus,
+        dataNote,
       });
     }
-    sh.severity = hasCritical ? "CRITICAL" : hasWarn ? "WARN" : "OK";
+    sh.severity = hasCritical ? "CRITICAL" : hasWarn ? "WARN" : rowNoData ? "NO_DATA" : "OK";
   }
 
   /** @type {Record<string, any>} */
@@ -1362,12 +1583,27 @@ export function evaluateSweep({
 
   for (const c of candidatesById.values()) {
     const prev = prevRulesById[c.id] || {};
-    const history = [...(Array.isArray(prev.history) ? prev.history : []), c.value].slice(-12);
+    const noData = Boolean(c.noData);
+    let dataStatus = c.dataStatus || "OK";
+    let dataNote = c.dataNote || "";
+    if (c.kind !== "service") {
+      const gap = firstGap(coreGaps, coreRuleSources(c.id));
+      if (gap) {
+        dataStatus = "PARTIAL";
+        dataNote = describeGap(gap, false);
+      }
+    }
+    const prevHistory = Array.isArray(prev.history) ? prev.history : [];
+    const history = noData ? prevHistory : [...prevHistory, c.value].slice(-12);
     const prevConsecutive = Number(prev.consecutiveSweeps || 0);
     const prevCountedAt = Number(prev.lastCountedAt || 0);
     let consecutiveSweeps = 0;
     let lastCountedAt = 0;
-    if (c.breached) {
+    if (noData) {
+      // Without data the persistence counter neither advances nor resets.
+      consecutiveSweeps = prevConsecutive;
+      lastCountedAt = prevCountedAt;
+    } else if (c.breached) {
       const tooSoon =
         prevConsecutive > 0 && prevCountedAt > 0 && nowMs - prevCountedAt < sweepGapMs;
       consecutiveSweeps = tooSoon ? prevConsecutive : prevConsecutive + 1;
@@ -1378,6 +1614,8 @@ export function evaluateSweep({
     let nextState = "OK";
     if (isMuted) {
       nextState = "MUTED";
+    } else if (noData) {
+      nextState = prev.state === "FIRING" || prev.state === "INVESTIGATING" ? prev.state : "NO_DATA";
     } else if (c.breached && consecutiveSweeps >= c.requiredSweeps) {
       nextState =
         prev.state === "INVESTIGATING" ? "INVESTIGATING" : "FIRING";
@@ -1397,6 +1635,8 @@ export function evaluateSweep({
     if (isMuted) {
       const minsLeft = Math.max(1, Math.ceil((prev.mutedUntil - nowMs) / 60000));
       cooldownNote = `Muted (${minsLeft}m left)`;
+    } else if (noData) {
+      cooldownNote = nextState === "NO_DATA" ? dataNote : `${dataNote}; holding the last state`;
     } else if (c.suppressedReason) {
       cooldownNote = c.suppressedReason;
     } else if (nextState === "INVESTIGATING") {
@@ -1418,7 +1658,7 @@ export function evaluateSweep({
     }
 
     let firingSince = null;
-    if (nextState !== "OK") {
+    if (nextState !== "OK" && nextState !== "NO_DATA") {
       const parsedSrc = c.sourceSince ? Date.parse(String(c.sourceSince)) : NaN;
       if (Number.isFinite(parsedSrc)) {
         firingSince = new Date(parsedSrc).toISOString();
@@ -1457,6 +1697,8 @@ export function evaluateSweep({
       eligibleForAi,
       exploreUrl: c.exploreUrl,
       symptom: c.symptom,
+      dataStatus,
+      dataNote,
     };
 
     nextRulesById[c.id] = record;
@@ -1490,6 +1732,22 @@ export function evaluateSweep({
       continue;
     }
     const stillMuted = Boolean(prev?.mutedUntil && prev.mutedUntil > nowMs);
+    // Absent because its source failed or was partial, not because it recovered: keep it as it was.
+    const gap = isServiceRule(id, prev) ? serviceRuleGap(id) : firstGap(coreGaps, coreRuleSources(id));
+    if (gap) {
+      const note = describeGap(gap, gap.status === "failed");
+      const held = {
+        ...prev,
+        state: stillMuted ? "MUTED" : prev?.state === "MUTED" ? "OK" : prev?.state || "OK",
+        dataStatus: gap.status === "failed" ? "NO_DATA" : "PARTIAL",
+        dataNote: note,
+        cooldownNote: `${note}; holding the last state`,
+        eligibleForAi: false,
+      };
+      nextRulesById[id] = held;
+      rules.push(held);
+      continue;
+    }
     if (stillMuted || prev?.lastSessionId) {
       nextRulesById[id] = {
         ...prev,
